@@ -317,6 +317,94 @@ function text(url, options) {
 }
 
 /**
+ * Request through Lampa's own network layer.
+ *
+ * `Lampa.Reguest.native()` uses Android.httpReq on Android, i.e. the native
+ * HTTP client of the TV shell, which does not apply browser CORS. On other
+ * platforms Lampa falls back to its normal ajax call; we report that honestly
+ * instead of pretending CORS was bypassed.
+ *
+ * A new Reguest instance is created per call so nothing is left pending and
+ * the caller can simply use the returned promise.
+ *
+ * @param {string} url
+ * @param {object} options {timeout}
+ * @returns {Promise<{data:*, meta:object}>}
+ */
+function nativeJson(url, options) {
+  options = options || {}
+
+  if (typeof window === 'undefined' || !window.Lampa || typeof window.Lampa.Reguest !== 'function') {
+    return Promise.reject(fail('Lampa.Reguest недоступен', 'native'))
+  }
+
+  var Lampa = window.Lampa
+
+  return new Promise(function (resolve, reject) {
+    var network = null
+    var settled = false
+    var started = util.now()
+
+    function done(error, data, meta) {
+      if (settled) return
+      settled = true
+
+      if (error) reject(error)
+      else resolve({ data: data, meta: meta })
+    }
+
+    try {
+      network = new Lampa.Reguest()
+      if (options.timeout) network.timeout(options.timeout)
+    }
+    catch (e) {
+      done(fail('Не удалось создать Lampa.Reguest', 'native'))
+      return
+    }
+
+    try {
+      network.native(url, function (raw) {
+        var data = raw
+
+        if (typeof raw === 'string') {
+          try { data = JSON.parse(raw) }
+          catch (e) {
+            done(fail('Ответ не является JSON', 'json', { url: url }))
+            return
+          }
+        }
+
+        done(null, data, {
+          url: url,
+          status: 200,
+          ms: Math.round(util.now() - started),
+          native: true
+        })
+      }, function (xhr, exception) {
+        var status = xhr && xhr.status ? xhr.status : 0
+        var code = status === 0 && exception !== 'timeout' ? 'cors' : (exception === 'timeout' ? 'timeout' : 'http')
+        var message = 'Нативный запрос не выполнен (HTTP ' + status + ')'
+
+        if (network && util.isFunction(network.errorDecode)) {
+          try {
+            var decoded = network.errorDecode(xhr, exception)
+            if (decoded) message = decoded
+          }
+          catch (e) { /* keep the generic message */ }
+        }
+
+        var error = fail(message, code, { url: url, status: status })
+        error.status = status
+        done(error)
+      }, null, { dataType: 'text', timeout: options.timeout || 12000 })
+    }
+    catch (e) {
+      done(fail('Lampa.Reguest.native: ' + (e && e.message ? e.message : e), 'native'))
+    }
+  })
+}
+
+/**
  * Fetch the first bytes of a media file and describe what the server returned.
  */
 function probe(url, token) {
@@ -377,6 +465,7 @@ module.exports = {
   request: request,
   json: json,
   text: text,
+  nativeJson: nativeJson,
   probe: probe,
   clearCache: clearCache,
   cacheSize: cacheSize

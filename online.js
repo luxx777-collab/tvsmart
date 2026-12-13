@@ -1,5 +1,5 @@
 /*!
- * TVSMART Online v1.2.0
+ * TVSMART Online v1.3.0
  * TVSMART - smart extensions for Lampa
  *
  * Install page: https://luxx777-collab.github.io/tvsmart/
@@ -136,7 +136,9 @@ var lampaInput = require("src/online/core/lampa-input")
 var player = require("src/online/player")
 var providers = require("src/online/providers/index")
 
-var VERSION = '1.2.0'
+var rutube = require("src/online/providers/rutube")
+
+var VERSION = '1.3.0'
 
 var entry = {
   menu: null,
@@ -727,6 +729,177 @@ function launchVkVideoSearch(card) {
   return true
 }
 
+function rutubeQuery(card) {
+  var parts = [cardTitle(card)]
+  var year = cardYear(card)
+
+  if (year) parts.push(year)
+
+  var remembered = seriesRemembered(card)
+
+  if (remembered && remembered.season) {
+    parts.push('сезон ' + remembered.season)
+
+    if (remembered.episode) parts.push('серия ' + remembered.episode)
+  }
+
+  return parts.join(' ')
+}
+
+function rutubeSearchPageUrl(query) {
+  return 'https://rutube.ru/search/?query=' + encodeURIComponent(query)
+}
+
+function openExternalPage(url, title) {
+  try {
+    if (window.Lampa && window.Lampa.Platform && util.isFunction(window.Lampa.Platform.open)) {
+      window.Lampa.Platform.open(url)
+      return true
+    }
+  }
+  catch (e) { /* fall through */ }
+
+  try {
+    var opened = window.open(url, '_blank')
+
+    if (opened) return true
+  }
+  catch (e) { /* ignore */ }
+
+  notify('Откройте вручную: ' + url)
+  return false
+}
+
+/**
+ * Open one live RUTUBE result through the official embed player.
+ * The stream is built by the provider, so the iframe URL is always
+ * rutube.ru/play/embed/<id> and never a file.
+ */
+function openRutubeLive(item, card, token) {
+  if (!item) return true
+
+  if (!player.isCurrent(token)) return true
+
+  var target = util.assign({}, item)
+
+  if (card) target.card = card
+
+  rutube.getStreams(target).then(function (streams) {
+    if (!player.isCurrent(token)) return true
+
+    if (!streams.length) {
+      notify('RUTUBE: поток не получен', 'error')
+      return
+    }
+
+    player.open(target, streams[0], { streams: streams, resume: true, token: token })
+  })
+
+  return true
+}
+
+function showRutubeResults(found, query, card, token) {
+  var items = []
+  var shown = Math.min(found.length, 20)
+
+  for (var i = 0; i < shown; i++) {
+    var item = found[i]
+    var subtitle = []
+
+    if (item.author) subtitle.push(item.author)
+    if (item.duration) subtitle.push(util.humanDuration(item.duration))
+    if (item.official) subtitle.push('официальная запись')
+    if (item.match) subtitle.push('совпадение ' + item.match.score)
+
+    items.push({
+      title: item.title + (item.year ? ' (' + item.year + ')' : ''),
+      subtitle: subtitle.join(' · '),
+      item: item
+    })
+  }
+
+  // The official search page is always offered: it is the only result path
+  // that works without any relay when the API is blocked by CORS.
+  items.push({
+    title: 'Открыть поиск на rutube.ru',
+    subtitle: 'Официальная страница поиска в браузере или на телевизоре',
+    item: null,
+    external: true
+  })
+
+  showSelect('RUTUBE · ' + cardTitle(card) + ' · найдено ' + found.length, items, function (choice) {
+    if (!choice.item) {
+      openExternalPage(rutubeSearchPageUrl(query), cardTitle(card))
+      return true
+    }
+
+    return openRutubeLive(choice.item, card, token)
+  }, function () {
+    player.cancelAll()
+  })
+}
+
+/**
+ * Dynamic RUTUBE search for a Lampa card.
+ *
+ * It asks the official API (see core/rutube-search.js) with the card title and
+ * year, then shows every publishable film. No static catalog and no cap: the
+ * list is whatever RUTUBE returns now.
+ *
+ * If the browser blocks the request (CORS), the user is told so and offered
+ * the official search page plus the relay setting, instead of an empty list.
+ */
+function launchRutubeSearch(card) {
+  var query = rutubeQuery(card)
+  var token = player.nextGeneration()
+
+  notify('RUTUBE: поиск «' + query + '»…')
+
+  rutube.liveSearch({ title: cardTitle(card), year: cardYear(card) }).then(function (live) {
+    if (!player.isCurrent(token)) return
+
+    var found = live.items || []
+
+    if (!found.length) {
+      var rows = [
+        ['Запрос', query],
+        ['Результат', live.ok ? 'RUTUBE не вернул полнометражных фильмов' : 'Поиск не выполнен'],
+        ['Причина', live.error || 'нет совпадений']
+      ]
+
+      if (live.code === 'cors' || live.code === 'network') {
+        rows.push([null, 'Почему'])
+        rows.push(['Транспорт', 'Lampa.Reguest.native доступен не на всех платформах'])
+        rows.push(['CORS', 'API rutube.ru не отдаёт Access-Control-Allow-Origin для страницы Lampa'])
+        rows.push(['Или', 'Откройте официальную страницу поиска кнопкой ниже'])
+      }
+
+      showInfo('RUTUBE · ' + cardTitle(card), rows, [{
+        name: 'Открыть поиск на rutube.ru',
+        onSelect: function () {
+          closeModal()
+          openExternalPage(rutubeSearchPageUrl(query), cardTitle(card))
+        }
+      }])
+
+      return
+    }
+
+    if (live.ok === false) {
+      store.diagPush('rutube', 'поиск вернул только индекс: ' + live.error)
+    }
+
+    showRutubeResults(found, query, card, token)
+  }).catch(function (error) {
+    if (!player.isCurrent(token)) return
+
+    store.diagPush('error', 'RUTUBE поиск: ' + (error && error.message ? error.message : error))
+    notify('RUTUBE: поиск не удался', 'error')
+  })
+
+  return true
+}
+
 function openCardMenu(card) {
   if (!store.isEnabled()) {
     notify('TVSMART отключён: Настройки → TVSMART', 'error')
@@ -805,6 +978,12 @@ function openCardMenu(card) {
   })
 
   items.push({
+    title: 'Искать в RUTUBE',
+    subtitle: 'Динамический поиск по названию и году через официальный API RUTUBE',
+    action: 'rutube-search'
+  })
+
+  items.push({
     title: 'Информация о фильме',
     subtitle: 'Название, год, совпадение, лицензия',
     action: 'info'
@@ -857,6 +1036,7 @@ function openCardMenu(card) {
     if (item.action === 'info') return resolveCard(card).then(function (result) { showMatchInfo(card, result) })
     if (item.action === 'online-mod') return launchOnlineMod(card)
     if (item.action === 'vk-video') return launchVkVideoSearch(card)
+    if (item.action === 'rutube-search') return launchRutubeSearch(card)
     if (item.action === 'clarify') return chooseClarification(card)
     if (item.action === 'clarify-reset') return resetClarification(card)
     if (item.action === 'refresh') return resolveCard(card, true).then(function (result) {
@@ -2487,6 +2667,9 @@ function diagnosticRows() {
   rows.push(['Записей в каталоге', String(rutube.count)])
   rows.push(['Обновлён', rutube.updated || 'Нет данных'])
   rows.push(['Режим', 'rutube_embed (официальный плеер)'])
+  rows.push(['Живой поиск', providers.rutubeLiveConfigured()
+    ? 'Lampa.Reguest.native (официальный API, без сервера)'
+    : 'только на платформах с Lampa.Reguest'])
   rows.push(['Реклама', 'показывается поставщиком; не доход TVSMART'])
 
   rows.push([null, 'Провайдеры'])
@@ -4407,6 +4590,7 @@ module.exports = {
   vkGroups: vkGroups,
   rutubeList: function () { return rutube.list() },
   rutubeState: function () { return rutube.catalogState() },
+  rutubeLiveConfigured: function () { return rutube.liveConfigured() },
   cacheStats: cache.stats,
   direct: direct,
   catalog: catalog,
@@ -5024,6 +5208,94 @@ function text(url, options) {
 }
 
 /**
+ * Request through Lampa's own network layer.
+ *
+ * `Lampa.Reguest.native()` uses Android.httpReq on Android, i.e. the native
+ * HTTP client of the TV shell, which does not apply browser CORS. On other
+ * platforms Lampa falls back to its normal ajax call; we report that honestly
+ * instead of pretending CORS was bypassed.
+ *
+ * A new Reguest instance is created per call so nothing is left pending and
+ * the caller can simply use the returned promise.
+ *
+ * @param {string} url
+ * @param {object} options {timeout}
+ * @returns {Promise<{data:*, meta:object}>}
+ */
+function nativeJson(url, options) {
+  options = options || {}
+
+  if (typeof window === 'undefined' || !window.Lampa || typeof window.Lampa.Reguest !== 'function') {
+    return Promise.reject(fail('Lampa.Reguest недоступен', 'native'))
+  }
+
+  var Lampa = window.Lampa
+
+  return new Promise(function (resolve, reject) {
+    var network = null
+    var settled = false
+    var started = util.now()
+
+    function done(error, data, meta) {
+      if (settled) return
+      settled = true
+
+      if (error) reject(error)
+      else resolve({ data: data, meta: meta })
+    }
+
+    try {
+      network = new Lampa.Reguest()
+      if (options.timeout) network.timeout(options.timeout)
+    }
+    catch (e) {
+      done(fail('Не удалось создать Lampa.Reguest', 'native'))
+      return
+    }
+
+    try {
+      network.native(url, function (raw) {
+        var data = raw
+
+        if (typeof raw === 'string') {
+          try { data = JSON.parse(raw) }
+          catch (e) {
+            done(fail('Ответ не является JSON', 'json', { url: url }))
+            return
+          }
+        }
+
+        done(null, data, {
+          url: url,
+          status: 200,
+          ms: Math.round(util.now() - started),
+          native: true
+        })
+      }, function (xhr, exception) {
+        var status = xhr && xhr.status ? xhr.status : 0
+        var code = status === 0 && exception !== 'timeout' ? 'cors' : (exception === 'timeout' ? 'timeout' : 'http')
+        var message = 'Нативный запрос не выполнен (HTTP ' + status + ')'
+
+        if (network && util.isFunction(network.errorDecode)) {
+          try {
+            var decoded = network.errorDecode(xhr, exception)
+            if (decoded) message = decoded
+          }
+          catch (e) { /* keep the generic message */ }
+        }
+
+        var error = fail(message, code, { url: url, status: status })
+        error.status = status
+        done(error)
+      }, null, { dataType: 'text', timeout: options.timeout || 12000 })
+    }
+    catch (e) {
+      done(fail('Lampa.Reguest.native: ' + (e && e.message ? e.message : e), 'native'))
+    }
+  })
+}
+
+/**
  * Fetch the first bytes of a media file and describe what the server returned.
  */
 function probe(url, token) {
@@ -5084,6 +5356,7 @@ module.exports = {
   request: request,
   json: json,
   text: text,
+  nativeJson: nativeJson,
   probe: probe,
   clearCache: clearCache,
   cacheSize: cacheSize
@@ -6820,6 +7093,860 @@ module.exports = {
   cancelAll: cancelAll,
   onCancel: onCancel
 }
+    });
+
+    __define("src/online/providers/rutube", function (module, exports, require) {
+/**
+ * TVSMART Online - RUTUBE provider.
+ *
+ * WHAT IS REAL HERE (verified 2026-12-13)
+ * ---------------------------------------
+ * RUTUBE publishes a public API (`rutube.ru/api/search/video/`,
+ * `rutube.ru/api/video/<id>/`) with real full films and real season/episode
+ * numbers for serials. The official embed player (`rutube.ru/play/embed/<id>`)
+ * was opened in Chromium and actually played: `video.readyState === 4`,
+ * duration 5973 s for "Бриллиантовая рука", seeking to 600 s worked.
+ *
+ * BUT the API sends no `Access-Control-Allow-Origin`, so a plugin running in a
+ * Lampa page (GitHub Pages origin) cannot call it directly: the browser blocks
+ * the response. Node has no CORS, so `tools/build-rutube-index.js` harvests the
+ * API at build time into `data/sources/rutube-index.json`, which GitHub Pages
+ * serves with `Access-Control-Allow-Origin: *` (verified).
+ *
+ * So discovery is: static index (real IDs and durations) -> official iframe.
+ * There is no runtime scraping and no re-hosting of video.
+ *
+ * Playback is ALWAYS in RUTUBE's own iframe (playback/rutube-embed.js). The
+ * plugin never hands a RUTUBE page/embed URL to Lampa.Player.play as if it were
+ * an MP4.
+ */
+'use strict'
+
+var util = require("src/online/core/util")
+var http = require("src/online/core/http")
+var rutubeUrl = require("src/online/core/rutube-url")
+var rutubeTitle = require("src/online/core/rutube-title")
+var rutubeSearch = require("src/online/core/rutube-search")
+var store = require("src/online/core/store")
+var matcher = require("src/online/core/matcher")
+var common = require("src/online/providers/common")
+
+// The bundled index is a fallback: the live copy from Pages is used when the
+// network allows it, exactly like the open catalog.
+var BUNDLED = require("data/sources/rutube-index")
+
+var REMOTE_URL = 'https://luxx777-collab.github.io/tvsmart/data/sources/rutube-index.json'
+
+var PROVIDER = {
+  id: 'rutube',
+  name: 'RUTUBE',
+  description: 'Фильмы и сериалы RUTUBE в официальном встроенном плеере (индекс из публичного API)',
+  kind: 'rutube',
+  enabled: true,
+  status: 'ready'
+}
+
+var state = {
+  items: null,
+  updated: '',
+  remote: false,
+  error: '',
+  at: 0
+}
+
+/* ------------------------------------------------------------------ */
+/* Index                                                              */
+/* ------------------------------------------------------------------ */
+
+function sanitize(list) {
+  var out = []
+
+  for (var i = 0; i < (list || []).length; i++) {
+    var item = list[i]
+
+    if (!item || !item.id) continue
+    if (!/^[a-f0-9]{32}$/i.test(String(item.id))) continue
+    if (!Number(item.duration)) continue
+    if (item.enabled === false) continue
+
+    out.push(item)
+  }
+
+  return out
+}
+
+function bundled() {
+  return sanitize((BUNDLED && BUNDLED.items) || [])
+}
+
+/**
+ * Load the index once: network copy first, bundled copy as fallback.
+ * A network failure is recorded but never hides the bundled records.
+ */
+function load() {
+  if (state.items) return Promise.resolve(state.items)
+
+  var fallback = bundled()
+
+  return http.json(REMOTE_URL, { timeout: 9000, retries: 0 }).then(function (result) {
+    var remote = sanitize(result && result.data && result.data.items)
+
+    if (remote.length) {
+      state.items = remote
+      state.updated = (result.data.updated || '')
+      state.remote = true
+      state.error = ''
+
+      store.diagPush('rutube', 'индекс с GitHub Pages: ' + remote.length + ' записей')
+
+      return remote
+    }
+
+    state.items = fallback
+    state.remote = false
+    state.error = 'сеть вернула пустой индекс'
+    store.diagPush('rutube', 'индекс: используется встроенная копия (' + fallback.length + ')')
+
+    return fallback
+  }).catch(function (error) {
+    state.items = fallback
+    state.remote = false
+    state.error = error && error.message ? error.message : String(error)
+    state.at = util.now()
+
+    store.diagPush('rutube', 'индекс недоступен (' + state.error + '), встроенная копия: ' + fallback.length)
+
+    return fallback
+  })
+}
+
+function items() {
+  return state.items || bundled()
+}
+
+/* ------------------------------------------------------------------ */
+/* Item mapping                                                       */
+/* ------------------------------------------------------------------ */
+
+/**
+ * A single film/episode record -> a normalised provider item.
+ *
+ * The public `identity` of a serial episode is stable: RUTUBE id. The
+ * `series_title` groups episodes so getSeasons/getEpisodes can build a real
+ * season list instead of returning empty arrays.
+ */
+function toItem(record) {
+  var id = rutubeUrl.normalizeId(record.id)
+
+  if (!id) return null
+
+  var isSerial = record.type === 'serial' && record.season > 0 && record.episode > 0
+
+  var item = common.normalizeItem(PROVIDER, {
+    id: 'rutube-' + id,
+    title: seriesName(record),
+    original_title: '',
+    year: Number(record.year) || 0,
+    type: isSerial ? 'serial' : 'movie',
+    runtime: Number(record.duration) || 0,
+    author: record.author || '',
+    license: '',
+    licenseUrl: '',
+    sourceUrl: rutubeUrl.pageUrl(id),
+    poster: record.poster || '',
+    description: record.official
+      ? 'Официальная запись RUTUBE. Просмотр — во встроенном плеере RUTUBE.'
+      : 'Публичная запись RUTUBE. Просмотр — во встроенном плеере RUTUBE.',
+    genres: [],
+    external_id: 'rutube:' + id,
+    playbackMode: 'rutube_embed',
+    streams: []
+  })
+
+  item.externalVideoId = id
+  item.embedUrl = rutubeUrl.embedUrl(id)
+  item.pageUrl = rutubeUrl.pageUrl(id)
+  item.official = record.official === true
+  item.seriesTitle = record.series_title || ''
+  item.seasonNumber = Number(record.season) || 0
+  item.episodeNumber = Number(record.episode) || 0
+  item.duration = Number(record.duration) || 0
+
+  // A live-search record already carries an explainable verdict; keep it so
+  // the card menu can show why a result ranked where it did.
+  if (record.match) {
+    item.match = {
+      score: Number(record.match.score) || 0,
+      method: record.match.method || 'rutube-live',
+      reasons: record.match.reasons || []
+    }
+  }
+
+  return item
+}
+
+/**
+ * The series name for grouping. For a film this is just the film title.
+ * The RUTUBE uploaders write "Кухня, 1 сезон, 2 серия | START", so the title
+ * has to be reduced to "Кухня" before it can be matched to a Lampa card.
+ */
+function seriesName(record) {
+  if (record.type !== 'serial') return cleanName(record.title)
+
+  return cleanName(record.series_title || record.title)
+}
+
+function cleanName(text) {
+  return String(text || '')
+    .replace(/[\u00ab\u00bb\u201c\u201d]/g, '"')
+    .replace(/\s+/g, ' ')
+    .replace(/^\s+|\s+$/g, '')
+}
+
+/**
+ * A derived series item (one card per series) that owns several episodes.
+ * The card's external id is the first episode's id so a manual "open" still
+ * works, but every episode is reachable through getEpisodes().
+ */
+function seriesItems(all) {
+  var groups = {}
+  var order = []
+
+  for (var i = 0; i < all.length; i++) {
+    var record = all[i]
+
+    if (record.type !== 'serial') continue
+
+    var key = util.normalizeTitle(record.series_title || record.title)
+
+    if (!key) continue
+
+    if (!groups[key]) {
+      groups[key] = []
+      order.push(key)
+    }
+
+    groups[key].push(record)
+  }
+
+  var out = []
+
+  for (var k = 0; k < order.length; k++) {
+    var list = groups[order[k]]
+
+    // Numeric sort so 1,2,10,11 never becomes 1,10,11,2.
+    list.sort(function (a, b) {
+      if (a.season !== b.season) return a.season - b.season
+
+      return a.episode - b.episode
+    })
+
+    var first = list[0]
+    var item = toItem(first)
+
+    if (!item) continue
+
+    item.id = 'rutube-series-' + util.normalizeTitle(item.title).replace(/[^a-zа-я0-9]+/g, '-').replace(/^-+|-+$/g, '')
+    item.type = 'serial'
+    item.episodesTotal = list.length
+    item.seasonsTotal = countSeasons(list)
+    item.external_id = 'rutube-series:' + item.id
+    item.seriesTitle = first.series_title || first.title
+    item.sourceUrl = rutubeUrl.pageUrl(first.id)
+    item.embedUrl = ''
+    item.episodeRecords = list
+    item.streams = []
+
+    out.push(item)
+  }
+
+  return out
+}
+
+function countSeasons(list) {
+  var seen = {}
+
+  for (var i = 0; i < list.length; i++) seen[list[i].season] = true
+
+  return Object.keys(seen).length
+}
+
+/* ------------------------------------------------------------------ */
+/* Search                                                             */
+/* ------------------------------------------------------------------ */
+
+/**
+ * A series record often has no release year (RUTUBE does not publish one for
+ * an uploader's episode list). The generic matcher then subtracts a
+ * "year unknown" penalty and a correct series would never be confident.
+ *
+ * For series the rule is therefore explicit and still strict: the normalised
+ * series title must equal the card title exactly (or the matcher must already
+ * be confident). A similar title never passes. A *known* year on both sides
+ * that differs by more than one still rejects the record, so the remake of a
+ * same-named series is not confused with the original.
+ */
+function seriesConfident(query, item, verdict) {
+  if (verdict && verdict.confident) return verdict
+  if (verdict && (verdict.conflict || verdict.method === 'id-conflict')) return verdict
+
+  var wanted = []
+
+  if (query.original_title) wanted.push(util.normalizeTitle(query.original_title))
+  if (query.title) wanted.push(util.normalizeTitle(query.title))
+  if (query.name) wanted.push(util.normalizeTitle(query.name))
+
+  var names = matcher.titlesOf(item)
+  var queryYear = parseInt(matcher.normalizeYear(query.year), 10) || 0
+  var itemYear = parseInt(matcher.yearOf(item), 10) || 0
+
+  if (queryYear && itemYear && Math.abs(queryYear - itemYear) > 1) return verdict
+
+  for (var w = 0; w < wanted.length; w++) {
+    if (!wanted[w]) continue
+
+    for (var n = 0; n < names.length; n++) {
+      if (util.normalizeTitle(names[n].text) !== wanted[w]) continue
+
+      // A year difference of exactly one is normal (premiere vs release).
+      var score = queryYear && itemYear ? (queryYear === itemYear ? 90 : 85) : 88
+
+      return {
+        score: score,
+        method: 'series-title',
+        confident: true,
+        conflict: false,
+        partial: false,
+        reasons: ['название сериала совпало точно: "' + names[n].text + '"' +
+          (itemYear ? ', год ' + itemYear : ', год в источнике не указан')]
+      }
+    }
+  }
+
+  return verdict
+}
+
+/**
+ * Search the index. Films are matched strictly (confident only) so a card is
+ * never resolved to a look-alike. Series additionally match on the series
+ * title, because each episode's own title contains "1 сезон, 2 серия".
+ *
+ * When `options.live` is set (the «Искать в RUTUBE» card action), the official
+ * search API is asked first and its films are added on top of the index. The
+ * index stays as a fallback so a blocked live request never hides a known film.
+ */
+function search(query, options) {
+  if (!util.isObject(query)) return Promise.resolve([])
+
+  options = options || {}
+
+  if (options.live === true) return liveAndIndex(query, options)
+
+  return indexSearch(query)
+}
+
+function indexSearch(query) {
+  return load().then(function (all) {
+    return matchIndex(query, all)
+  })
+}
+
+function matchIndex(query, all) {
+  var films = []
+
+  for (var i = 0; i < all.length; i++) {
+    if (all[i].type === 'movie') {
+      var item = toItem(all[i])
+
+      if (item) films.push(item)
+    }
+  }
+
+  var found = []
+  var results = matcher.matchAll(query, films)
+
+  for (var r = 0; r < results.length; r++) {
+    if (!results[r].match.confident) continue
+
+    results[r].item.match = {
+      score: results[r].match.score,
+      method: results[r].match.method,
+      reasons: results[r].match.reasons
+    }
+
+    found.push(results[r].item)
+  }
+
+  var series = seriesItems(all)
+
+  for (var s = 0; s < series.length; s++) {
+    var verdict = seriesConfident(query, series[s], matcher.match(query, series[s]))
+
+    if (!verdict || !verdict.confident) continue
+
+    series[s].match = {
+      score: verdict.score,
+      method: verdict.method,
+      reasons: verdict.reasons
+    }
+
+    found.push(series[s])
+  }
+
+  // A film outranks a series only by score; on a tie the film is simpler to
+  // play, but both stay in the list for the user.
+  found.sort(function (a, b) {
+    return (b.match ? b.match.score : 0) - (a.match ? a.match.score : 0)
+  })
+
+  return found
+}
+
+/* ------------------------------------------------------------------ */
+/* Live search (official RUTUBE API)                                  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Can the current host run the dynamic search? Inside Lampa the request goes
+ * through Lampa.Reguest.native (native HTTP on Android, no browser CORS). Node
+ * tools call the same official API directly. Both are honest transports; no
+ * own server, proxy or relay is involved.
+ */
+function liveConfigured() {
+  if (typeof window === 'undefined') return true
+  return !!(window.Lampa && typeof window.Lampa.Reguest === 'function')
+}
+
+/**
+ * Ask the official search API for the card title (+ year).
+ *
+ * @param {object} query {title, year, ...}
+ * @param {object} options {limit, base}
+ * @returns {Promise<{ok:boolean, items:Array, error:string, code:string, url:string}>}
+ */
+function liveSearch(query, options) {
+  options = options || {}
+
+  var title = String(query && (query.title || query.name || query.original_title) || '').replace(/^\s+|\s+$/g, '')
+  var year = String(query && query.year || '').slice(0, 4)
+  var text = year ? title + ' ' + year : title
+
+  if (!title) {
+    return Promise.resolve({ ok: false, items: [], error: 'Пустой запрос', code: 'empty', url: '' })
+  }
+
+  var limit = Math.max(1, Math.min(50, Number(options.limit) || 50))
+  var url = rutubeSearch.apiUrl(text, { limit: limit, page: 1 })
+
+  // In Lampa always use the native request path. Outside the app (Node build
+  // tools and tests) the same URL is fetched directly; there is no server of
+  // our own and no relay setting in either case.
+  var native = options.transport === 'native' ||
+    (options.transport !== 'http' && typeof window !== 'undefined' &&
+      !!window.Lampa && typeof window.Lampa.Reguest === 'function')
+  var send = native
+    ? http.nativeJson(url, { timeout: 12000 })
+    : http.json(url, { timeout: 12000, retries: 0 })
+
+  return send.then(function (result) {
+    var payload = rutubeSearch.unwrap(result && result.data)
+    var records = payload ? rutubeSearch.records(payload, query) : []
+
+    if (!payload) {
+      return {
+        ok: false,
+        items: [],
+        error: 'Ответ не похож на выдачу RUTUBE',
+        code: 'schema',
+        url: url
+      }
+    }
+
+    store.diagPush('rutube', 'живой поиск: «' + text + '» → ' + records.length + ' фильмов')
+
+    return { ok: true, items: records.map(toItem).filter(Boolean), records: records, error: '', code: 'ok', url: url }
+  }).catch(function (error) {
+    var code = error && error.code ? error.code : 'error'
+    var message = error && error.message ? error.message : String(error)
+
+    store.diagPush('rutube', 'живой поиск не удался (' + code + '): ' + message)
+
+    return { ok: false, items: [], error: message, code: code, url: url }
+  })
+}
+
+/**
+ * Live records first, then any confident index matches not already present.
+ * A blocked live request is reported in diagnostics, never as "nothing found".
+ */
+function liveAndIndex(query, options) {
+  return liveSearch(query, options).then(function (live) {
+    return indexSearch(query).then(function (known) {
+      var out = []
+      var seen = {}
+
+      for (var i = 0; i < live.items.length; i++) {
+        var item = live.items[i]
+
+        seen[String(item.externalVideoId)] = true
+        item.live = true
+        out.push(item)
+      }
+
+      for (var j = 0; j < known.length; j++) {
+        var id = String(known[j].externalVideoId || '')
+
+        if (id && seen[id]) continue
+
+        out.push(known[j])
+      }
+
+      out.live = {
+        ok: live.ok,
+        error: live.error,
+        code: live.code,
+        url: live.url,
+        count: live.items.length
+      }
+
+      return out
+    })
+  })
+}
+
+/* ------------------------------------------------------------------ */
+/* Seasons and episodes                                               */
+/* ------------------------------------------------------------------ */
+
+function episodeRecordsOf(item) {
+  if (!item) return []
+
+  if (util.isArray(item.episodeRecords) && item.episodeRecords.length) return item.episodeRecords
+
+  var all = items()
+  var wanted = util.normalizeTitle(item.seriesTitle || item.title)
+
+  return all.filter(function (record) {
+    return record.type === 'serial' && util.normalizeTitle(record.series_title || record.title) === wanted
+  })
+}
+
+/**
+ * Real seasons from real episode records. Never invents a season.
+ * @returns {Promise<Array<{season:number, episodes:number}>>}
+ */
+function getSeasons(item) {
+  var records = episodeRecordsOf(item)
+
+  if (!records.length) return Promise.resolve([])
+
+  var map = {}
+
+  for (var i = 0; i < records.length; i++) {
+    var season = Number(records[i].season) || 1
+
+    if (!map[season]) map[season] = 0
+
+    map[season]++
+  }
+
+  var seasons = Object.keys(map).map(function (key) {
+    return { season: Number(key), episodes: map[key] }
+  })
+
+  seasons.sort(function (a, b) { return a.season - b.season })
+
+  return Promise.resolve(seasons)
+}
+
+/**
+ * Real episodes of one season, numerically sorted by RUTUBE's own episode
+ * number (not by array position, which changes between rebuilds).
+ *
+ * @param {object} item
+ * @param {number|object} season season number or {season}
+ * @returns {Promise<Array>}
+ */
+function getEpisodes(item, season) {
+  var records = episodeRecordsOf(item)
+
+  if (!records.length) return Promise.resolve([])
+
+  var wanted = Number(season && (typeof season === 'object' ? season.season : season)) || 0
+  var out = []
+
+  for (var i = 0; i < records.length; i++) {
+    var record = records[i]
+    var recordSeason = Number(record.season) || 1
+
+    if (wanted && recordSeason !== wanted) continue
+
+    var id = rutubeUrl.normalizeId(record.id)
+
+    if (!id) continue
+
+    out.push({
+      season: recordSeason,
+      episode: Number(record.episode) || 0,
+      title: cleanName(record.title),
+      externalVideoId: id,
+      embedUrl: rutubeUrl.embedUrl(id),
+      pageUrl: rutubeUrl.pageUrl(id),
+      duration: Number(record.duration) || 0,
+      voice: 'Оригинал',
+      voiceId: 'original',
+      quality: 'auto'
+    })
+  }
+
+  out.sort(function (a, b) {
+    if (a.season !== b.season) return a.season - b.season
+
+    return a.episode - b.episode
+  })
+
+  return Promise.resolve(out)
+}
+
+/* ------------------------------------------------------------------ */
+/* Streams                                                            */
+/* ------------------------------------------------------------------ */
+
+function getVoices(item) {
+  return getStreams(item).then(function (streams) {
+    return common.voicesOf(streams)
+  })
+}
+
+function getStreams(item, options) {
+  if (!item) return Promise.resolve([])
+
+  options = options || {}
+
+  // An episode request carries explicit coordinates; otherwise the card's
+  // own record is used.
+  var episodeId = options.episodeId || options.externalVideoId || ''
+  var id = rutubeUrl.normalizeId(episodeId || item.externalVideoId || item.external_id || item.sourceUrl || item.url || '')
+
+  if (!id && item.episodeRecords && item.episodeRecords.length) {
+    var wanted = Number(options.episode) || Number(item.episodeNumber) || 0
+    var wantedSeason = Number(options.season) || Number(item.seasonNumber) || 0
+
+    for (var i = 0; i < item.episodeRecords.length; i++) {
+      var record = item.episodeRecords[i]
+
+      if (wantedSeason && Number(record.season) !== wantedSeason) continue
+      if (wanted && Number(record.episode) !== wanted) continue
+
+      id = rutubeUrl.normalizeId(record.id)
+      break
+    }
+  }
+
+  if (!id) {
+    var parsed = rutubeUrl.parse(item.sourceUrl || item.pageUrl || item.url || '')
+
+    if (parsed) id = parsed.video_id
+  }
+
+  if (!id) return Promise.resolve([])
+
+  var stream = common.normalizeStream(PROVIDER, item, {
+    id: 'rutube-embed-' + id,
+    embedUrl: rutubeUrl.embedUrl(id),
+    pageUrl: rutubeUrl.pageUrl(id),
+    playbackMode: 'rutube_embed',
+    type: 'embed',
+    quality: 'auto',
+    voice: 'Оригинал',
+    voiceId: 'original',
+    original: true,
+    ads: true, // RUTUBE shows its own advertising; TVSMART never removes it.
+    externalVideoId: id,
+    season: Number(options.season) || item.seasonNumber || 0,
+    episode: Number(options.episode) || item.episodeNumber || 0,
+    note: 'Официальный плеер RUTUBE. Прямой видеофайл не запрашивается.'
+  })
+
+  stream.itemId = item.id
+  stream.externalVideoId = id
+
+  return Promise.resolve([stream])
+}
+
+function resolveStream(stream) {
+  if (!stream) return Promise.reject(new Error('RUTUBE: нет потока'))
+
+  var id = rutubeUrl.normalizeId(stream.externalVideoId || stream.external_video_id || '')
+
+  if (!id) {
+    var parsed = rutubeUrl.parse(stream.embedUrl || stream.pageUrl || stream.url || '')
+
+    if (!parsed) return Promise.reject(new Error('RUTUBE: не удалось разобрать публичную ссылку'))
+
+    id = parsed.video_id
+  }
+
+  var embed = rutubeUrl.embedUrl(id)
+
+  if (!rutubeUrl.isRutubeHost(util.hostOf(embed))) {
+    return Promise.reject(new Error('RUTUBE: embed-адрес не принадлежит домену RUTUBE'))
+  }
+
+  return Promise.resolve(util.assign({}, stream, {
+    embedUrl: embed,
+    pageUrl: rutubeUrl.pageUrl(id),
+    externalVideoId: id,
+    playbackMode: 'rutube_embed'
+  }))
+}
+
+/* ------------------------------------------------------------------ */
+/* Manual URL and health                                              */
+/* ------------------------------------------------------------------ */
+
+function itemFromUrl(url, options) {
+  options = options || {}
+
+  var parsed = rutubeUrl.parse(url)
+
+  if (!parsed) return null
+
+  var match = null
+
+  for (var i = 0; i < items().length; i++) {
+    if (String(items()[i].id) === parsed.video_id) {
+      match = items()[i]
+      break
+    }
+  }
+
+  if (match) return toItem(match)
+
+  var item = toItem({
+    id: parsed.video_id,
+    title: options.title || ('RUTUBE ' + parsed.video_id),
+    type: 'movie'
+  })
+
+  if (!item) return null
+
+  item.manual = true
+
+  return item
+}
+
+function init() {
+  return load().then(function () { return true }).catch(function () { return true })
+}
+
+function list() {
+  var all = items()
+  var out = []
+  var seenSeries = {}
+
+  for (var i = 0; i < all.length; i++) {
+    var item = toItem(all[i])
+
+    if (!item) continue
+
+    if (item.type === 'serial') {
+      var key = util.normalizeTitle(item.seriesTitle || item.title)
+
+      if (seenSeries[key]) continue
+
+      seenSeries[key] = true
+    }
+
+    out.push(item)
+  }
+
+  return out
+}
+
+function healthCheck() {
+  var url = rutubeUrl.pageUrl((items()[0] && items()[0].id) || '')
+
+  return new Promise(function (resolve) {
+    var started = util.now()
+
+    if (!items().length) {
+      resolve({ ok: false, status: 'empty', detail: 'Индекс RUTUBE пуст: нет подтверждённых записей', ms: 0 })
+      return
+    }
+
+    http.text(url, { timeout: 6000, retries: 0 }).then(function (result) {
+      resolve({
+        ok: true,
+        status: 'ok',
+        detail: 'rutube.ru отвечает (HTTP ' + (result.meta.status || 0) + '), записей в индексе: ' + items().length,
+        ms: Math.round(util.now() - started)
+      })
+    }).catch(function (error) {
+      resolve({
+        ok: false,
+        status: error.code === 'cors' || error.code === 'timeout' ? 'unknown' : 'error',
+        detail: 'rutube.ru: ' + (error.message || error) + ' · записей: ' + items().length,
+        ms: Math.round(util.now() - started)
+      })
+    })
+  })
+}
+
+function destroy() {
+  state.items = null
+
+  return Promise.resolve(true)
+}
+
+function catalogState() {
+  var all = items()
+  var movies = 0
+  var episodes = 0
+
+  for (var i = 0; i < all.length; i++) {
+    if (all[i].type === 'serial') episodes++
+    else movies++
+  }
+
+  return {
+    updated: state.updated || (BUNDLED && BUNDLED.updated) || '',
+    count: all.length,
+    movies: movies,
+    episodes: episodes,
+    remote: state.remote,
+    error: state.error
+  }
+}
+
+module.exports = {
+  id: PROVIDER.id,
+  name: PROVIDER.name,
+  description: PROVIDER.description,
+  kind: PROVIDER.kind,
+  enabled: PROVIDER.enabled,
+  status: PROVIDER.status,
+  init: init,
+  list: list,
+  search: search,
+  indexSearch: indexSearch,
+  liveSearch: liveSearch,
+  liveConfigured: liveConfigured,
+  getSeasons: getSeasons,
+  getEpisodes: getEpisodes,
+  getVoices: getVoices,
+  getStreams: getStreams,
+  resolveStream: resolveStream,
+  healthCheck: healthCheck,
+  destroy: destroy,
+  itemFromUrl: itemFromUrl,
+  catalogState: catalogState,
+  load: load
+}
+    });
+
+    __define("data/sources/rutube-index", function (module) {
+        module.exports = {"schema":1,"note":"Индекс RUTUBE, собранный tools/build-rutube-index.js из официального публичного API rutube.ru/api. Содержит только метаданные и публичные ID; видео воспроизводится в официальном встроенном плеере RUTUBE. API не отдаёт CORS-заголовки, поэтому вызовы выполняются на этапе сборки, а плагин читает этот статический файл с GitHub Pages.","provider":"rutube","updated":"2026-12-13","built_at":"2026-12-13T17:07:22.980Z","counts":{"total":302,"movies":178,"episodes":124,"series":11},"items":[{"id":"bcd6c5d1b886b1531ddd957fd1102d89","title":"18+ Русский боевик.\"КАВКАЗСКИЙ ПЛЕННИК\".Хороший фильм.","original_title":"","year":0,"duration":5519,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Epic Pranks","poster":"https://pic.rtbcdn.ru/video/7f/8b/7f8b672c24f738aa685ac861e6aa6c1e.jpg","page_url":"https://rutube.ru/video/bcd6c5d1b886b1531ddd957fd1102d89/","embed_url":"https://rutube.ru/play/embed/bcd6c5d1b886b1531ddd957fd1102d89","origin":"Кавказская пленница"},{"id":"dfa206856673dcff546fc58458b87096","title":"Акула: Начало","original_title":"","year":2021,"duration":6336,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Звериный мир: удивительные открытия","poster":"https://pic.rtbcdn.ru/video/2025-04-17/f7/6f/f76f6a9bca19b7adb3a6a2c5905ff88e.jpg","page_url":"https://rutube.ru/video/dfa206856673dcff546fc58458b87096/","embed_url":"https://rutube.ru/play/embed/dfa206856673dcff546fc58458b87096","origin":"Начало"},{"id":"140b601c96e31025ae3d3d5924d8a8d3","title":"Апокалипсис Z: Начало конца","original_title":"","year":2024,"duration":7081,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-11-02/89/84/89844cc4959bcf78b1b3c9db0f0bf19f.jpg","page_url":"https://rutube.ru/video/140b601c96e31025ae3d3d5924d8a8d3/","embed_url":"https://rutube.ru/play/embed/140b601c96e31025ae3d3d5924d8a8d3","origin":"Начало"},{"id":"6ccfd23f96380fb166fcc004b2e122ed","title":"АУДИОКНИГА: РОМАН СЛУЖЕБНЫЙ: ЗАПРЕЩЕНО, НО... СЛУШАТЬ ЛЮБОВНЫЙ РОМАН","original_title":"","year":0,"duration":19221,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ЭКСКЛЮЗИВНЫЕ ЛЮБОВНЫЕ РОМАНЫ","poster":"https://pic.rtbcdn.ru/video/2026-01-15/86/10/86100fbe19789cb02ea539223930ace6.jpg","page_url":"https://rutube.ru/video/6ccfd23f96380fb166fcc004b2e122ed/","embed_url":"https://rutube.ru/play/embed/6ccfd23f96380fb166fcc004b2e122ed","origin":"Служебный роман"},{"id":"1a7baf7b3eb80925774b0174b1e2c0f9","title":"Бриллиантовая рука","original_title":"","year":1968,"duration":5973,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/e0/81/e081dd88129632333a2db734f0fc083e.jpg","page_url":"https://rutube.ru/video/1a7baf7b3eb80925774b0174b1e2c0f9/","embed_url":"https://rutube.ru/play/embed/1a7baf7b3eb80925774b0174b1e2c0f9","origin":"Кавказская пленница"},{"id":"a5d12ed358175b292d71cab1deb4004e","title":"Бэтмен: Начало","original_title":"Batman Begins","year":2005,"duration":8404,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/a7/57/a757c72e223b514ba1373600689841be.jpg","page_url":"https://rutube.ru/video/a5d12ed358175b292d71cab1deb4004e/","embed_url":"https://rutube.ru/play/embed/a5d12ed358175b292d71cab1deb4004e","origin":"Начало"},{"id":"48dd5b9abcc748861ff7625bc6daa433","title":"Бэтмен: Начало","original_title":"","year":2005,"duration":8403,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/e6/12/e612102ac973689c52d34ad1d0c20e88.jpg","page_url":"https://rutube.ru/video/48dd5b9abcc748861ff7625bc6daa433/","embed_url":"https://rutube.ru/play/embed/48dd5b9abcc748861ff7625bc6daa433","origin":"Начало"},{"id":"f5396244ecb176301a662002077a826e","title":"Бэтмен: Начало","original_title":"","year":2005,"duration":8403,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ТВОЙ КИНОТЕАТР | MOVIE TIME CINEMA","poster":"https://pic.rtbcdn.ru/video/2025-01-07/f5/e2/f5e2a9a10c45aa35b6da9b4f4b7f79af.jpg","page_url":"https://rutube.ru/video/f5396244ecb176301a662002077a826e/","embed_url":"https://rutube.ru/play/embed/f5396244ecb176301a662002077a826e","origin":"Начало"},{"id":"86438421a2e46c25f0c0baaa8fb63606","title":"Бэтмен: Начало","original_title":"","year":2005,"duration":8403,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ВСЕЛЕННАЯ DC | ФИЛЬМЫ, СЕРИАЛЫ, МУЛЬТФИЛЬМЫ","poster":"https://pic.rtbcdn.ru/video/2026-10-08/33/3a/333a222f7cda0d76e4fdc1658b3c8fd3.jpg","page_url":"https://rutube.ru/video/86438421a2e46c25f0c0baaa8fb63606/","embed_url":"https://rutube.ru/play/embed/86438421a2e46c25f0c0baaa8fb63606","origin":"Начало"},{"id":"91ef93c31120d220ca060ac5fc2ce312","title":"Ворон","original_title":"","year":1994,"duration":6113,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-09/9b/ca/9bca140cfc00a1c9b9b11dfd2499d7de.jpg","page_url":"https://rutube.ru/video/91ef93c31120d220ca060ac5fc2ce312/","embed_url":"https://rutube.ru/play/embed/91ef93c31120d220ca060ac5fc2ce312","origin":"Воронины"},{"id":"785f382fa2d505865757d2792f89d1d9","title":"Голубая лагуна","original_title":"","year":2012,"duration":5337,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-11-11/13/fa/13fa1505641056b82c0833dd1e68ae00.jpg","page_url":"https://rutube.ru/video/785f382fa2d505865757d2792f89d1d9/","embed_url":"https://rutube.ru/play/embed/785f382fa2d505865757d2792f89d1d9","origin":"Любовь и голуби"},{"id":"7ac9df1b7bc81d726262bc363bece056","title":"Дайте жалобную книгу","original_title":"","year":1964,"duration":5374,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/2026-05-22/e7/74/e77441287f6d2d76916cde6c107c726f.jpg","page_url":"https://rutube.ru/video/7ac9df1b7bc81d726262bc363bece056/","embed_url":"https://rutube.ru/play/embed/7ac9df1b7bc81d726262bc363bece056","origin":"Джентльмены удачи"},{"id":"9db8bbbc998beb5ee1b909ef3c8560c8","title":"ДЕРЕВЕНСКАЯ КОМЕДИЯ ДО СЛЁЗ! Стоит каждой минуты просмотра! Сериал","original_title":"","year":0,"duration":8556,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Стас. Телефон","poster":"https://pic.rtbcdn.ru/video/2026-07-04/21/f4/21f4e7c1890132838d2a03e3d83ce1e8.jpg","page_url":"https://rutube.ru/video/9db8bbbc998beb5ee1b909ef3c8560c8/","embed_url":"https://rutube.ru/play/embed/9db8bbbc998beb5ee1b909ef3c8560c8","origin":"Сваты"},{"id":"6705d48da427975f50191bfed514e7bd","title":"Джейсон Стэйтем в фильме Гая Ричи- ОПЕРАЦИЯ ФОРТУНА","original_title":"","year":0,"duration":6821,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Из жизни Симки","poster":"https://pic.rtbcdn.ru/video/2026-07-09/22/1a/221a1c300cf3fee7d8270c48ff214ef4.jpg","page_url":"https://rutube.ru/video/6705d48da427975f50191bfed514e7bd/","embed_url":"https://rutube.ru/play/embed/6705d48da427975f50191bfed514e7bd","origin":"Операция Ы"},{"id":"8f50ed5a7841ff1418671a3c6b7440d4","title":"Джентльмены удачи","original_title":"","year":1971,"duration":5204,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/42/47/42473f488c765b1e576993ccb679a41f.jpg","page_url":"https://rutube.ru/video/8f50ed5a7841ff1418671a3c6b7440d4/","embed_url":"https://rutube.ru/play/embed/8f50ed5a7841ff1418671a3c6b7440d4","origin":"Джентльмены удачи"},{"id":"f878e03403dcf11ca6985878cbcdfb1a","title":"Джентльмены удачи","original_title":"","year":1971,"duration":4991,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные ария","poster":"https://pic.rtbcdn.ru/video/2026-10-07/bd/5c/bd5c4bd1e6203909743604449d36039a.jpg","page_url":"https://rutube.ru/video/f878e03403dcf11ca6985878cbcdfb1a/","embed_url":"https://rutube.ru/play/embed/f878e03403dcf11ca6985878cbcdfb1a","origin":"Джентльмены удачи"},{"id":"aa500e601054749b09c17de5a5332582","title":"Джентльмены удачи","original_title":"","year":0,"duration":4993,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мосфильм Тифлокомментарии","poster":"https://pic.rtbcdn.ru/video/a5/22/a522517861c5eb13894a6a0c89bcfdce.jpg","page_url":"https://rutube.ru/video/aa500e601054749b09c17de5a5332582/","embed_url":"https://rutube.ru/play/embed/aa500e601054749b09c17de5a5332582","origin":"Джентльмены удачи"},{"id":"955cdcd2721b70a3f7db00a09edb86c9","title":"Джентльмены удачи","original_title":"","year":0,"duration":6144,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мастер бытовых техник","poster":"https://pic.rtbcdn.ru/video/2026-10-07/79/a8/79a8e38a445c5a3cd6994ac477128edb.jpg","page_url":"https://rutube.ru/video/955cdcd2721b70a3f7db00a09edb86c9/","embed_url":"https://rutube.ru/play/embed/955cdcd2721b70a3f7db00a09edb86c9","origin":"Джентльмены удачи"},{"id":"a019d24fdfada57317e02260d54744ef","title":"ДОМАШНИЕ БУДНИ. ДИЛЕММА - НЕ ЗНАЮ, ЧТО И ДЕЛАТЬ? ВЛОГ. Воронина Лайф❤️","original_title":"","year":0,"duration":3096,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Воронина Лайф","poster":"https://pic.rtbcdn.ru/video/2026-12-01/ca/92/ca92232ce2cfe4155f2194e75d68bee3.jpg","page_url":"https://rutube.ru/video/a019d24fdfada57317e02260d54744ef/","embed_url":"https://rutube.ru/play/embed/a019d24fdfada57317e02260d54744ef","origin":"Воронины"},{"id":"2bcaeedd761d1b30ceda9c4e25da3301","title":"ДОМАШНИЙ ВЛОГ. Воронина Лайф❤️","original_title":"","year":0,"duration":3521,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Воронина Лайф","poster":"https://pic.rtbcdn.ru/video/2026-11-18/18/1e/181ec459624760689be9d8a55d604d43.jpg","page_url":"https://rutube.ru/video/2bcaeedd761d1b30ceda9c4e25da3301/","embed_url":"https://rutube.ru/play/embed/2bcaeedd761d1b30ceda9c4e25da3301","origin":"Воронины"},{"id":"0003ba66fe7d6d814ffdf79c2dc00940","title":"Екатерина Воронина","original_title":"","year":1957,"duration":5491,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Союздетфильм","poster":"https://pic.rtbcdn.ru/video/ab/2f/ab2f0be4d02e5be35aa56a84e8dd3979.jpg","page_url":"https://rutube.ru/video/0003ba66fe7d6d814ffdf79c2dc00940/","embed_url":"https://rutube.ru/play/embed/0003ba66fe7d6d814ffdf79c2dc00940","origin":"Воронины"},{"id":"56fcb44b30611241d9f089579591f719","title":"Зигзаг удачи","original_title":"","year":1968,"duration":4968,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/a0/95/a095e5950719722e83dde990dd0d152c.png","page_url":"https://rutube.ru/video/56fcb44b30611241d9f089579591f719/","embed_url":"https://rutube.ru/play/embed/56fcb44b30611241d9f089579591f719","origin":"Джентльмены удачи"},{"id":"de108b940b59e5e9d361077328ca9201","title":"Иван Васильевич меняет профессию","original_title":"","year":1973,"duration":5274,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/20/bf/20bf211ef9fc2f4fb098d2293a8c3f7e.jpg","page_url":"https://rutube.ru/video/de108b940b59e5e9d361077328ca9201/","embed_url":"https://rutube.ru/play/embed/de108b940b59e5e9d361077328ca9201","origin":"Джентльмены удачи"},{"id":"1c9beecd4ad2a30ef9294477e98658d7","title":"Интерны","original_title":"","year":0,"duration":3007,"type":"movie","season":0,"episode":2,"compilation":true,"official":false,"author":"maybe gli_ee","poster":"https://pic.rtbcdn.ru/video/2026-11-14/5e/0a/5e0a4117749301bd8e82d5e4e5cf50a7.jpg","page_url":"https://rutube.ru/video/1c9beecd4ad2a30ef9294477e98658d7/","embed_url":"https://rutube.ru/play/embed/1c9beecd4ad2a30ef9294477e98658d7","origin":"Интерны"},{"id":"1bc972393952c8949e8d42a3d53a8597","title":"ИНТЕРНЫ: 1 сезон","original_title":"22- @TNT_serials","year":0,"duration":4027,"type":"movie","season":0,"episode":24,"compilation":true,"official":false,"author":"Технический парк","poster":"https://pic.rtbcdn.ru/video/2026-10-08/ac/fc/acfcf5de5e0259fd1dd1fbefd3c31587.jpg","page_url":"https://rutube.ru/video/1bc972393952c8949e8d42a3d53a8597/","embed_url":"https://rutube.ru/play/embed/1bc972393952c8949e8d42a3d53a8597","origin":"Интерны"},{"id":"55f6c6efc51e702e6ef5dbe85512106a","title":"ИНТЕРНЫ: 2 сезон","original_title":"49- @TNT_serials","year":0,"duration":4182,"type":"movie","season":0,"episode":51,"compilation":true,"official":false,"author":"Электромеханик-герой","poster":"https://pic.rtbcdn.ru/video/2026-11-04/28/71/28713918648fe80b8d1512cf4a729311.jpg","page_url":"https://rutube.ru/video/55f6c6efc51e702e6ef5dbe85512106a/","embed_url":"https://rutube.ru/play/embed/55f6c6efc51e702e6ef5dbe85512106a","origin":"Интерны"},{"id":"feaa4f5ec26b54f5272625f7fec74a9f","title":"ИНТЕРНЫ: 2 сезон","original_title":"4- @TNT_serials","year":0,"duration":4179,"type":"movie","season":0,"episode":6,"compilation":true,"official":false,"author":"Бытовая акула","poster":"https://pic.rtbcdn.ru/video/2026-12-04/d0/19/d019882d1b75b1b8e7571cb8c7b274d8.jpg","page_url":"https://rutube.ru/video/feaa4f5ec26b54f5272625f7fec74a9f/","embed_url":"https://rutube.ru/play/embed/feaa4f5ec26b54f5272625f7fec74a9f","origin":"Интерны"},{"id":"47bab6c31c688ee0d6c64f96e07ef2e9","title":"ИНТЕРНЫ: 2 сезон","original_title":"16- @TNT_serials","year":0,"duration":4177,"type":"movie","season":0,"episode":18,"compilation":true,"official":false,"author":"Домашняя техника","poster":"https://pic.rtbcdn.ru/video/2026-10-08/03/66/036698c19b8a3532263a71319b6e8afa.jpg","page_url":"https://rutube.ru/video/47bab6c31c688ee0d6c64f96e07ef2e9/","embed_url":"https://rutube.ru/play/embed/47bab6c31c688ee0d6c64f96e07ef2e9","origin":"Интерны"},{"id":"fe7453a5a53f16ca0689da4a8d740344","title":"ИНТЕРНЫ: 2 сезон","original_title":"7- @TNT_serials","year":0,"duration":4014,"type":"movie","season":0,"episode":9,"compilation":true,"official":false,"author":"Ремонтный мистицизм","poster":"https://pic.rtbcdn.ru/video/2026-10-08/db/78/db785e3001586efdd1e1d365af42738c.jpg","page_url":"https://rutube.ru/video/fe7453a5a53f16ca0689da4a8d740344/","embed_url":"https://rutube.ru/play/embed/fe7453a5a53f16ca0689da4a8d740344","origin":"Интерны"},{"id":"d5c4ce2d727dce9fa3c4001422199333","title":"ИНТЕРНЫ: 2 сезон","original_title":"10- @TNT_serials","year":0,"duration":4223,"type":"movie","season":0,"episode":12,"compilation":true,"official":false,"author":"Комфорт в домашней обстановке","poster":"https://pic.rtbcdn.ru/video/2026-10-08/e9/5b/e95b452b7ae5500358dcc05953428d98.jpg","page_url":"https://rutube.ru/video/d5c4ce2d727dce9fa3c4001422199333/","embed_url":"https://rutube.ru/play/embed/d5c4ce2d727dce9fa3c4001422199333","origin":"Интерны"},{"id":"3b2c486b5d3b8cb8c6410604ac641c25","title":"ИНТЕРНЫ: 3 сезон","original_title":"","year":0,"duration":4107,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовая техника в услуге вашего автомобиля","poster":"https://pic.rtbcdn.ru/video/2026-11-03/f4/82/f4828f18ca18a79a4f003d9dfd75862a.jpg","page_url":"https://rutube.ru/video/3b2c486b5d3b8cb8c6410604ac641c25/","embed_url":"https://rutube.ru/play/embed/3b2c486b5d3b8cb8c6410604ac641c25","origin":"Интерны"},{"id":"28c71c854e6c2390e024ad971d0d4da4","title":"ИНТЕРНЫ: 3 сезон","original_title":"49- @TNT_serials","year":0,"duration":4116,"type":"movie","season":0,"episode":51,"compilation":true,"official":false,"author":"Герои ремонта","poster":"https://pic.rtbcdn.ru/video/2026-10-08/59/5e/595e7633ff9eee568461d6f90f3cb8dd.jpg","page_url":"https://rutube.ru/video/28c71c854e6c2390e024ad971d0d4da4/","embed_url":"https://rutube.ru/play/embed/28c71c854e6c2390e024ad971d0d4da4","origin":"Интерны"},{"id":"ea5099f11d1774dca7267180b4aa8651","title":"ИНТЕРНЫ: 3 сезон","original_title":"19- @TNT_serials","year":0,"duration":4116,"type":"movie","season":0,"episode":21,"compilation":true,"official":false,"author":"Ремонт бытовых устройств","poster":"https://pic.rtbcdn.ru/video/2026-10-08/6e/23/6e23302f7a6fa4bf3b11e3689bd39d75.jpg","page_url":"https://rutube.ru/video/ea5099f11d1774dca7267180b4aa8651/","embed_url":"https://rutube.ru/play/embed/ea5099f11d1774dca7267180b4aa8651","origin":"Интерны"},{"id":"fb78a02cb67f5b6383248775fa7dec8f","title":"ИНТЕРНЫ: 3 сезон","original_title":"16- @TNT_serials","year":0,"duration":4203,"type":"movie","season":0,"episode":18,"compilation":true,"official":false,"author":"Простой и быстрый ремонт","poster":"https://pic.rtbcdn.ru/video/2026-10-08/0c/80/0c80fb14f5401a298a73e06b2808bae1.jpg","page_url":"https://rutube.ru/video/fb78a02cb67f5b6383248775fa7dec8f/","embed_url":"https://rutube.ru/play/embed/fb78a02cb67f5b6383248775fa7dec8f","origin":"Интерны"},{"id":"aaf7db98908bb8b90a460a8595e2bebf","title":"ИНТЕРНЫ: 4 сезон","original_title":"37- @TNT_serials","year":0,"duration":4359,"type":"movie","season":0,"episode":39,"compilation":true,"official":false,"author":"Ремонтные герои","poster":"https://pic.rtbcdn.ru/video/2026-10-08/a9/71/a971fba0118aa8c60d6ec08c66bd2f5e.jpg","page_url":"https://rutube.ru/video/aaf7db98908bb8b90a460a8595e2bebf/","embed_url":"https://rutube.ru/play/embed/aaf7db98908bb8b90a460a8595e2bebf","origin":"Интерны"},{"id":"17465fc541700b94ebd5648423675100","title":"Интерстеллар","original_title":"Interstellar","year":2014,"duration":10144,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/74/a4/74a4ed2b725bb8fc28cf55cebf8af54e.jpg","page_url":"https://rutube.ru/video/17465fc541700b94ebd5648423675100/","embed_url":"https://rutube.ru/play/embed/17465fc541700b94ebd5648423675100","origin":"Интерстеллар"},{"id":"854ce20ade387f87041ca1e29e002448","title":"Интерстеллар","original_title":"","year":2014,"duration":10144,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/4b/0d/4b0d2743a399b56f8991b13be3ec2b74.jpg","page_url":"https://rutube.ru/video/854ce20ade387f87041ca1e29e002448/","embed_url":"https://rutube.ru/play/embed/854ce20ade387f87041ca1e29e002448","origin":"Интерстеллар"},{"id":"2f14b6a023091a7e8f0a817fea517942","title":"Интерстеллар","original_title":"","year":2014,"duration":10144,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"КИНОЧИЛЛ — фильмы и сериалы","poster":"https://pic.rtbcdn.ru/video/2026-01-04/7e/64/7e64309f1f4b81828abb8bdb74d81aa5.jpg","page_url":"https://rutube.ru/video/2f14b6a023091a7e8f0a817fea517942/","embed_url":"https://rutube.ru/play/embed/2f14b6a023091a7e8f0a817fea517942","origin":"Интерстеллар"},{"id":"615b673e86b6612a80155a60836d4637","title":"Интерстеллар","original_title":"","year":2014,"duration":10144,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ТВОЙ КИНОТЕАТР | MOVIE TIME CINEMA","poster":"https://pic.rtbcdn.ru/video/2024-11-29/65/8d/658de0c7f1f76acb15582070db9c0b77.jpg","page_url":"https://rutube.ru/video/615b673e86b6612a80155a60836d4637/","embed_url":"https://rutube.ru/play/embed/615b673e86b6612a80155a60836d4637","origin":"Интерстеллар"},{"id":"efc8d3d7de969a99b6f82e4062e5d0cc","title":"Интерстеллар","original_title":"","year":2014,"duration":10144,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотреть онлайн","poster":"https://pic.rtbcdn.ru/video/39/67/3967cb08dee43861bb67b247a75ec278.jpg","page_url":"https://rutube.ru/video/efc8d3d7de969a99b6f82e4062e5d0cc/","embed_url":"https://rutube.ru/play/embed/efc8d3d7de969a99b6f82e4062e5d0cc","origin":"Интерстеллар"},{"id":"9caf77252663bc0d7d20ef9e866618e8","title":"Интерстеллар","original_title":"","year":0,"duration":3639,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ASMR Fantasy","poster":"https://pic.rtbcdn.ru/video/eb/32/eb3241f96518991650648f8d4a5819b3.jpg","page_url":"https://rutube.ru/video/9caf77252663bc0d7d20ef9e866618e8/","embed_url":"https://rutube.ru/play/embed/9caf77252663bc0d7d20ef9e866618e8","origin":"Интерстеллар"},{"id":"993957d07ad13e2b7748b115aad405a6","title":"Интерстеллар","original_title":"Interstellar","year":2014,"duration":10144,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ПРАЙМ-ТАЙМ","poster":"https://pic.rtbcdn.ru/video/2025-01-08/a2/68/a26847fd52da12212b58a3da49c71c1c.jpg","page_url":"https://rutube.ru/video/993957d07ad13e2b7748b115aad405a6/","embed_url":"https://rutube.ru/play/embed/993957d07ad13e2b7748b115aad405a6","origin":"Интерстеллар"},{"id":"a1fd513cf71aedba0c9fa6bf6bd24ba4","title":"Интерстеллар","original_title":"","year":2014,"duration":10144,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотреть онлайн","poster":"https://pic.rtbcdn.ru/video/2025-01-06/a0/20/a02076e6cb6e28c0b38c5751d129c413.jpg","page_url":"https://rutube.ru/video/a1fd513cf71aedba0c9fa6bf6bd24ba4/","embed_url":"https://rutube.ru/play/embed/a1fd513cf71aedba0c9fa6bf6bd24ba4","origin":"Интерстеллар"},{"id":"2ca127b9ff2226a8d248a7aa1255bcde","title":"Интерстеллар - красивая Космическая музыка по мотивам фильма - Ambient Music","original_title":"","year":0,"duration":7590,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Аудиобиблиотека №1","poster":"https://pic.rtbcdn.ru/video/2025-01-30/c5/41/c541f45c347505e634858f4fe05c031e.jpg","page_url":"https://rutube.ru/video/2ca127b9ff2226a8d248a7aa1255bcde/","embed_url":"https://rutube.ru/play/embed/2ca127b9ff2226a8d248a7aa1255bcde","origin":"Интерстеллар"},{"id":"9950dfe315b5f3c1997f0cf9a4d8fa1e","title":"Интерстеллар – музыка и атмосфера","original_title":"","year":0,"duration":3637,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Fantasy atmosphere 💙","poster":"https://pic.rtbcdn.ru/video/2025-05-30/43/6e/436efb679750d87da92b7ca0b3dc65e6.jpg","page_url":"https://rutube.ru/video/9950dfe315b5f3c1997f0cf9a4d8fa1e/","embed_url":"https://rutube.ru/play/embed/9950dfe315b5f3c1997f0cf9a4d8fa1e","origin":"Интерстеллар"},{"id":"3cf0a3aa981fe62ac0ed1ad1b7970d31","title":"Интерстеллар другими глазами","original_title":"","year":0,"duration":8706,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Mr. Tube","poster":"https://pic.rtbcdn.ru/video/2025-02-16/70/e1/70e14c03c137ab1f572d594da36e2a94.jpg","page_url":"https://rutube.ru/video/3cf0a3aa981fe62ac0ed1ad1b7970d31/","embed_url":"https://rutube.ru/play/embed/3cf0a3aa981fe62ac0ed1ad1b7970d31","origin":"Интерстеллар"},{"id":"7c4efa87cc18739764b9435d39d81018","title":"Кавказская пленница","original_title":"","year":0,"duration":3318,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Танцы для развития женской эмоциональной выразительности","poster":"https://pic.rtbcdn.ru/video/f9/a4/f9a429a3d7ba4a70e157fe711e8799d9.jpg","page_url":"https://rutube.ru/video/7c4efa87cc18739764b9435d39d81018/","embed_url":"https://rutube.ru/play/embed/7c4efa87cc18739764b9435d39d81018","origin":"Кавказская пленница"},{"id":"2959f7a99504290930cc68951bd2f5ce","title":"Кавказская пленница, или Новые приключения Шурика","original_title":"","year":1966,"duration":4909,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/2b/5d/2b5d729e80b798262a487614acaf13f9.jpg","page_url":"https://rutube.ru/video/2959f7a99504290930cc68951bd2f5ce/","embed_url":"https://rutube.ru/play/embed/2959f7a99504290930cc68951bd2f5ce","origin":"Операция Ы"},{"id":"cb532b8ade9fab0ac6bcf78b5e02effb","title":"Кавказская пленница, или Новые приключения Шурика","original_title":"","year":1966,"duration":4870,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Экологический подход","poster":"https://pic.rtbcdn.ru/video/2026-06-25/0e/51/0e5192a853aa51079eae58c2107d2f5f.jpg","page_url":"https://rutube.ru/video/cb532b8ade9fab0ac6bcf78b5e02effb/","embed_url":"https://rutube.ru/play/embed/cb532b8ade9fab0ac6bcf78b5e02effb","origin":"Кавказская пленница"},{"id":"fc285cc5032329a03d0d7378b05f8640","title":"Кавказская пленница.","original_title":"","year":0,"duration":5735,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтный созвездие","poster":"https://pic.rtbcdn.ru/video/2026-11-10/b2/dc/b2dc7453da91554aa7986b5234e85985.jpg","page_url":"https://rutube.ru/video/fc285cc5032329a03d0d7378b05f8640/","embed_url":"https://rutube.ru/play/embed/fc285cc5032329a03d0d7378b05f8640","origin":"Кавказская пленница"},{"id":"9a0c6dccba255b0a4b6cf718fa415698","title":"КАК НАМ ВЫМОТАЛИ НЕРВЫ ПОКУПАТЕЛИ ДАЧИ... КАКИЕ ВОЗНИКЛИ СЛОЖНОСТИ??? Воронина Лайф❤️","original_title":"","year":0,"duration":3881,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Воронина Лайф","poster":"https://pic.rtbcdn.ru/video/2026-12-11/31/a0/31a0ec98cc81875ce7ded56cc0e80b57.jpg","page_url":"https://rutube.ru/video/9a0c6dccba255b0a4b6cf718fa415698/","embed_url":"https://rutube.ru/play/embed/9a0c6dccba255b0a4b6cf718fa415698","origin":"Воронины"},{"id":"267e6a0686abb811c1f236cb3d0c7a61","title":"Клим Жуков про","original_title":"","year":0,"duration":6150,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Дмитрий Пучков","poster":"https://pic.rtbcdn.ru/video/9a/d0/9ad0254fb1855e9d692813e6b6753997.jpg","page_url":"https://rutube.ru/video/267e6a0686abb811c1f236cb3d0c7a61/","embed_url":"https://rutube.ru/play/embed/267e6a0686abb811c1f236cb3d0c7a61","origin":"Интерстеллар"},{"id":"787acde47cd55ea477f6c143fdf5c773","title":"Комедия которую хочется советовать всем! - Сваты Искусство педагогики","original_title":"","year":0,"duration":8698,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовой специалист","poster":"https://pic.rtbcdn.ru/video/2026-10-09/92/45/924519ef683614df0fca502a74cec26b.jpg","page_url":"https://rutube.ru/video/787acde47cd55ea477f6c143fdf5c773/","embed_url":"https://rutube.ru/play/embed/787acde47cd55ea477f6c143fdf5c773","origin":"Сваты"},{"id":"70f1a21887e8e7c45aec78bfb86c188e","title":"Комедия от которой невозможно не смеяться - СВАТЫ 6","original_title":"","year":0,"duration":6066,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовая мастер","poster":"https://pic.rtbcdn.ru/video/2026-10-07/0f/fd/0ffd40912c0e9cf4aeaab1878ae1a1c4.jpg","page_url":"https://rutube.ru/video/70f1a21887e8e7c45aec78bfb86c188e/","embed_url":"https://rutube.ru/play/embed/70f1a21887e8e7c45aec78bfb86c188e","origin":"Сваты"},{"id":"02b7526317e153ef2fa9129f0fffa842","title":"Комедия покорила интернет! СВАТЫ. Кум-вор. Лучшие сериалы, фильмы HD","original_title":"","year":0,"duration":8634,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтный райский космический корабль-университет","poster":"https://pic.rtbcdn.ru/video/2026-10-07/f1/2a/f12ace97be346b67ad08f024704a5e98.jpg","page_url":"https://rutube.ru/video/02b7526317e153ef2fa9129f0fffa842/","embed_url":"https://rutube.ru/play/embed/02b7526317e153ef2fa9129f0fffa842","origin":"Сваты"},{"id":"58e2e9b16ee965569a912a8922c10a4c","title":"Кощей. Начало","original_title":"","year":0,"duration":5940,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤ ㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤ ㅤㅤㅤㅤㅤㅤㅤㅤ","poster":"https://pic.rtbcdn.ru/video/a0/3b/a03b198a30f483b1129e0bc18d9cb81e.jpg","page_url":"https://rutube.ru/video/58e2e9b16ee965569a912a8922c10a4c/","embed_url":"https://rutube.ru/play/embed/58e2e9b16ee965569a912a8922c10a4c","origin":"Начало"},{"id":"6c89cb3b3bf99deaa8c05b66e057ceba","title":"кухня последняя битва","original_title":"","year":0,"duration":6418,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Жизненная сила эзотерики","poster":"https://pic.rtbcdn.ru/video/b9/c0/b9c06b8a3cb2fc2b1da1842901e5ef8a.jpg","page_url":"https://rutube.ru/video/6c89cb3b3bf99deaa8c05b66e057ceba/","embed_url":"https://rutube.ru/play/embed/6c89cb3b3bf99deaa8c05b66e057ceba","origin":"Кухня"},{"id":"2eb1e50e9c6445a8353487fd2d0bc569","title":"Кухня. Война за отель","original_title":"","year":0,"duration":7250,"type":"movie","season":0,"episode":0,"compilation":true,"official":false,"author":"Ремонт бытовой техники - качество на все случаи жизни","poster":"https://pic.rtbcdn.ru/video/2026-10-07/ae/6f/ae6f8496b139699832765e753ee1c393.jpg","page_url":"https://rutube.ru/video/2eb1e50e9c6445a8353487fd2d0bc569/","embed_url":"https://rutube.ru/play/embed/2eb1e50e9c6445a8353487fd2d0bc569","origin":"Кухня"},{"id":"c44411ec5b6ae3fc9410d0a174ce7e4e","title":"Кухня. Война за отель","original_title":"","year":0,"duration":5879,"type":"movie","season":0,"episode":0,"compilation":true,"official":false,"author":"Бытовая азарт","poster":"https://pic.rtbcdn.ru/video/2026-12-04/e0/13/e01373863c0739bef85ad8ed1abe6a4c.jpg","page_url":"https://rutube.ru/video/c44411ec5b6ae3fc9410d0a174ce7e4e/","embed_url":"https://rutube.ru/play/embed/c44411ec5b6ae3fc9410d0a174ce7e4e","origin":"Кухня"},{"id":"6828fe304770767d566b4ca0123db3e4","title":"Кухня. Война за отель","original_title":"","year":0,"duration":5785,"type":"movie","season":0,"episode":0,"compilation":true,"official":false,"author":"Электронная медсестра","poster":"https://pic.rtbcdn.ru/video/2026-10-08/a1/d1/a1d1c58f3a4e141de2397d58c9bf5a1f.jpg","page_url":"https://rutube.ru/video/6828fe304770767d566b4ca0123db3e4/","embed_url":"https://rutube.ru/play/embed/6828fe304770767d566b4ca0123db3e4","origin":"Кухня"},{"id":"cc6649b0fbd9554eb693f032c3ab5c92","title":"Легендарные Сваты! Семейная комедия, которую обожают миллионы","original_title":"","year":0,"duration":8796,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Уютное жилье","poster":"https://pic.rtbcdn.ru/video/2026-10-08/03/9f/039f17c99ccb5769ce4051d3351d63dd.jpg","page_url":"https://rutube.ru/video/cc6649b0fbd9554eb693f032c3ab5c92/","embed_url":"https://rutube.ru/play/embed/cc6649b0fbd9554eb693f032c3ab5c92","origin":"Сваты"},{"id":"20dd39d84ae60ae897cc11fabd83c6d4","title":"Лига выдающихся джентльменов","original_title":"The League of Extraordinary Gentlemen","year":2003,"duration":6607,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/ae/96/ae967a3688ae726d15f5ea01cc73c855.jpg","page_url":"https://rutube.ru/video/20dd39d84ae60ae897cc11fabd83c6d4/","embed_url":"https://rutube.ru/play/embed/20dd39d84ae60ae897cc11fabd83c6d4","origin":"Джентльмены удачи"},{"id":"68781d890618ea50933ec020fd5060bf","title":"Любовь и голуби","original_title":"","year":1984,"duration":6317,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/2024-11-25/30/c6/30c6653b1cf7f2ab43d774d84ee572e8.jpg","page_url":"https://rutube.ru/video/68781d890618ea50933ec020fd5060bf/","embed_url":"https://rutube.ru/play/embed/68781d890618ea50933ec020fd5060bf","origin":"Любовь и голуби"},{"id":"0fe97d15052836021e6e9fccdf583501","title":"Любовь и голуби","original_title":"","year":1984,"duration":6318,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Сэкономь время и деньги","poster":"https://pic.rtbcdn.ru/video/2026-10-06/85/f0/85f0f8e3c8bf2fdf6226a6d190c1bc7e.jpg","page_url":"https://rutube.ru/video/0fe97d15052836021e6e9fccdf583501/","embed_url":"https://rutube.ru/play/embed/0fe97d15052836021e6e9fccdf583501","origin":"Любовь и голуби"},{"id":"5b552a15dad2802ef4d3e092c0bd5046","title":"Любовь и голуби","original_title":"","year":1984,"duration":6284,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовая техника в мастерских","poster":"https://pic.rtbcdn.ru/video/2026-10-09/d7/5b/d75b44b6acbbb9f73d0b27256ac2b985.jpg","page_url":"https://rutube.ru/video/5b552a15dad2802ef4d3e092c0bd5046/","embed_url":"https://rutube.ru/play/embed/5b552a15dad2802ef4d3e092c0bd5046","origin":"Любовь и голуби"},{"id":"52367f2e471577bd3a788c600218082c","title":"Любовь и голуби","original_title":"","year":0,"duration":6051,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мосфильм Тифлокомментарии","poster":"https://pic.rtbcdn.ru/video/41/0f/410f94019e6565cb4d327defc974b3cd.jpg","page_url":"https://rutube.ru/video/52367f2e471577bd3a788c600218082c/","embed_url":"https://rutube.ru/play/embed/52367f2e471577bd3a788c600218082c","origin":"Любовь и голуби"},{"id":"e7f8031769f7f4b316ec65b11a758b7a","title":"Любовь и голуби","original_title":"","year":0,"duration":7142,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"#Cosmos","poster":"https://pic.rtbcdn.ru/video/2024-11-26/6c/93/6c935f30b3b320c38b7aaa3e4f9d6344.jpg","page_url":"https://rutube.ru/video/e7f8031769f7f4b316ec65b11a758b7a/","embed_url":"https://rutube.ru/play/embed/e7f8031769f7f4b316ec65b11a758b7a","origin":"Любовь и голуби"},{"id":"2a6080e9da64defa0c325a295cfc3637","title":"Любовь и голуби","original_title":"","year":0,"duration":5348,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Центральный Дом Культуры р.п.Качуг","poster":"https://pic.rtbcdn.ru/video/2026-04-22/27/34/27347f69b6110a26efc6aae22d1f894e.jpg","page_url":"https://rutube.ru/video/2a6080e9da64defa0c325a295cfc3637/","embed_url":"https://rutube.ru/play/embed/2a6080e9da64defa0c325a295cfc3637","origin":"Любовь и голуби"},{"id":"1eab57ff236f5cf5fcb2e32cfb11c115","title":"Любовь и голуби","original_title":"","year":0,"duration":6390,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Церковь \"Лоза\"","poster":"https://pic.rtbcdn.ru/video/36/36/36367006e953f4eb2eaa878d7b7afc56.jpg","page_url":"https://rutube.ru/video/1eab57ff236f5cf5fcb2e32cfb11c115/","embed_url":"https://rutube.ru/play/embed/1eab57ff236f5cf5fcb2e32cfb11c115","origin":"Любовь и голуби"},{"id":"58fe82c2fefe9e175b5b2075e90f9592","title":"Любовь и голуби. Владимир Гуркин. Радиоспектакль 1986год.","original_title":"","year":0,"duration":7172,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Радиотеатр Дома","poster":"https://pic.rtbcdn.ru/video/e7/36/e736f311d30c2fa933bfee6e82f830a2.jpg","page_url":"https://rutube.ru/video/58fe82c2fefe9e175b5b2075e90f9592/","embed_url":"https://rutube.ru/play/embed/58fe82c2fefe9e175b5b2075e90f9592","origin":"Любовь и голуби"},{"id":"8647d5dc1e3fda6368ac580538a30d5b","title":"ЛЮБОВЬ И ГОЛУБИ=2026","original_title":"","year":0,"duration":4616,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"МОЙ КАНАЛ","poster":"https://pic.rtbcdn.ru/video/2026-03-13/53/e9/53e9f85217e1c7b66ec3b165113754ba.jpg","page_url":"https://rutube.ru/video/8647d5dc1e3fda6368ac580538a30d5b/","embed_url":"https://rutube.ru/play/embed/8647d5dc1e3fda6368ac580538a30d5b","origin":"Любовь и голуби"},{"id":"d8379eca1404f28704ae2a08c5e43a74","title":"Люди Икс: Начало. Росомаха","original_title":"X-Men Origins: Wolverine","year":2009,"duration":6441,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/79/47/79471de8f4340f14a4d095eea0fb7b77.jpg","page_url":"https://rutube.ru/video/d8379eca1404f28704ae2a08c5e43a74/","embed_url":"https://rutube.ru/play/embed/d8379eca1404f28704ae2a08c5e43a74","origin":"Начало"},{"id":"845e5e13fc77aa8847d7f89899af1ca1","title":"Люди Икс: Начало. Росомаха","original_title":"","year":2009,"duration":6444,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-11-11/42/77/42770f9338df0b8b0fadc8a77cb43e4d.jpg","page_url":"https://rutube.ru/video/845e5e13fc77aa8847d7f89899af1ca1/","embed_url":"https://rutube.ru/play/embed/845e5e13fc77aa8847d7f89899af1ca1","origin":"Начало"},{"id":"63bd9ddb15147acea22ae2b68f6c680c","title":"Миссия: Красный","original_title":"Red One","year":2024,"duration":7475,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/2024-11-12/0d/af/0daf7adfe6bad5acd7f747aae0f45a55.jpg","page_url":"https://rutube.ru/video/63bd9ddb15147acea22ae2b68f6c680c/","embed_url":"https://rutube.ru/play/embed/63bd9ddb15147acea22ae2b68f6c680c","origin":"Операция Ы"},{"id":"8350999291556691af33ce7736ca989c","title":"МНОГО ИНТЕРЕСНОГО! РАЗНОЕ... Воронина Лайф❤️","original_title":"","year":0,"duration":5260,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Воронина Лайф","poster":"https://pic.rtbcdn.ru/video/2026-11-06/97/ec/97ec40c5c4e3d431e2fc0e8deb255424.jpg","page_url":"https://rutube.ru/video/8350999291556691af33ce7736ca989c/","embed_url":"https://rutube.ru/play/embed/8350999291556691af33ce7736ca989c","origin":"Воронины"},{"id":"84269be0c89fcaa525e9f4b5a878f5df","title":"Монстры на каникулах","original_title":"","year":2012,"duration":5491,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мультимейшин","poster":"https://pic.rtbcdn.ru/video/2025-07-14/90/74/9074c7b8106523cefb69fcf08f1603d2.jpg","page_url":"https://rutube.ru/video/84269be0c89fcaa525e9f4b5a878f5df/","embed_url":"https://rutube.ru/play/embed/84269be0c89fcaa525e9f4b5a878f5df","origin":"Отель Элеон"},{"id":"4eb84094d4af3073fc32631492f10c73","title":"Москва слезам не верит","original_title":"","year":1979,"duration":8898,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Uncharted Territory","poster":"https://pic.rtbcdn.ru/video/2025-05-07/7e/6a/7e6a30abfd835a95c35a49c12b170fb4.jpg","page_url":"https://rutube.ru/video/4eb84094d4af3073fc32631492f10c73/","embed_url":"https://rutube.ru/play/embed/4eb84094d4af3073fc32631492f10c73","origin":"Москва слезам не верит"},{"id":"993a315cc6dbb860b88d1b1171e85d3b","title":"Москва слезам не верит","original_title":"","year":1979,"duration":4895,"type":"movie","season":0,"episode":2,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/2026-01-19/3c/bc/3cbc2877e2fb4cc5e1ef8256e9a1c576.jpg","page_url":"https://rutube.ru/video/993a315cc6dbb860b88d1b1171e85d3b/","embed_url":"https://rutube.ru/play/embed/993a315cc6dbb860b88d1b1171e85d3b","origin":"Москва слезам не верит"},{"id":"d5cf927c22d30b4199a654079713a682","title":"Москва слезам не верит","original_title":"","year":0,"duration":8536,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мосфильм Тифлокомментарии","poster":"https://pic.rtbcdn.ru/video/96/15/96152749ade3182ff93054e1f18162a4.jpg","page_url":"https://rutube.ru/video/d5cf927c22d30b4199a654079713a682/","embed_url":"https://rutube.ru/play/embed/d5cf927c22d30b4199a654079713a682","origin":"Москва слезам не верит"},{"id":"f5582183f59349180df8e7f40e2d9700","title":"Москва слезам не верит","original_title":"","year":0,"duration":14583,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"КультПросвет","poster":"https://pic.rtbcdn.ru/video/2026-10-25/9c/db/9cdbd05d8b1453314d02e3bc789544d7.jpg","page_url":"https://rutube.ru/video/f5582183f59349180df8e7f40e2d9700/","embed_url":"https://rutube.ru/play/embed/f5582183f59349180df8e7f40e2d9700","origin":"Москва слезам не верит"},{"id":"8573bdb070834d0c5d517542a133222f","title":"Москва слезам не верит","original_title":"","year":1979,"duration":4887,"type":"movie","season":0,"episode":2,"compilation":false,"official":false,"author":"Ремонтный анализ","poster":"https://pic.rtbcdn.ru/video/2026-10-06/bb/e7/bbe7e587a6c3d75f5ff1c08fbd649351.jpg","page_url":"https://rutube.ru/video/8573bdb070834d0c5d517542a133222f/","embed_url":"https://rutube.ru/play/embed/8573bdb070834d0c5d517542a133222f","origin":"Москва слезам не верит"},{"id":"b42c04f9cb3a6eed94c14f4e248f5703","title":"МОСКВА СЛЕЗАМ НЕ ВЕРИТ ВСЕ СЕРИИ ПОДРЯД","original_title":"","year":0,"duration":3556,"type":"movie","season":0,"episode":2,"compilation":false,"official":false,"author":"channel49191279","poster":"https://pic.rtbcdn.ru/video/2024-11-25/39/66/3966e3d247dffd2be83814e1974be742.jpg","page_url":"https://rutube.ru/video/b42c04f9cb3a6eed94c14f4e248f5703/","embed_url":"https://rutube.ru/play/embed/b42c04f9cb3a6eed94c14f4e248f5703","origin":"Москва слезам не верит"},{"id":"58dd33fc12193c8ef3e8a4e3a22f65be","title":"Москва слезам не верит Год: Страна: СССР Жанр: мелодрама, комедия Режиссер: Владимир Меньшов","original_title":"","year":1979,"duration":8898,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Водяные авантюры","poster":"https://pic.rtbcdn.ru/video/2025-05-06/94/23/9423aa1616ce82a4e8806bc626c653bd.jpg","page_url":"https://rutube.ru/video/58dd33fc12193c8ef3e8a4e3a22f65be/","embed_url":"https://rutube.ru/play/embed/58dd33fc12193c8ef3e8a4e3a22f65be","origin":"Москва слезам не верит"},{"id":"9c2585100040e60a356406c57139792f","title":"МОСКВА СЛЕЗАМ НЕ ВЕРИТ СМОТРЕТЬ СЕРИАЛ В КАЧЕСТВЕ 1080","original_title":"","year":0,"duration":3556,"type":"movie","season":0,"episode":2,"compilation":false,"official":false,"author":"channel49225185","poster":"https://pic.rtbcdn.ru/video/2024-11-26/78/5c/785c770822289afedc0a4c639e14c76e.jpg","page_url":"https://rutube.ru/video/9c2585100040e60a356406c57139792f/","embed_url":"https://rutube.ru/play/embed/9c2585100040e60a356406c57139792f","origin":"Москва слезам не верит"},{"id":"57bc5afacae5955cde7c91ca87442db1","title":"Москва слезам не верит, , драма, реж Владимир Меньшов, г","original_title":"","year":1979,"duration":4011,"type":"movie","season":0,"episode":1,"compilation":false,"official":false,"author":"Уютная Сборка","poster":"https://pic.rtbcdn.ru/video/2026-09-21/58/6d/586de7afd6b2c91890be81baef71104f.jpg","page_url":"https://rutube.ru/video/57bc5afacae5955cde7c91ca87442db1/","embed_url":"https://rutube.ru/play/embed/57bc5afacae5955cde7c91ca87442db1","origin":"Москва слезам не верит"},{"id":"9b6b897c7efe6793519eccc777c53fb6","title":"Москва слезам не верит, , драма, реж Владимир Меньшов, г","original_title":"","year":1979,"duration":4887,"type":"movie","season":0,"episode":2,"compilation":false,"official":false,"author":"Ремонтная команда","poster":"https://pic.rtbcdn.ru/video/2026-10-07/ed/9d/ed9d1826131c4ed6b50451711367d117.jpg","page_url":"https://rutube.ru/video/9b6b897c7efe6793519eccc777c53fb6/","embed_url":"https://rutube.ru/play/embed/9b6b897c7efe6793519eccc777c53fb6","origin":"Москва слезам не верит"},{"id":"8c6be4a7b76b162723ef685f34e8326c","title":"Москва слезам не верит. Всё только начинается\" – премьера в кинотеатре","original_title":"","year":0,"duration":5039,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Непростая связь","poster":"https://pic.rtbcdn.ru/video/2025-09-03/90/0d/900d8473aa55aa171659d63a6816dc05.jpg","page_url":"https://rutube.ru/video/8c6be4a7b76b162723ef685f34e8326c/","embed_url":"https://rutube.ru/play/embed/8c6be4a7b76b162723ef685f34e8326c","origin":"Москва слезам не верит"},{"id":"a436364cc8a60829e5b7ab7c108e5529","title":"Мультфильм Удача","original_title":"Luck","year":2022,"duration":6326,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мультимейшин","poster":"https://pic.rtbcdn.ru/video/b2/ae/b2ae29999b56d616d9dee2a88dedbcd8.jpg","page_url":"https://rutube.ru/video/a436364cc8a60829e5b7ab7c108e5529/","embed_url":"https://rutube.ru/play/embed/a436364cc8a60829e5b7ab7c108e5529","origin":"Джентльмены удачи"},{"id":"1652cd924476f590ce6872387a23d868","title":"Назад в будущее","original_title":"Back to the Future","year":1985,"duration":6964,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/2025-07-08/4b/88/4b88b8cbd81adc973c9a4c36e71a85c3.jpg","page_url":"https://rutube.ru/video/1652cd924476f590ce6872387a23d868/","embed_url":"https://rutube.ru/play/embed/1652cd924476f590ce6872387a23d868","origin":"Начало"},{"id":"b50bdec402cc216d1f19fe3fff830dd6","title":"Начало","original_title":"Inception","year":2010,"duration":8888,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/36/3b/363b6350693a922b4895b2bcd43d3c06.jpg","page_url":"https://rutube.ru/video/b50bdec402cc216d1f19fe3fff830dd6/","embed_url":"https://rutube.ru/play/embed/b50bdec402cc216d1f19fe3fff830dd6","origin":"Начало"},{"id":"27c335dcbef386ff6adfd3fb392465c0","title":"Начало","original_title":"","year":2010,"duration":8888,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/8c/5a/8c5ab14dad5707a53427609405f28e18.jpg","page_url":"https://rutube.ru/video/27c335dcbef386ff6adfd3fb392465c0/","embed_url":"https://rutube.ru/play/embed/27c335dcbef386ff6adfd3fb392465c0","origin":"Начало"},{"id":"67ed74894dd6c24233391f97a0ddea09","title":"Начало","original_title":"","year":2010,"duration":8888,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"КИНОЧИЛЛ — фильмы и сериалы","poster":"https://pic.rtbcdn.ru/video/2026-01-04/e2/23/e22306b39272dc619472d3cf687404c7.jpg","page_url":"https://rutube.ru/video/67ed74894dd6c24233391f97a0ddea09/","embed_url":"https://rutube.ru/play/embed/67ed74894dd6c24233391f97a0ddea09","origin":"Начало"},{"id":"05493f15f7393c99dbdeee2745219e97","title":"Начало","original_title":"","year":0,"duration":5169,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Киностудия Ленфильм","poster":"https://pic.rtbcdn.ru/video/53/2d/532db42ef21543f9b3ec1f9426ec0128.jpg","page_url":"https://rutube.ru/video/05493f15f7393c99dbdeee2745219e97/","embed_url":"https://rutube.ru/play/embed/05493f15f7393c99dbdeee2745219e97","origin":"Начало"},{"id":"22069d5218190b46db29c5c9b71319ec","title":"Начало","original_title":"","year":2010,"duration":8888,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ясный Медведь","poster":"https://pic.rtbcdn.ru/video/8c/5a/8c5ab14dad5707a53427609405f28e18.jpg","page_url":"https://rutube.ru/video/22069d5218190b46db29c5c9b71319ec/","embed_url":"https://rutube.ru/play/embed/22069d5218190b46db29c5c9b71319ec","origin":"Начало"},{"id":"cf6d508deadb01d4a4ebd513a1c019dd","title":"Начало","original_title":"Inception","year":2010,"duration":8888,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ВИДЕОКАССЕТА","poster":"https://pic.rtbcdn.ru/video/2025-01-08/48/25/4825b1008b4266b9b16583327791cb69.jpg","page_url":"https://rutube.ru/video/cf6d508deadb01d4a4ebd513a1c019dd/","embed_url":"https://rutube.ru/play/embed/cf6d508deadb01d4a4ebd513a1c019dd","origin":"Начало"},{"id":"e58eb157799bca1872575ec5d3df8f66","title":"Начало","original_title":"","year":2010,"duration":8888,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ПРАЙМ-ТАЙМ","poster":"https://pic.rtbcdn.ru/video/9f/38/9f38e893dbbc2578495319004bdfee75.jpg","page_url":"https://rutube.ru/video/e58eb157799bca1872575ec5d3df8f66/","embed_url":"https://rutube.ru/play/embed/e58eb157799bca1872575ec5d3df8f66","origin":"Начало"},{"id":"d9eb86d827e81b4c915f366dfe1b446c","title":"Начало","original_title":"","year":2010,"duration":8888,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ТВОЙ КИНОТЕАТР | MOVIE TIME CINEMA","poster":"https://pic.rtbcdn.ru/video/2024-10-30/56/53/565343b715b5e2a7401fc8623a60f408.jpg","page_url":"https://rutube.ru/video/d9eb86d827e81b4c915f366dfe1b446c/","embed_url":"https://rutube.ru/play/embed/d9eb86d827e81b4c915f366dfe1b446c","origin":"Начало"},{"id":"49ceadeb6bedfd333cf34dc3285bb82b","title":"Начало времен","original_title":"Year One","year":2009,"duration":5813,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотреть онлайн","poster":"https://pic.rtbcdn.ru/video/2025-09-01/05/cb/05cb5a0ea4ca96c7332f903d90eb7aa2.jpg","page_url":"https://rutube.ru/video/49ceadeb6bedfd333cf34dc3285bb82b/","embed_url":"https://rutube.ru/play/embed/49ceadeb6bedfd333cf34dc3285bb82b","origin":"Начало"},{"id":"ebdf4f9151edd95a06265c5733c2b20f","title":"Начало времён","original_title":"","year":2009,"duration":5813,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-31/62/68/626819e493edb1c6321b6b478ec12b4c.jpg","page_url":"https://rutube.ru/video/ebdf4f9151edd95a06265c5733c2b20f/","embed_url":"https://rutube.ru/play/embed/ebdf4f9151edd95a06265c5733c2b20f","origin":"Начало"},{"id":"79d5c99cdbbda9367483d5c93b0250ce","title":"НАЧАЛО\" - Невыдуманная история. 1- .","original_title":"","year":0,"duration":11687,"type":"movie","season":0,"episode":5,"compilation":true,"official":false,"author":"Мастерство и Талант","poster":"https://pic.rtbcdn.ru/video/8a/5b/8a5bdec9a00418d6bef8c92bc068f8c0.jpg","page_url":"https://rutube.ru/video/79d5c99cdbbda9367483d5c93b0250ce/","embed_url":"https://rutube.ru/play/embed/79d5c99cdbbda9367483d5c93b0250ce","origin":"Начало"},{"id":"d3d389aee72290d0a1a714cb9c96d8c2","title":"НАЧАЛО\" - Невыдуманная история. 6- .","original_title":"","year":0,"duration":11872,"type":"movie","season":0,"episode":10,"compilation":true,"official":false,"author":"Тайна эзотерической души","poster":"https://pic.rtbcdn.ru/video/6d/36/6d36e77b1cedd7352d289c1e588e0e67.jpg","page_url":"https://rutube.ru/video/d3d389aee72290d0a1a714cb9c96d8c2/","embed_url":"https://rutube.ru/play/embed/d3d389aee72290d0a1a714cb9c96d8c2","origin":"Начало"},{"id":"8f229c21a41bdcf88650a01f3b93edb6","title":"Не могу сказать прощай","original_title":"","year":1982,"duration":5140,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киностудия Горького","poster":"https://pic.rtbcdn.ru/video/2025-01-16/bf/d0/bfd09b3c00e727708c1343f602f05a44.jpg","page_url":"https://rutube.ru/video/8f229c21a41bdcf88650a01f3b93edb6/","embed_url":"https://rutube.ru/play/embed/8f229c21a41bdcf88650a01f3b93edb6","origin":"Москва слезам не верит"},{"id":"6b3e5f4ac58c142d8ecaacbce0f10e56","title":"Не может быть","original_title":"","year":1975,"duration":5499,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/3b/97/3b97ff75acbfa0b14e98b9ed1306b962.jpg","page_url":"https://rutube.ru/video/6b3e5f4ac58c142d8ecaacbce0f10e56/","embed_url":"https://rutube.ru/play/embed/6b3e5f4ac58c142d8ecaacbce0f10e56","origin":"Москва слезам не верит"},{"id":"3469e3e8df1f7fe1a7422017607e7a3e","title":"Не смотрите наверх","original_title":"Don't Look Up","year":2021,"duration":8493,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/82/a5/82a523f17ad935cf7eb4f90990d97eaa.jpg","page_url":"https://rutube.ru/video/3469e3e8df1f7fe1a7422017607e7a3e/","embed_url":"https://rutube.ru/play/embed/3469e3e8df1f7fe1a7422017607e7a3e","origin":"Москва слезам не верит"},{"id":"5ee29127f8d7cc4770b8523c2af259bf","title":"НЕВЕРОЯТНАЯ КОМЕДИЯ ВЫСШЕГО КЛАССА! Бесподобный смешной фильм! 🎥 Сериал \"Сваты\" Лучшие Фильмы HD","original_title":"","year":0,"duration":8557,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные решения","poster":"https://pic.rtbcdn.ru/video/2026-10-08/48/24/4824aee74f73a161b1a26f9634d43283.jpg","page_url":"https://rutube.ru/video/5ee29127f8d7cc4770b8523c2af259bf/","embed_url":"https://rutube.ru/play/embed/5ee29127f8d7cc4770b8523c2af259bf","origin":"Сваты"},{"id":"45983c3b3524c43676013f5cbeebccc8","title":"Неожиданный \"Служебный роман","original_title":"","year":0,"duration":3018,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киновидеообъединение \"Крупный план\"","poster":"https://pic.rtbcdn.ru/video/2025-03-05/e5/52/e552eb1b3c19a86537cf32f58252dcd2.jpg","page_url":"https://rutube.ru/video/45983c3b3524c43676013f5cbeebccc8/","embed_url":"https://rutube.ru/play/embed/45983c3b3524c43676013f5cbeebccc8","origin":"Служебный роман"},{"id":"c626c1df7a57e6cb23d6ba99d7624d9e","title":"Неожиданный служебный роман\" - фильм о съемках и истории создания к/ф","original_title":"","year":0,"duration":3018,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Вячеслав Захарчук","poster":"https://pic.rtbcdn.ru/video/61/18/6118da83609951141bb22e90f152c2d0.jpg","page_url":"https://rutube.ru/video/c626c1df7a57e6cb23d6ba99d7624d9e/","embed_url":"https://rutube.ru/play/embed/c626c1df7a57e6cb23d6ba99d7624d9e","origin":"Служебный роман"},{"id":"fd962c47348c947b12339608b16e7e98","title":"НОВАЯ КАВКАЗСКАЯ ПЛЕННИЦА","original_title":"","year":2019,"duration":5435,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мир Прошивки","poster":"https://pic.rtbcdn.ru/video/2026-12-11/cf/0b/cf0b0c62a3aacad0ed7c44d7af10ec2c.jpg","page_url":"https://rutube.ru/video/fd962c47348c947b12339608b16e7e98/","embed_url":"https://rutube.ru/play/embed/fd962c47348c947b12339608b16e7e98","origin":"Кавказская пленница"},{"id":"2037e459745d59dad57a9d9bcd6d376d","title":"Новогодние Сваты","original_title":"","year":0,"duration":5771,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смелые решения","poster":"https://pic.rtbcdn.ru/video/51/7e/517eaf7cafdb633e3ef2976e81358d4c.jpg","page_url":"https://rutube.ru/video/2037e459745d59dad57a9d9bcd6d376d/","embed_url":"https://rutube.ru/play/embed/2037e459745d59dad57a9d9bcd6d376d","origin":"Сваты"},{"id":"b4da2af1fe2933d8359f8a845c6f1f04","title":"Он станет вашим любимым фильмом! Актёры в главной роли настоящие таланты! СВАТЫ - ГЕРОИ ПРИКЛЮЧЕНИЙ","original_title":"","year":0,"duration":17889,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Кулинарные находки от Людмилы","poster":"https://pic.rtbcdn.ru/video/0c/36/0c363eeef113ff197afeb53308f70e59.jpg","page_url":"https://rutube.ru/video/b4da2af1fe2933d8359f8a845c6f1f04/","embed_url":"https://rutube.ru/play/embed/b4da2af1fe2933d8359f8a845c6f1f04","origin":"Сваты"},{"id":"ea34f921b9024a8ca20dbcda32510f0f","title":"Операция","original_title":"","year":1996,"duration":6593,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные знания","poster":"https://pic.rtbcdn.ru/video/2026-10-07/18/c9/18c97ad485027c4be3cc9849b687f7e8.jpg","page_url":"https://rutube.ru/video/ea34f921b9024a8ca20dbcda32510f0f/","embed_url":"https://rutube.ru/play/embed/ea34f921b9024a8ca20dbcda32510f0f","origin":"Операция Ы"},{"id":"bab8a8f16fe0db7f1b8c89c1842e9e81","title":"Операция","original_title":"","year":2023,"duration":6755,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-09/17/d0/17d0f6fa907d1c958f1118f19c2c372b.jpg","page_url":"https://rutube.ru/video/bab8a8f16fe0db7f1b8c89c1842e9e81/","embed_url":"https://rutube.ru/play/embed/bab8a8f16fe0db7f1b8c89c1842e9e81","origin":"Операция Ы"},{"id":"88eb081e7ea9cd43c93c5915d3e7d736","title":"Операция","original_title":"Valkyrie","year":2008,"duration":7221,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/75/dc/75dc5af3df0f26272bec3e6a20a09796.jpg","page_url":"https://rutube.ru/video/88eb081e7ea9cd43c93c5915d3e7d736/","embed_url":"https://rutube.ru/play/embed/88eb081e7ea9cd43c93c5915d3e7d736","origin":"Операция Ы"},{"id":"ae79c0271f5bc65e61fa3167c5ee009f","title":"Операция \"Дезертир\".","original_title":"","year":0,"duration":3033,"type":"movie","season":0,"episode":1,"compilation":false,"official":true,"author":"НТВ","poster":"https://pic.rtbcdn.ru/video/2026-05-13/a9/38/a9389ead1119bd2a205150fdd30647e9.jpg","page_url":"https://rutube.ru/video/ae79c0271f5bc65e61fa3167c5ee009f/","embed_url":"https://rutube.ru/play/embed/ae79c0271f5bc65e61fa3167c5ee009f","origin":"Операция Ы"},{"id":"bc724f1dc20d50f689da89fb2156eded","title":"Операция \"Мёртвый снег\" 2","original_title":"","year":2014,"duration":6041,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-11-20/8f/f3/8ff34154f455b6cb76421d6ddea1c001.jpg","page_url":"https://rutube.ru/video/bc724f1dc20d50f689da89fb2156eded/","embed_url":"https://rutube.ru/play/embed/bc724f1dc20d50f689da89fb2156eded","origin":"Операция Ы"},{"id":"fcb693c38528938caa3b70101b7c58bf","title":"Операция \"Ы\" и другие приключения Шурика","original_title":"","year":1965,"duration":5743,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/ff/bd/ffbd828e5fe5e3c6a1349ed3110c2c8c.jpg","page_url":"https://rutube.ru/video/fcb693c38528938caa3b70101b7c58bf/","embed_url":"https://rutube.ru/play/embed/fcb693c38528938caa3b70101b7c58bf","origin":"Операция Ы"},{"id":"c18ed13dc35cbbb290683ec4b97b217d","title":"Операция \"Ы\" и другие приключения Шурика","original_title":"","year":0,"duration":5439,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мосфильм Тифлокомментарии","poster":"https://pic.rtbcdn.ru/video/fc/f5/fcf51ff6916328be2449ff90d4f60b6b.jpg","page_url":"https://rutube.ru/video/c18ed13dc35cbbb290683ec4b97b217d/","embed_url":"https://rutube.ru/play/embed/c18ed13dc35cbbb290683ec4b97b217d","origin":"Операция Ы"},{"id":"815886a6c23658142c6b19b9a57189e0","title":"Операция \"Ы\" и другие приключения Шурика","original_title":"","year":1965,"duration":5564,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные преображения","poster":"https://pic.rtbcdn.ru/video/2026-11-03/c2/0c/c20cc4a691a74704a0a41fbd7c56311d.jpg","page_url":"https://rutube.ru/video/815886a6c23658142c6b19b9a57189e0/","embed_url":"https://rutube.ru/play/embed/815886a6c23658142c6b19b9a57189e0","origin":"Операция Ы"},{"id":"38aa4892b9a5e24e639790f31475980b","title":"Операция Ы","original_title":"","year":0,"duration":5674,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мелочи для дома: мини-структуры","poster":"https://pic.rtbcdn.ru/video/2025-03-09/6b/21/6b21d62a10a91a3bbd4f3f5dcc7d727d.jpg","page_url":"https://rutube.ru/video/38aa4892b9a5e24e639790f31475980b/","embed_url":"https://rutube.ru/play/embed/38aa4892b9a5e24e639790f31475980b","origin":"Операция Ы"},{"id":"a5c3e7a232182f4c114bddbe777a7eea","title":"Освобождение. Фильм 1-й. Огненная дуга","original_title":"","year":1968,"duration":5508,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/2026-05-06/f8/48/f8483da9908d1c9362bebe9fdee8da7a.jpg","page_url":"https://rutube.ru/video/a5c3e7a232182f4c114bddbe777a7eea/","embed_url":"https://rutube.ru/play/embed/a5c3e7a232182f4c114bddbe777a7eea","origin":"Операция Ы"},{"id":"7979f128783c43c9407664027f4a7600","title":"ОЧЕНЬ СМЕШНАЯ КОМЕДИЯ в своё время взорвала интернет! \"Сваты 6\" Сериалы, Фильмы","original_title":"","year":0,"duration":8955,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовая профессионал","poster":"https://pic.rtbcdn.ru/video/2026-10-07/5a/77/5a77dfabbc462c9e3b34cd0f48b59b4b.jpg","page_url":"https://rutube.ru/video/7979f128783c43c9407664027f4a7600/","embed_url":"https://rutube.ru/play/embed/7979f128783c43c9407664027f4a7600","origin":"Сваты"},{"id":"017b99a09056f87390d4c8fc9136ca0a","title":"Племянница","original_title":"","year":1974,"duration":4810,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-11-10/e3/9a/e39a7d6be0d820fa883defa1d867ed4d.jpg","page_url":"https://rutube.ru/video/017b99a09056f87390d4c8fc9136ca0a/","embed_url":"https://rutube.ru/play/embed/017b99a09056f87390d4c8fc9136ca0a","origin":"Кавказская пленница"},{"id":"5685f8a8296d261c9fd937e9f9e5bca2","title":"ПРАЗДНИЧНАЯ ПРОГРАММА","original_title":"","year":0,"duration":4468,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ловозерский ЦРДК","poster":"https://pic.rtbcdn.ru/video/2025-03-15/84/ba/84ba1b80e428de2fc4290f564fc807a7.jpg","page_url":"https://rutube.ru/video/5685f8a8296d261c9fd937e9f9e5bca2/","embed_url":"https://rutube.ru/play/embed/5685f8a8296d261c9fd937e9f9e5bca2","origin":"Любовь и голуби"},{"id":"93b49927008657dcc63eb60b96b24d93","title":"продолжение сваты сезон 7 все серии","original_title":"","year":0,"duration":14036,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Stories of the Ancient Era","poster":"https://pic.rtbcdn.ru/video/2026-09-08/f6/46/f646ba43bf327ae16fcd9ebe1ee24982.jpg","page_url":"https://rutube.ru/video/93b49927008657dcc63eb60b96b24d93/","embed_url":"https://rutube.ru/play/embed/93b49927008657dcc63eb60b96b24d93","origin":"Сваты"},{"id":"91ae7724c02efe21442a97602a5f3a02","title":"Роман с камнем","original_title":"Romancing the Stone","year":1984,"duration":6346,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/0e/24/0e24e3ebb01ddc1c89d67ca6d5e31d94.jpg","page_url":"https://rutube.ru/video/91ae7724c02efe21442a97602a5f3a02/","embed_url":"https://rutube.ru/play/embed/91ae7724c02efe21442a97602a5f3a02","origin":"Служебный роман"},{"id":"dd65280ef351d0702216af1285878000","title":"Роман с камнем","original_title":"","year":1984,"duration":6348,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотреть онлайн","poster":"https://pic.rtbcdn.ru/video/2024-10-21/b6/09/b6094dfdbe898e409df54f25bb088e9d.jpg","page_url":"https://rutube.ru/video/dd65280ef351d0702216af1285878000/","embed_url":"https://rutube.ru/play/embed/dd65280ef351d0702216af1285878000","origin":"Служебный роман"},{"id":"729b5f6f1bf6bb20ce234eeac753d7cd","title":"Самая обаятельная и привлекательная","original_title":"","year":1985,"duration":5030,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/15/76/1576aa6d3ab9c63c6f9cdd88d5c939fe.jpg","page_url":"https://rutube.ru/video/729b5f6f1bf6bb20ce234eeac753d7cd/","embed_url":"https://rutube.ru/play/embed/729b5f6f1bf6bb20ce234eeac753d7cd","origin":"Служебный роман"},{"id":"b893ac1d6e58ec3c3ce1640d3cc5df7d","title":"Сваты 1 сезон","original_title":"","year":0,"duration":4167,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Эфирна","poster":"https://pic.rtbcdn.ru/video/2026-06-16/05/ef/05ef173b57fdd38fc9614335bedacf6a.jpg","page_url":"https://rutube.ru/video/b893ac1d6e58ec3c3ce1640d3cc5df7d/","embed_url":"https://rutube.ru/play/embed/b893ac1d6e58ec3c3ce1640d3cc5df7d","origin":"Сваты"},{"id":"617b9d9daa86c30b6478e92b9038262b","title":"Сваты 3","original_title":"","year":0,"duration":3007,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Домашний механик","poster":"https://pic.rtbcdn.ru/video/2026-10-08/14/73/147336dd6c846b43ac591224b3f4005a.jpg","page_url":"https://rutube.ru/video/617b9d9daa86c30b6478e92b9038262b/","embed_url":"https://rutube.ru/play/embed/617b9d9daa86c30b6478e92b9038262b","origin":"Сваты"},{"id":"68f593ae1b24e3cbad65cc985c63c8a8","title":"Сваты 4","original_title":"","year":0,"duration":3175,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мастер-техник по ремонту бытовой электроники","poster":"https://pic.rtbcdn.ru/video/2026-10-07/5e/8f/5e8f8405e66c218b43fa38a5ebc59a02.jpg","page_url":"https://rutube.ru/video/68f593ae1b24e3cbad65cc985c63c8a8/","embed_url":"https://rutube.ru/play/embed/68f593ae1b24e3cbad65cc985c63c8a8","origin":"Сваты"},{"id":"7b1295147f951cde9d685f136b312b47","title":"Сваты 4","original_title":"","year":0,"duration":3184,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовая энтузиастка","poster":"https://pic.rtbcdn.ru/video/2026-10-07/60/1e/601e5a5f693ae318dec0d6ad6a0ffea2.jpg","page_url":"https://rutube.ru/video/7b1295147f951cde9d685f136b312b47/","embed_url":"https://rutube.ru/play/embed/7b1295147f951cde9d685f136b312b47","origin":"Сваты"},{"id":"a72d56fb2e550a01459bec9c17056940","title":"Сваты 4","original_title":"","year":0,"duration":3018,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтный лабиринт","poster":"https://pic.rtbcdn.ru/video/2026-10-07/36/d2/36d28a77bde543678d14fe715dd2c532.jpg","page_url":"https://rutube.ru/video/a72d56fb2e550a01459bec9c17056940/","embed_url":"https://rutube.ru/play/embed/a72d56fb2e550a01459bec9c17056940","origin":"Сваты"},{"id":"72cb948bcbb878a5b304e371c224f413","title":"Сваты 5","original_title":"","year":0,"duration":3114,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные герои-умельницы","poster":"https://pic.rtbcdn.ru/video/2026-12-04/02/f3/02f330aeacca822bafcc56c552bce61c.jpg","page_url":"https://rutube.ru/video/72cb948bcbb878a5b304e371c224f413/","embed_url":"https://rutube.ru/play/embed/72cb948bcbb878a5b304e371c224f413","origin":"Сваты"},{"id":"ffeab714360348e707d2887a957ee52c","title":"Сваты 5","original_title":"","year":0,"duration":3151,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтный агент","poster":"https://pic.rtbcdn.ru/video/2026-10-07/26/6d/266da5b00f7fc15cfeaf3e2bcc421ad9.jpg","page_url":"https://rutube.ru/video/ffeab714360348e707d2887a957ee52c/","embed_url":"https://rutube.ru/play/embed/ffeab714360348e707d2887a957ee52c","origin":"Сваты"},{"id":"fe648be448120f01aab727d4ff19c3db","title":"Сваты 5","original_title":"","year":0,"duration":3010,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтный концерт","poster":"https://pic.rtbcdn.ru/video/2026-10-07/7a/39/7a39675cc19c977a0e32e893a9ff87da.jpg","page_url":"https://rutube.ru/video/fe648be448120f01aab727d4ff19c3db/","embed_url":"https://rutube.ru/play/embed/fe648be448120f01aab727d4ff19c3db","origin":"Сваты"},{"id":"00c091a6173bc20923a21eca49d0b72b","title":"Сваты 5","original_title":"","year":0,"duration":3124,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтный анализ","poster":"https://pic.rtbcdn.ru/video/2026-10-07/af/6b/af6b87bd9c55c8d5805fa105553055c8.jpg","page_url":"https://rutube.ru/video/00c091a6173bc20923a21eca49d0b72b/","embed_url":"https://rutube.ru/play/embed/00c091a6173bc20923a21eca49d0b72b","origin":"Сваты"},{"id":"888a730e590d35d8bb3906aa9c051ead","title":"Сваты 5","original_title":"","year":0,"duration":3129,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Технический фольклор","poster":"https://pic.rtbcdn.ru/video/2026-10-08/45/26/4526e34bb5450ab1294a5096e599dbc4.jpg","page_url":"https://rutube.ru/video/888a730e590d35d8bb3906aa9c051ead/","embed_url":"https://rutube.ru/play/embed/888a730e590d35d8bb3906aa9c051ead","origin":"Сваты"},{"id":"18080c1f4e5c94b741261e179d65a536","title":"Сваты 5","original_title":"","year":0,"duration":3138,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные костюмы","poster":"https://pic.rtbcdn.ru/video/2026-11-03/ce/04/ce047cb7f3be9481fa5b73982967469a.jpg","page_url":"https://rutube.ru/video/18080c1f4e5c94b741261e179d65a536/","embed_url":"https://rutube.ru/play/embed/18080c1f4e5c94b741261e179d65a536","origin":"Сваты"},{"id":"d58f5fad05f1c36764ca7c4207b6ee87","title":"Сваты 5","original_title":"","year":0,"duration":3130,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовая техника - ремонт с умом","poster":"https://pic.rtbcdn.ru/video/2026-10-07/c6/eb/c6ebf9a92fa23422547c44b02583e848.jpg","page_url":"https://rutube.ru/video/d58f5fad05f1c36764ca7c4207b6ee87/","embed_url":"https://rutube.ru/play/embed/d58f5fad05f1c36764ca7c4207b6ee87","origin":"Сваты"},{"id":"dda500125e68c795267c1e87e8605c30","title":"Сваты 6","original_title":"","year":0,"duration":3142,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Быстрый ремонт","poster":"https://pic.rtbcdn.ru/video/2026-10-07/b0/33/b0334c5379a8faadfbe56f2b25736e0b.jpg","page_url":"https://rutube.ru/video/dda500125e68c795267c1e87e8605c30/","embed_url":"https://rutube.ru/play/embed/dda500125e68c795267c1e87e8605c30","origin":"Сваты"},{"id":"19b1e4567561621a70e47ef596e6dcda","title":"Сваты 6","original_title":"","year":0,"duration":3530,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные чудеса","poster":"https://pic.rtbcdn.ru/video/2026-10-06/cc/56/cc56cc17f963766ce3e335de9ba0a76b.jpg","page_url":"https://rutube.ru/video/19b1e4567561621a70e47ef596e6dcda/","embed_url":"https://rutube.ru/play/embed/19b1e4567561621a70e47ef596e6dcda","origin":"Сваты"},{"id":"b7b5b24ee96826c9efdf11c021b51c83","title":"Сваты 6","original_title":"","year":0,"duration":3146,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Домашняя ремонтная работа","poster":"https://pic.rtbcdn.ru/video/2026-10-06/f0/05/f005e37779befade5f7d0567f422b953.jpg","page_url":"https://rutube.ru/video/b7b5b24ee96826c9efdf11c021b51c83/","embed_url":"https://rutube.ru/play/embed/b7b5b24ee96826c9efdf11c021b51c83","origin":"Сваты"},{"id":"94b7248194ca0bea62eebd2fd2a80cbf","title":"Сваты 6","original_title":"","year":0,"duration":3147,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Специалисты по ремонту","poster":"https://pic.rtbcdn.ru/video/2026-10-07/5f/fc/5ffc79f939118d5eaa078886c117fb75.jpg","page_url":"https://rutube.ru/video/94b7248194ca0bea62eebd2fd2a80cbf/","embed_url":"https://rutube.ru/play/embed/94b7248194ca0bea62eebd2fd2a80cbf","origin":"Сваты"},{"id":"16375595aa31563320c294ac044b6131","title":"Сваты Опять За Своё! Иван Будько И Митяй Устроили Такое, Что Валюха Не Простит","original_title":"","year":0,"duration":8609,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные самураи","poster":"https://pic.rtbcdn.ru/video/2026-10-10/43/1a/431a665b9cba48dff9c3f3446c0c71a8.jpg","page_url":"https://rutube.ru/video/16375595aa31563320c294ac044b6131/","embed_url":"https://rutube.ru/play/embed/16375595aa31563320c294ac044b6131","origin":"Сваты"},{"id":"476940a5a846ad0e0f6d709ff05aeb86","title":"Сваты\" — сериал, который смотрят снова и снова! Лучшая семейная комедия","original_title":"","year":0,"duration":8720,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Умная Симка","poster":"https://pic.rtbcdn.ru/video/2026-07-04/d3/22/d32264ae9040d0b55e1b58c74a7bf0b0.jpg","page_url":"https://rutube.ru/video/476940a5a846ad0e0f6d709ff05aeb86/","embed_url":"https://rutube.ru/play/embed/476940a5a846ad0e0f6d709ff05aeb86","origin":"Сваты"},{"id":"c33377218ac48becc6cb81188c41ac0a","title":"Сериал \"Сваты\" 2","original_title":"","year":0,"duration":3419,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные ария","poster":"https://pic.rtbcdn.ru/video/2026-10-06/36/82/36824071857710b0b22b5dc5f7effd4f.jpg","page_url":"https://rutube.ru/video/c33377218ac48becc6cb81188c41ac0a/","embed_url":"https://rutube.ru/play/embed/c33377218ac48becc6cb81188c41ac0a","origin":"Сваты"},{"id":"9874e8b958cf1e55da7ac945b41b801b","title":"Сериал \"Сваты\" 2","original_title":"","year":0,"duration":3436,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мастер бытовых умений","poster":"https://pic.rtbcdn.ru/video/2026-10-09/62/7d/627daf1a1be1853d47d571e4c83c1973.jpg","page_url":"https://rutube.ru/video/9874e8b958cf1e55da7ac945b41b801b/","embed_url":"https://rutube.ru/play/embed/9874e8b958cf1e55da7ac945b41b801b","origin":"Сваты"},{"id":"e6505d274e81583fb59a4190515397ab","title":"Сериал Сваты 4","original_title":"","year":0,"duration":3162,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Профессиональные ремонтники","poster":"https://pic.rtbcdn.ru/video/2026-10-06/b0/13/b013f04e35324081d0a8aac3674f7a3f.jpg","page_url":"https://rutube.ru/video/e6505d274e81583fb59a4190515397ab/","embed_url":"https://rutube.ru/play/embed/e6505d274e81583fb59a4190515397ab","origin":"Сваты"},{"id":"9b8a20607f7a35bde58aaf51fd9d8348","title":"Служебный роман","original_title":"","year":1977,"duration":5040,"type":"movie","season":0,"episode":1,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/96/95/96959752e2a8bb42ce5155db9bed5f1c.jpg","page_url":"https://rutube.ru/video/9b8a20607f7a35bde58aaf51fd9d8348/","embed_url":"https://rutube.ru/play/embed/9b8a20607f7a35bde58aaf51fd9d8348","origin":"Служебный роман"},{"id":"45fd0c7752add6e3cad61521a8869dac","title":"Служебный роман","original_title":"","year":1977,"duration":4020,"type":"movie","season":0,"episode":2,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/76/d6/76d62cae5ce68e0fd7e1b038dd9f1fd7.jpg","page_url":"https://rutube.ru/video/45fd0c7752add6e3cad61521a8869dac/","embed_url":"https://rutube.ru/play/embed/45fd0c7752add6e3cad61521a8869dac","origin":"Служебный роман"},{"id":"87ae7337d8fe09f7d9fb3b55b796ba0c","title":"Служебный роман","original_title":"","year":0,"duration":9019,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мосфильм Тифлокомментарии","poster":"https://pic.rtbcdn.ru/video/e4/38/e43809031f4ea9b6c14555b029dfbf10.jpg","page_url":"https://rutube.ru/video/87ae7337d8fe09f7d9fb3b55b796ba0c/","embed_url":"https://rutube.ru/play/embed/87ae7337d8fe09f7d9fb3b55b796ba0c","origin":"Служебный роман"},{"id":"50541832b3031cfc4d2d96fc37758257","title":"Служебный роман - Наше время","original_title":"","year":0,"duration":5239,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мистические леса","poster":"https://pic.rtbcdn.ru/video/92/3e/923eb207f897ca66f2b749769d48f366.jpg","page_url":"https://rutube.ru/video/50541832b3031cfc4d2d96fc37758257/","embed_url":"https://rutube.ru/play/embed/50541832b3031cfc4d2d96fc37758257","origin":"Служебный роман"},{"id":"13277c238de059a1b10f7a070b04ba32","title":"Служебный роман год","original_title":"","year":1977,"duration":5230,"type":"movie","season":0,"episode":1,"compilation":false,"official":false,"author":"Домашний гениус","poster":"https://pic.rtbcdn.ru/video/2026-10-08/6f/85/6f85a0d5ae28a1ce2332e66ce5f5bd2d.jpg","page_url":"https://rutube.ru/video/13277c238de059a1b10f7a070b04ba32/","embed_url":"https://rutube.ru/play/embed/13277c238de059a1b10f7a070b04ba32","origin":"Служебный роман"},{"id":"d776bb08dc92b82dfed4539af972d343","title":"Служебный роман\" - лицемерный и мерзкий фильм?","original_title":"","year":0,"duration":6424,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Дмитрий Пучков","poster":"https://pic.rtbcdn.ru/video/00/a7/00a7822e43492cb178399d775500cc3d.jpg","page_url":"https://rutube.ru/video/d776bb08dc92b82dfed4539af972d343/","embed_url":"https://rutube.ru/play/embed/d776bb08dc92b82dfed4539af972d343","origin":"Служебный роман"},{"id":"dc1776a5fb2590dfdd697280667f4d79","title":"СМЕШНАЯ ДОМАШНЯЯ КОМЕДИЯ! \"Лето у Сватов\" КОМЕДИИ, НОВИНКИ КИНО","original_title":"","year":0,"duration":8690,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Пироги с грабом и болгарским перцем","poster":"https://pic.rtbcdn.ru/video/ff/60/ff607bdbd2345739fc263cfba205eb47.jpg","page_url":"https://rutube.ru/video/dc1776a5fb2590dfdd697280667f4d79/","embed_url":"https://rutube.ru/play/embed/dc1776a5fb2590dfdd697280667f4d79","origin":"Сваты"},{"id":"a9face27d5ce5afb57efd2dbfaa03a13","title":"Смешная комедия до слёз! \"Сваты 4\" Русские фильмы HD","original_title":"","year":0,"duration":8890,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовой специалист","poster":"https://pic.rtbcdn.ru/video/2026-10-07/c9/fa/c9faa9ac52046ce0f473f43e79c71cac.jpg","page_url":"https://rutube.ru/video/a9face27d5ce5afb57efd2dbfaa03a13/","embed_url":"https://rutube.ru/play/embed/a9face27d5ce5afb57efd2dbfaa03a13","origin":"Сваты"},{"id":"0eac1ea14590cf5ed75b4f493fdbb184","title":"СМЕШНАЯ НОВОГОДНЯЯ КОМЕДИЯ: Отличный фильм","original_title":"","year":0,"duration":6323,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Технический мастерша","poster":"https://pic.rtbcdn.ru/video/2026-10-07/3f/77/3f77452452a4dac709f776aedcabf2ca.jpg","page_url":"https://rutube.ru/video/0eac1ea14590cf5ed75b4f493fdbb184/","embed_url":"https://rutube.ru/play/embed/0eac1ea14590cf5ed75b4f493fdbb184","origin":"Сваты"},{"id":"eeef5e15618da12dfa093a6a9ed15d0d","title":"Темный рыцарь","original_title":"The Dark Knight","year":2008,"duration":9132,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/1a/99/1a9953fefa5c722099499648fb29bf70.jpg","page_url":"https://rutube.ru/video/eeef5e15618da12dfa093a6a9ed15d0d/","embed_url":"https://rutube.ru/play/embed/eeef5e15618da12dfa093a6a9ed15d0d","origin":"Начало"},{"id":"74fb252e6f3a0e6eaedb0909dc6eaf29","title":"Тёмный рыцарь","original_title":"","year":2008,"duration":9133,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/9b/fa/9bfab28a0bd98c7c6cccbff5d46f40de.jpg","page_url":"https://rutube.ru/video/74fb252e6f3a0e6eaedb0909dc6eaf29/","embed_url":"https://rutube.ru/play/embed/74fb252e6f3a0e6eaedb0909dc6eaf29","origin":"Начало"},{"id":"fcb89a6c65332f3d89dec5a55637d3e0","title":"ТОР 4 ОБЗОР - ЛЮБОВЬ И ГОЛУБИ","original_title":"","year":0,"duration":3126,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Nikilangelo","poster":"https://pic.rtbcdn.ru/video/db/66/db66ec8d511fce756bec3b3c6813c785.jpg","page_url":"https://rutube.ru/video/fcb89a6c65332f3d89dec5a55637d3e0/","embed_url":"https://rutube.ru/play/embed/fcb89a6c65332f3d89dec5a55637d3e0","origin":"Любовь и голуби"},{"id":"0b951bc725ff5b20a0ce41ef7a6b721a","title":"Трансформеры: Начало","original_title":"Transformers One","year":2024,"duration":6243,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/2024-10-29/aa/2f/aa2f7f934cc1706c18c1013be8fc3f6d.jpg","page_url":"https://rutube.ru/video/0b951bc725ff5b20a0ce41ef7a6b721a/","embed_url":"https://rutube.ru/play/embed/0b951bc725ff5b20a0ce41ef7a6b721a","origin":"Начало"},{"id":"f3af729f43d8ac41d1172747eb3adfbe","title":"Трансформеры: Начало","original_title":"","year":2024,"duration":6255,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мультимейшин","poster":"https://pic.rtbcdn.ru/video/2024-10-30/ac/e4/ace4aef112bd99f6a0f6ee70c27e94b9.jpg","page_url":"https://rutube.ru/video/f3af729f43d8ac41d1172747eb3adfbe/","embed_url":"https://rutube.ru/play/embed/f3af729f43d8ac41d1172747eb3adfbe","origin":"Начало"},{"id":"85cb75984434974a970835752e2852bb","title":"Трансформеры: Начало","original_title":"","year":2024,"duration":6255,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ТВОЙ КИНОТЕАТР | MOVIE TIME CINEMA","poster":"https://pic.rtbcdn.ru/video/2024-10-30/cb/8b/cb8b0b8b738f1213a8015722d534cfd5.jpg","page_url":"https://rutube.ru/video/85cb75984434974a970835752e2852bb/","embed_url":"https://rutube.ru/play/embed/85cb75984434974a970835752e2852bb","origin":"Начало"},{"id":"13027f33fae675ee131648f6e51b59a4","title":"Трансформеры: Начало","original_title":"","year":2024,"duration":6242,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"КИНОЧИЛЛ — фильмы и сериалы","poster":"https://pic.rtbcdn.ru/video/2025-10-11/bb/f8/bbf8f52f16a91b8f56e22c8db1be352d.jpg","page_url":"https://rutube.ru/video/13027f33fae675ee131648f6e51b59a4/","embed_url":"https://rutube.ru/play/embed/13027f33fae675ee131648f6e51b59a4","origin":"Начало"},{"id":"8a412fbd2420ec29700753ea2297168f","title":"Трансформеры: Начало","original_title":"","year":2024,"duration":6255,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мультач — лучшие мультфильмы","poster":"https://pic.rtbcdn.ru/video/2026-10-10/6e/05/6e05e8774acfe8ab4eeaf6cd47e27adb.jpg","page_url":"https://rutube.ru/video/8a412fbd2420ec29700753ea2297168f/","embed_url":"https://rutube.ru/play/embed/8a412fbd2420ec29700753ea2297168f","origin":"Начало"},{"id":"be7480e2c7439e70c20136225d4ec3ba","title":"УГАРНАЯ КОМЕДИЯ СДЕЛАЕТ ВАШ ВЕЧЕР! Возращение Женьки. Лучшие фильмы. Комедии. Новинки","original_title":"","year":0,"duration":23224,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Расшифровка символов","poster":"https://pic.rtbcdn.ru/video/af/a5/afa5ac81d870c1706d033d2f0c29e7fc.jpg","page_url":"https://rutube.ru/video/be7480e2c7439e70c20136225d4ec3ba/","embed_url":"https://rutube.ru/play/embed/be7480e2c7439e70c20136225d4ec3ba","origin":"Сваты"},{"id":"bb31709c21e8f99c1b4718eb28e56145","title":"Фильм Кухня в Париже - комедия","original_title":"","year":2014,"duration":6146,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовая техника в кругу друзей -","poster":"https://pic.rtbcdn.ru/video/2026-10-07/f4/48/f448cb077fb5b94b89b66b176629a921.jpg","page_url":"https://rutube.ru/video/bb31709c21e8f99c1b4718eb28e56145/","embed_url":"https://rutube.ru/play/embed/bb31709c21e8f99c1b4718eb28e56145","origin":"Кухня"},{"id":"476d54d0641be5dadd90167b338cfa5b","title":"Фильм Кухня. Последняя битва","original_title":"","year":0,"duration":6609,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные самураи","poster":"https://pic.rtbcdn.ru/video/2026-10-07/03/8d/038d2283c69a627bd2ffd5c7b78e0f14.jpg","page_url":"https://rutube.ru/video/476d54d0641be5dadd90167b338cfa5b/","embed_url":"https://rutube.ru/play/embed/476d54d0641be5dadd90167b338cfa5b","origin":"Кухня"},{"id":"f1138999e44cec17efba03382ed9939f","title":"Фильм Отель \"Белград\" - комедия, мелодрама","original_title":"","year":0,"duration":6318,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Особые ремонты","poster":"https://pic.rtbcdn.ru/video/2026-10-07/88/e3/88e32b9e2ef211ea8f7d772b86315adf.jpg","page_url":"https://rutube.ru/video/f1138999e44cec17efba03382ed9939f/","embed_url":"https://rutube.ru/play/embed/f1138999e44cec17efba03382ed9939f","origin":"Отель Элеон"},{"id":"770ff68623c764ff610922431e083bf1","title":"Шикарная комедия входит во все мировые топы! Сваты. Лучшие фильмы","original_title":"","year":0,"duration":8736,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные легенды","poster":"https://pic.rtbcdn.ru/video/2026-10-09/1e/6f/1e6ff2a3901624706fe35a88f73a000e.jpg","page_url":"https://rutube.ru/video/770ff68623c764ff610922431e083bf1/","embed_url":"https://rutube.ru/play/embed/770ff68623c764ff610922431e083bf1","origin":"Сваты"},{"id":"abc25c2c4c93fd6d93b1b118efaaba43","title":"Шикарная комедия смотри скорее! не пропусти! - СВАТЫ","original_title":"","year":0,"duration":5921,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовая техника - ремонт с любительским рвением","poster":"https://pic.rtbcdn.ru/video/2026-10-08/04/59/0459baabafd0f596d04dd0e211943f3c.jpg","page_url":"https://rutube.ru/video/abc25c2c4c93fd6d93b1b118efaaba43/","embed_url":"https://rutube.ru/play/embed/abc25c2c4c93fd6d93b1b118efaaba43","origin":"Сваты"},{"id":"b69bf7786e8a32dd428119d656188536","title":"Экскурсия по квартире героев сериала \"Воронины года","original_title":"","year":2016,"duration":3196,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Доступные цены","poster":"https://pic.rtbcdn.ru/video/2026-11-12/60/ed/60ed947442e521b2efa513c1f79cc81f.jpg","page_url":"https://rutube.ru/video/b69bf7786e8a32dd428119d656188536/","embed_url":"https://rutube.ru/play/embed/b69bf7786e8a32dd428119d656188536","origin":"Воронины"},{"id":"fc94306c60d690a9ddd138a56ecc60b6","title":"Эль Камино: Во все тяжкие. Фильм","original_title":"","year":2019,"duration":7362,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/a8/dc/a8dc0a6bb78b38efc9be4786ac7dba20.jpg","page_url":"https://rutube.ru/video/fc94306c60d690a9ddd138a56ecc60b6/","embed_url":"https://rutube.ru/play/embed/fc94306c60d690a9ddd138a56ecc60b6","origin":"Во все тяжкие"},{"id":"b50b849cf6d0aa1090d992055d324fae","title":"Я – начало","original_title":"I Origins","year":2014,"duration":6475,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/a1/3d/a13d6f6c178cf9ea7e6e39d3f8d8a934.jpg","page_url":"https://rutube.ru/video/b50b849cf6d0aa1090d992055d324fae/","embed_url":"https://rutube.ru/play/embed/b50b849cf6d0aa1090d992055d324fae","origin":"Начало"},{"id":"3b65d47b25134257c7b49885664e0800","title":"Я — начало","original_title":"","year":2014,"duration":6487,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-11-11/04/41/04418265d375b92698b5755fcb42204c.jpg","page_url":"https://rutube.ru/video/3b65d47b25134257c7b49885664e0800/","embed_url":"https://rutube.ru/play/embed/3b65d47b25134257c7b49885664e0800","origin":"Начало"},{"id":"0bb5e4cbcae4807c78ff4f6e9dcd4410","title":"King’s Man: Начало","original_title":"The King's Man","year":2021,"duration":7838,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/2d/24/2d24bcbc1bb982de0f5cfe78fe4eec17.jpg","page_url":"https://rutube.ru/video/0bb5e4cbcae4807c78ff4f6e9dcd4410/","embed_url":"https://rutube.ru/play/embed/0bb5e4cbcae4807c78ff4f6e9dcd4410","origin":"Начало"},{"id":"19c5d45a01a57fdf2c19875f664a73d6","title":"Kingsman: Начало","original_title":"","year":2021,"duration":7847,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ТВОЙ КИНОТЕАТР | MOVIE TIME CINEMA","poster":"https://pic.rtbcdn.ru/video/2026-04-17/21/0e/210e575fb28308d09ca37ec3af08c56e.jpg","page_url":"https://rutube.ru/video/19c5d45a01a57fdf2c19875f664a73d6/","embed_url":"https://rutube.ru/play/embed/19c5d45a01a57fdf2c19875f664a73d6","origin":"Начало"},{"id":"01806cb6c28bb9cacd0a0de56d64aa6d","title":"Kingsman: Начало","original_title":"","year":2021,"duration":7808,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-11-18/12/53/125331fd6c935cc5294b4f1e3e54dfba.jpg","page_url":"https://rutube.ru/video/01806cb6c28bb9cacd0a0de56d64aa6d/","embed_url":"https://rutube.ru/play/embed/01806cb6c28bb9cacd0a0de56d64aa6d","origin":"Начало"},{"id":"c122b6d3f69a3e34ea22d0427dc40174","title":"Во все тяжкие","original_title":"","year":2008,"duration":3487,"type":"serial","season":1,"episode":1,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/db/7a/db7ace7e6e53fe444609fef9ebced3f2.jpg","page_url":"https://rutube.ru/video/c122b6d3f69a3e34ea22d0427dc40174/","embed_url":"https://rutube.ru/play/embed/c122b6d3f69a3e34ea22d0427dc40174","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"8826689d8ac37b03eefaa5cedcf7904a","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":3487,"type":"serial","season":1,"episode":1,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/73/9a/739a9a8ae5fdcf34600e251959d96b8e.jpg","page_url":"https://rutube.ru/video/8826689d8ac37b03eefaa5cedcf7904a/","embed_url":"https://rutube.ru/play/embed/8826689d8ac37b03eefaa5cedcf7904a","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"451d239b2c513d511c13ddb7a05b518b","title":"Во все тяжкие","original_title":"","year":2008,"duration":3487,"type":"serial","season":1,"episode":1,"compilation":false,"official":false,"author":"КИНОЧИЛЛ — фильмы и сериалы","poster":"https://pic.rtbcdn.ru/video/2025-02-15/8d/7c/8d7c01ee7ad666eed78ea22059273e3a.jpg","page_url":"https://rutube.ru/video/451d239b2c513d511c13ddb7a05b518b/","embed_url":"https://rutube.ru/play/embed/451d239b2c513d511c13ddb7a05b518b","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"5e6d33a1256efd8d5c2469352b09f367","title":"Во все тяжкие","original_title":"","year":2008,"duration":2893,"type":"serial","season":1,"episode":2,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/b9/fe/b9fef0d4e11cfbdb9542e4c094cf00c6.jpg","page_url":"https://rutube.ru/video/5e6d33a1256efd8d5c2469352b09f367/","embed_url":"https://rutube.ru/play/embed/5e6d33a1256efd8d5c2469352b09f367","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"b491249847c4ee2002d70954bd0c2289","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2893,"type":"serial","season":1,"episode":2,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/65/b7/65b7edbc21a08a98e0bbcb979258b268.jpg","page_url":"https://rutube.ru/video/b491249847c4ee2002d70954bd0c2289/","embed_url":"https://rutube.ru/play/embed/b491249847c4ee2002d70954bd0c2289","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"791ebc0708bfd76a373b2c118dad2c60","title":"Во все тяжкие","original_title":"","year":2008,"duration":2892,"type":"serial","season":1,"episode":3,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/e9/8e/e98e26d2d1caeece066aee34a0c6d2ae.jpg","page_url":"https://rutube.ru/video/791ebc0708bfd76a373b2c118dad2c60/","embed_url":"https://rutube.ru/play/embed/791ebc0708bfd76a373b2c118dad2c60","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"34c6162505598fabe6b9b3ccac6aa32d","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2892,"type":"serial","season":1,"episode":3,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/cf/a7/cfa759523d449de409a820b1ea8c003e.jpg","page_url":"https://rutube.ru/video/34c6162505598fabe6b9b3ccac6aa32d/","embed_url":"https://rutube.ru/play/embed/34c6162505598fabe6b9b3ccac6aa32d","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"ebc187b6360f1029b95d9bc2423dbaf7","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2896,"type":"serial","season":1,"episode":4,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/71/1a/711ab3e2367da09ec63a82a1de2c2642.jpg","page_url":"https://rutube.ru/video/ebc187b6360f1029b95d9bc2423dbaf7/","embed_url":"https://rutube.ru/play/embed/ebc187b6360f1029b95d9bc2423dbaf7","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"8a9d88f53b8cc59915ec40277f9d0e35","title":"Во все тяжкие","original_title":"","year":2008,"duration":2896,"type":"serial","season":1,"episode":4,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/5a/4d/5a4d24216e91644852b90bff288c156f.jpg","page_url":"https://rutube.ru/video/8a9d88f53b8cc59915ec40277f9d0e35/","embed_url":"https://rutube.ru/play/embed/8a9d88f53b8cc59915ec40277f9d0e35","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"64306c960ce28021264b4bcd3ded0ba9","title":"Во все тяжкие","original_title":"","year":2008,"duration":2892,"type":"serial","season":1,"episode":5,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/f1/56/f156e1bffcf4f5374cda6947d0f9307d.jpg","page_url":"https://rutube.ru/video/64306c960ce28021264b4bcd3ded0ba9/","embed_url":"https://rutube.ru/play/embed/64306c960ce28021264b4bcd3ded0ba9","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"0d9b541270813da1aaf5b82a7146b7b9","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2892,"type":"serial","season":1,"episode":5,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/a1/7c/a17c7f3b30b2bfa1e4a06e6473e1c071.jpg","page_url":"https://rutube.ru/video/0d9b541270813da1aaf5b82a7146b7b9/","embed_url":"https://rutube.ru/play/embed/0d9b541270813da1aaf5b82a7146b7b9","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"fa91524ab9ba807c6b2b3b1eb50061ed","title":"Во все тяжкие","original_title":"","year":2008,"duration":2885,"type":"serial","season":1,"episode":6,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/ce/77/ce772a90129d47cd0f2616640a91e586.jpg","page_url":"https://rutube.ru/video/fa91524ab9ba807c6b2b3b1eb50061ed/","embed_url":"https://rutube.ru/play/embed/fa91524ab9ba807c6b2b3b1eb50061ed","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"2c1c84a53788c7fbd2af14c8b27322ec","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2863,"type":"serial","season":1,"episode":7,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/81/05/8105b32c8fee9515b85e9a14ea05cced.jpg","page_url":"https://rutube.ru/video/2c1c84a53788c7fbd2af14c8b27322ec/","embed_url":"https://rutube.ru/play/embed/2c1c84a53788c7fbd2af14c8b27322ec","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"328bfd35a3651a097d2432b40b8752e6","title":"Во все тяжкие","original_title":"","year":2009,"duration":2836,"type":"serial","season":2,"episode":1,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/2f/ec/2fec8ca3115fe4cdae632baf99f1a5fb.jpg","page_url":"https://rutube.ru/video/328bfd35a3651a097d2432b40b8752e6/","embed_url":"https://rutube.ru/play/embed/328bfd35a3651a097d2432b40b8752e6","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"452eea5cf4a8dcfc064321eee73e019b","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2836,"type":"serial","season":2,"episode":1,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/ca/3c/ca3ccebd368d9b362ab8bb3a7fcfbe25.jpg","page_url":"https://rutube.ru/video/452eea5cf4a8dcfc064321eee73e019b/","embed_url":"https://rutube.ru/play/embed/452eea5cf4a8dcfc064321eee73e019b","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"83b3e4359aa4dc7790c0527c6d10b428","title":"Во все тяжкие","original_title":"","year":2009,"duration":2878,"type":"serial","season":2,"episode":2,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/cd/e2/cde2f0c01ccb58d5293661bd430a544f.jpg","page_url":"https://rutube.ru/video/83b3e4359aa4dc7790c0527c6d10b428/","embed_url":"https://rutube.ru/play/embed/83b3e4359aa4dc7790c0527c6d10b428","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"1fc7d31de9d89302918e1d7a0286cbd0","title":"Во все тяжкие","original_title":"","year":2009,"duration":2845,"type":"serial","season":2,"episode":4,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/19/0b/190bf5e5f467b6ad15457aadf91d89e7.jpg","page_url":"https://rutube.ru/video/1fc7d31de9d89302918e1d7a0286cbd0/","embed_url":"https://rutube.ru/play/embed/1fc7d31de9d89302918e1d7a0286cbd0","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"9e2053235f88bc82dc0555d7a009c37b","title":"Во все тяжкие","original_title":"","year":2009,"duration":2836,"type":"serial","season":2,"episode":5,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/56/04/5604c06cc92a504afda5b554c3e24132.jpg","page_url":"https://rutube.ru/video/9e2053235f88bc82dc0555d7a009c37b/","embed_url":"https://rutube.ru/play/embed/9e2053235f88bc82dc0555d7a009c37b","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"df102e1d459d04b61b04ff412c20cc1e","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2835,"type":"serial","season":2,"episode":5,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/db/52/db52666bf2c9c16ca9641cbf1547757f.jpg","page_url":"https://rutube.ru/video/df102e1d459d04b61b04ff412c20cc1e/","embed_url":"https://rutube.ru/play/embed/df102e1d459d04b61b04ff412c20cc1e","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"dd7b9f9e4890312541c60c44ac15589c","title":"Во все тяжкие","original_title":"","year":2009,"duration":2843,"type":"serial","season":2,"episode":6,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/35/59/35598e4d13dbefd77bb080e69c2a187b.jpg","page_url":"https://rutube.ru/video/dd7b9f9e4890312541c60c44ac15589c/","embed_url":"https://rutube.ru/play/embed/dd7b9f9e4890312541c60c44ac15589c","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"14b3da024551e9eaea5b617c23a1961e","title":"Во все тяжкие","original_title":"","year":2009,"duration":2842,"type":"serial","season":2,"episode":7,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/f8/19/f819d476e3dc36a7eed71356137239cf.jpg","page_url":"https://rutube.ru/video/14b3da024551e9eaea5b617c23a1961e/","embed_url":"https://rutube.ru/play/embed/14b3da024551e9eaea5b617c23a1961e","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"2eb0122c17c784975128d5de361ba2ba","title":"Во все тяжкие","original_title":"","year":2009,"duration":2842,"type":"serial","season":2,"episode":8,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/06/dc/06dcd77c65145abdae7e82ff9e531fa5.jpg","page_url":"https://rutube.ru/video/2eb0122c17c784975128d5de361ba2ba/","embed_url":"https://rutube.ru/play/embed/2eb0122c17c784975128d5de361ba2ba","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"31d30f21f9d0d530056f5810b6ddb230","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2842,"type":"serial","season":2,"episode":8,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/2c/87/2c8760e7bc205a909c42dda3fa90525b.jpg","page_url":"https://rutube.ru/video/31d30f21f9d0d530056f5810b6ddb230/","embed_url":"https://rutube.ru/play/embed/31d30f21f9d0d530056f5810b6ddb230","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"a887de593a184e93b50b60e0ac7eab55","title":"Во все тяжкие","original_title":"","year":2009,"duration":2842,"type":"serial","season":2,"episode":11,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/85/d5/85d5a75577971f3814b6c4d4ea1a033f.jpg","page_url":"https://rutube.ru/video/a887de593a184e93b50b60e0ac7eab55/","embed_url":"https://rutube.ru/play/embed/a887de593a184e93b50b60e0ac7eab55","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"0df442f3dfaa5b09879aee87be81b570","title":"Во все тяжкие","original_title":"","year":2010,"duration":2833,"type":"serial","season":3,"episode":1,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/5b/dc/5bdca6282d94352e57a819e96434b6e8.jpg","page_url":"https://rutube.ru/video/0df442f3dfaa5b09879aee87be81b570/","embed_url":"https://rutube.ru/play/embed/0df442f3dfaa5b09879aee87be81b570","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"5938bd2634f6b3880c742399804c7c25","title":"Во все тяжкие","original_title":"","year":2010,"duration":2833,"type":"serial","season":3,"episode":2,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/ee/7d/ee7d96dfe2162cbfda5004fb8511db36.jpg","page_url":"https://rutube.ru/video/5938bd2634f6b3880c742399804c7c25/","embed_url":"https://rutube.ru/play/embed/5938bd2634f6b3880c742399804c7c25","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"5e380f68ece5853aa1486578a886275b","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2834,"type":"serial","season":3,"episode":3,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/51/1a/511a76ac455c9360c0b7b53bccb8b1b7.jpg","page_url":"https://rutube.ru/video/5e380f68ece5853aa1486578a886275b/","embed_url":"https://rutube.ru/play/embed/5e380f68ece5853aa1486578a886275b","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"d75b6afe030822f3f4b5f82d40a9bfb2","title":"Во все тяжкие","original_title":"","year":2010,"duration":2834,"type":"serial","season":3,"episode":5,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/41/6e/416e839e308914956240e2e5b16e569d.jpg","page_url":"https://rutube.ru/video/d75b6afe030822f3f4b5f82d40a9bfb2/","embed_url":"https://rutube.ru/play/embed/d75b6afe030822f3f4b5f82d40a9bfb2","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"7d5ccfa2a457cea6873dad3f0b452231","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2834,"type":"serial","season":3,"episode":6,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/b4/f3/b4f39109c92ffa18c6b466361802a806.jpg","page_url":"https://rutube.ru/video/7d5ccfa2a457cea6873dad3f0b452231/","embed_url":"https://rutube.ru/play/embed/7d5ccfa2a457cea6873dad3f0b452231","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"7eb4bced80f260870e1bcc73f3bde9e4","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2834,"type":"serial","season":3,"episode":7,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/1f/bf/1fbfd01ca2e7475bdc3a32af6464141a.jpg","page_url":"https://rutube.ru/video/7eb4bced80f260870e1bcc73f3bde9e4/","embed_url":"https://rutube.ru/play/embed/7eb4bced80f260870e1bcc73f3bde9e4","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"6929dc696a787a22e97da7861ef98aec","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2834,"type":"serial","season":3,"episode":10,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/43/63/4363bbaa2b8457ba883a0c927f76669b.jpg","page_url":"https://rutube.ru/video/6929dc696a787a22e97da7861ef98aec/","embed_url":"https://rutube.ru/play/embed/6929dc696a787a22e97da7861ef98aec","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"b17237916b7de765191a90692c4db795","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2832,"type":"serial","season":4,"episode":1,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/d4/05/d40559020590738cd1ccb42eb94e9ce2.jpg","page_url":"https://rutube.ru/video/b17237916b7de765191a90692c4db795/","embed_url":"https://rutube.ru/play/embed/b17237916b7de765191a90692c4db795","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"6520ec9a1a0b8293553841b67259ff78","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2759,"type":"serial","season":4,"episode":2,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/d3/ed/d3ed95354d077c6e9890304a6b1fd1ec.jpg","page_url":"https://rutube.ru/video/6520ec9a1a0b8293553841b67259ff78/","embed_url":"https://rutube.ru/play/embed/6520ec9a1a0b8293553841b67259ff78","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"96ad9463a433f3e30e337ab5e07b94b6","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2774,"type":"serial","season":4,"episode":3,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/b3/b2/b3b2f8950ec19ec8e4a283e93bfd07bf.jpg","page_url":"https://rutube.ru/video/96ad9463a433f3e30e337ab5e07b94b6/","embed_url":"https://rutube.ru/play/embed/96ad9463a433f3e30e337ab5e07b94b6","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"0aa05dc64f7b565a46726363617741a1","title":"Во все тяжкие","original_title":"","year":2012,"duration":2609,"type":"serial","season":5,"episode":1,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/f9/9d/f99d980d73d58acefdfd9725b3640b9e.jpg","page_url":"https://rutube.ru/video/0aa05dc64f7b565a46726363617741a1/","embed_url":"https://rutube.ru/play/embed/0aa05dc64f7b565a46726363617741a1","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"144760fedb895fd10bb26b8f200b2480","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2609,"type":"serial","season":5,"episode":1,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/7d/31/7d31039cc3ea36168ce41993c3148a79.jpg","page_url":"https://rutube.ru/video/144760fedb895fd10bb26b8f200b2480/","embed_url":"https://rutube.ru/play/embed/144760fedb895fd10bb26b8f200b2480","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"db99e765d05a24e8eb443abcb5eb4d29","title":"Во все тяжкие","original_title":"","year":2012,"duration":2868,"type":"serial","season":5,"episode":3,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/29/6d/296d288edcc9c1cc33b9a679db35d860.jpg","page_url":"https://rutube.ru/video/db99e765d05a24e8eb443abcb5eb4d29/","embed_url":"https://rutube.ru/play/embed/db99e765d05a24e8eb443abcb5eb4d29","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"e7acddd775300734ce56cb36a91fa610","title":"Во все тяжкие \"Бизнес","original_title":"","year":2008,"duration":2863,"type":"serial","season":1,"episode":7,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/38/f5/38f5e456871f8ec7fe5447a5eabe78f2.jpg","page_url":"https://rutube.ru/video/e7acddd775300734ce56cb36a91fa610/","embed_url":"https://rutube.ru/play/embed/e7acddd775300734ce56cb36a91fa610","origin":"Во все тяжкие","series_title":"Во все тяжкие \"Бизнес"},{"id":"508645430eab89f768f2da1febfeb569","title":"Во все тяжкие \"Я.П.Т.","original_title":"","year":0,"duration":2834,"type":"serial","season":3,"episode":3,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/84/ff/84ff7628bed36675242f468c1b02c3ee.jpg","page_url":"https://rutube.ru/video/508645430eab89f768f2da1febfeb569/","embed_url":"https://rutube.ru/play/embed/508645430eab89f768f2da1febfeb569","origin":"Во все тяжкие","series_title":"Во все тяжкие \"Я.П.Т."},{"id":"ebb35cb1fc6002c954ae04d1a4f07917","title":"Гранд","original_title":"","year":0,"duration":1706,"type":"serial","season":1,"episode":1,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-11-10/ff/fc/fffc034a37a615998d9e8be5f6491944.jpg","page_url":"https://rutube.ru/video/ebb35cb1fc6002c954ae04d1a4f07917/","embed_url":"https://rutube.ru/play/embed/ebb35cb1fc6002c954ae04d1a4f07917","origin":"Отель Элеон","series_title":"Гранд"},{"id":"117b02b35df581b9e0d6884355b64336","title":"Джентльмены","original_title":"","year":2024,"duration":4028,"type":"serial","season":1,"episode":1,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-01/01/c0/01c0a3b6279547585b103613f15b8d8b.jpg","page_url":"https://rutube.ru/video/117b02b35df581b9e0d6884355b64336/","embed_url":"https://rutube.ru/play/embed/117b02b35df581b9e0d6884355b64336","origin":"Джентльмены удачи","series_title":"Джентльмены"},{"id":"6c4e7a6749f0c31ab1926264bf14b94d","title":"Интерны","original_title":"","year":0,"duration":1510,"type":"serial","season":1,"episode":1,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/e0/40/e0400045270eac1fefd292fa43fb67f3.jpg","page_url":"https://rutube.ru/video/6c4e7a6749f0c31ab1926264bf14b94d/","embed_url":"https://rutube.ru/play/embed/6c4e7a6749f0c31ab1926264bf14b94d","origin":"Интерны","series_title":"Интерны"},{"id":"91b864e9a7bcb4c88d7a7b5797663b4f","title":"Интерны","original_title":"","year":0,"duration":1510,"type":"serial","season":1,"episode":2,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/2f/e4/2fe4b7fd7cca59449c6ab1f854544796.jpg","page_url":"https://rutube.ru/video/91b864e9a7bcb4c88d7a7b5797663b4f/","embed_url":"https://rutube.ru/play/embed/91b864e9a7bcb4c88d7a7b5797663b4f","origin":"Интерны","series_title":"Интерны"},{"id":"8e5094218eaaf6358bd09986f385bbe2","title":"Интерны","original_title":"","year":0,"duration":1497,"type":"serial","season":1,"episode":3,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/e0/ce/e0cedb9f03f72bf51bba2382131f7dfc.jpg","page_url":"https://rutube.ru/video/8e5094218eaaf6358bd09986f385bbe2/","embed_url":"https://rutube.ru/play/embed/8e5094218eaaf6358bd09986f385bbe2","origin":"Интерны","series_title":"Интерны"},{"id":"3f2e9c4c4c6fa6e57c026184c0233b98","title":"Интерны","original_title":"","year":0,"duration":1509,"type":"serial","season":1,"episode":5,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/1d/d4/1dd4f4ed7d418f001017993421016276.jpg","page_url":"https://rutube.ru/video/3f2e9c4c4c6fa6e57c026184c0233b98/","embed_url":"https://rutube.ru/play/embed/3f2e9c4c4c6fa6e57c026184c0233b98","origin":"Интерны","series_title":"Интерны"},{"id":"348f01ee1c0a7c4de244be0714fa760e","title":"Интерны","original_title":"","year":0,"duration":1508,"type":"serial","season":1,"episode":9,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/64/01/6401d41d55d207f6d809e5259cfae7c5.jpg","page_url":"https://rutube.ru/video/348f01ee1c0a7c4de244be0714fa760e/","embed_url":"https://rutube.ru/play/embed/348f01ee1c0a7c4de244be0714fa760e","origin":"Интерны","series_title":"Интерны"},{"id":"740ccf6f06b446218fff365e3646773e","title":"Интерны","original_title":"","year":0,"duration":1461,"type":"serial","season":1,"episode":10,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/7f/b9/7fb994a6204b89af62d940f23c0fb214.jpg","page_url":"https://rutube.ru/video/740ccf6f06b446218fff365e3646773e/","embed_url":"https://rutube.ru/play/embed/740ccf6f06b446218fff365e3646773e","origin":"Интерны","series_title":"Интерны"},{"id":"81acdfc06dfcaf768cb8e758ced065c7","title":"Интерны","original_title":"","year":0,"duration":1501,"type":"serial","season":1,"episode":11,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/b7/15/b715c90b9cd301741171eafee3b3d406.jpg","page_url":"https://rutube.ru/video/81acdfc06dfcaf768cb8e758ced065c7/","embed_url":"https://rutube.ru/play/embed/81acdfc06dfcaf768cb8e758ced065c7","origin":"Интерны","series_title":"Интерны"},{"id":"035b9133ef9400088994030943122d5a","title":"Интерны","original_title":"","year":0,"duration":1486,"type":"serial","season":1,"episode":20,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/d2/34/d234a829aee76e2538ee412bd3184161.jpg","page_url":"https://rutube.ru/video/035b9133ef9400088994030943122d5a/","embed_url":"https://rutube.ru/play/embed/035b9133ef9400088994030943122d5a","origin":"Интерны","series_title":"Интерны"},{"id":"b6fe96009e30b9bcb4c2ded5c9ee8d33","title":"Интерны","original_title":"","year":0,"duration":1490,"type":"serial","season":1,"episode":22,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/36/4b/364ba9641b6b41be3069f999dadaf242.jpg","page_url":"https://rutube.ru/video/b6fe96009e30b9bcb4c2ded5c9ee8d33/","embed_url":"https://rutube.ru/play/embed/b6fe96009e30b9bcb4c2ded5c9ee8d33","origin":"Интерны","series_title":"Интерны"},{"id":"06dac3a2eda486c1f91a392988ee1856","title":"Интерны","original_title":"","year":0,"duration":1384,"type":"serial","season":1,"episode":50,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/42/b1/42b19cbec5984ce5e3bd03ec75330a6b.jpg","page_url":"https://rutube.ru/video/06dac3a2eda486c1f91a392988ee1856/","embed_url":"https://rutube.ru/play/embed/06dac3a2eda486c1f91a392988ee1856","origin":"Интерны","series_title":"Интерны"},{"id":"e25a50b4e00503d776dc2f62fd07a1d2","title":"Интерны","original_title":"","year":0,"duration":1495,"type":"serial","season":2,"episode":1,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/2b/50/2b50aa4441fa37aa0f9f8ac2a1350be8.jpg","page_url":"https://rutube.ru/video/e25a50b4e00503d776dc2f62fd07a1d2/","embed_url":"https://rutube.ru/play/embed/e25a50b4e00503d776dc2f62fd07a1d2","origin":"Интерны","series_title":"Интерны"},{"id":"9ec6cdf7be39948e047fa3817a6f915f","title":"Интерны","original_title":"","year":0,"duration":1479,"type":"serial","season":2,"episode":3,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/4e/1f/4e1fe478c4de0008956115e46614f692.jpg","page_url":"https://rutube.ru/video/9ec6cdf7be39948e047fa3817a6f915f/","embed_url":"https://rutube.ru/play/embed/9ec6cdf7be39948e047fa3817a6f915f","origin":"Интерны","series_title":"Интерны"},{"id":"4a3ce4b727c5875c7e57d6a1a96cc202","title":"Интерны","original_title":"","year":0,"duration":1443,"type":"serial","season":2,"episode":7,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/8f/94/8f9418d4458212f4b02fd451d8d49e7b.jpg","page_url":"https://rutube.ru/video/4a3ce4b727c5875c7e57d6a1a96cc202/","embed_url":"https://rutube.ru/play/embed/4a3ce4b727c5875c7e57d6a1a96cc202","origin":"Интерны","series_title":"Интерны"},{"id":"66b2e356bed6b8ad0935f864d3dbcdd0","title":"Интерны","original_title":"","year":0,"duration":1413,"type":"serial","season":3,"episode":1,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/f1/75/f175b62cf4134b920b1fb0234d9ddeb2.jpg","page_url":"https://rutube.ru/video/66b2e356bed6b8ad0935f864d3dbcdd0/","embed_url":"https://rutube.ru/play/embed/66b2e356bed6b8ad0935f864d3dbcdd0","origin":"Интерны","series_title":"Интерны"},{"id":"4fc234056dd691208133cfb330eb459e","title":"Интерны","original_title":"","year":0,"duration":1505,"type":"serial","season":4,"episode":1,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/a9/2a/a92a230939cd21fd915663e74850fa7e.jpg","page_url":"https://rutube.ru/video/4fc234056dd691208133cfb330eb459e/","embed_url":"https://rutube.ru/play/embed/4fc234056dd691208133cfb330eb459e","origin":"Интерны","series_title":"Интерны"},{"id":"a541c9cdc6bb88e9bab09f5a72583d7a","title":"Интерны","original_title":"","year":0,"duration":1502,"type":"serial","season":4,"episode":2,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/5b/41/5b4120d94eb7736297d650b11d7040c1.jpg","page_url":"https://rutube.ru/video/a541c9cdc6bb88e9bab09f5a72583d7a/","embed_url":"https://rutube.ru/play/embed/a541c9cdc6bb88e9bab09f5a72583d7a","origin":"Интерны","series_title":"Интерны"},{"id":"a42457381017db43bb97eba07a6d31ad","title":"Интерны","original_title":"","year":0,"duration":1506,"type":"serial","season":4,"episode":95,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/ba/d8/bad8b0c0752378215aafe0f9612fffcd.jpg","page_url":"https://rutube.ru/video/a42457381017db43bb97eba07a6d31ad/","embed_url":"https://rutube.ru/play/embed/a42457381017db43bb97eba07a6d31ad","origin":"Интерны","series_title":"Интерны"},{"id":"cbacc82b21d7a0d61b9a1ee2ae0bf688","title":"Интерны","original_title":"","year":0,"duration":1470,"type":"serial","season":4,"episode":97,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/a3/44/a344dea2075957a5abf02ff44135b29a.jpg","page_url":"https://rutube.ru/video/cbacc82b21d7a0d61b9a1ee2ae0bf688/","embed_url":"https://rutube.ru/play/embed/cbacc82b21d7a0d61b9a1ee2ae0bf688","origin":"Интерны","series_title":"Интерны"},{"id":"0f5b52fb612b8120dd191dcd0c4f6aee","title":"Интерны","original_title":"","year":0,"duration":1509,"type":"serial","season":4,"episode":98,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/f3/15/f3156b1938dc830bba675020d131c18f.jpg","page_url":"https://rutube.ru/video/0f5b52fb612b8120dd191dcd0c4f6aee/","embed_url":"https://rutube.ru/play/embed/0f5b52fb612b8120dd191dcd0c4f6aee","origin":"Интерны","series_title":"Интерны"},{"id":"d71dfdbb8c3553e46939c9cbe253003b","title":"Интерны","original_title":"","year":0,"duration":1505,"type":"serial","season":4,"episode":100,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/bd/f4/bdf4ef366d4795a7375ec4545c85dc16.jpg","page_url":"https://rutube.ru/video/d71dfdbb8c3553e46939c9cbe253003b/","embed_url":"https://rutube.ru/play/embed/d71dfdbb8c3553e46939c9cbe253003b","origin":"Интерны","series_title":"Интерны"},{"id":"898d78de882c0fb34a9baa1313684c64","title":"Интерны","original_title":"","year":0,"duration":2799,"type":"serial","season":4,"episode":101,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/e6/55/e65502b37e9f7d3387ce27caa883911f.jpg","page_url":"https://rutube.ru/video/898d78de882c0fb34a9baa1313684c64/","embed_url":"https://rutube.ru/play/embed/898d78de882c0fb34a9baa1313684c64","origin":"Интерны","series_title":"Интерны"},{"id":"528ab9fa49b650ddaedf61d96634f16a","title":"Кухня","original_title":"","year":0,"duration":1547,"type":"serial","season":1,"episode":1,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/b8/8a/b88a652236980d5d62e6ee2585b43b4d.jpg","page_url":"https://rutube.ru/video/528ab9fa49b650ddaedf61d96634f16a/","embed_url":"https://rutube.ru/play/embed/528ab9fa49b650ddaedf61d96634f16a","origin":"Кухня","series_title":"Кухня"},{"id":"d7de2f9f8d8d122b1ab15088fea0d674","title":"Кухня","original_title":"","year":0,"duration":1529,"type":"serial","season":1,"episode":1,"compilation":false,"official":false,"author":"Ремонтное космическое агентство","poster":"https://pic.rtbcdn.ru/video/2026-10-09/4c/1c/4c1cd2c0601bcabb6efb6efa88c12bc5.jpg","page_url":"https://rutube.ru/video/d7de2f9f8d8d122b1ab15088fea0d674/","embed_url":"https://rutube.ru/play/embed/d7de2f9f8d8d122b1ab15088fea0d674","origin":"Кухня","series_title":"Кухня"},{"id":"baeb93f891526cf0f0ef86def152dd72","title":"Кухня","original_title":"","year":0,"duration":1466,"type":"serial","season":3,"episode":46,"compilation":false,"official":false,"author":"Ремонтный титан","poster":"https://pic.rtbcdn.ru/video/2026-06-25/20/3a/203a951aa8def58fb07a8cb2fa711682.jpg","page_url":"https://rutube.ru/video/baeb93f891526cf0f0ef86def152dd72/","embed_url":"https://rutube.ru/play/embed/baeb93f891526cf0f0ef86def152dd72","origin":"Кухня","series_title":"Кухня"},{"id":"71ca63be6fb7664576077d31a8e7c464","title":"Кухня","original_title":"","year":0,"duration":1472,"type":"serial","season":3,"episode":59,"compilation":false,"official":false,"author":"Ремонтный ковбой","poster":"https://pic.rtbcdn.ru/video/2026-10-09/00/5a/005abe8bdf273f6f1477ea24ef8ae57f.jpg","page_url":"https://rutube.ru/video/71ca63be6fb7664576077d31a8e7c464/","embed_url":"https://rutube.ru/play/embed/71ca63be6fb7664576077d31a8e7c464","origin":"Кухня","series_title":"Кухня"},{"id":"2b94b78f19e74c69dd84ed930b4a9000","title":"Кухня","original_title":"","year":0,"duration":1473,"type":"serial","season":4,"episode":71,"compilation":false,"official":false,"author":"Ремонтная магия","poster":"https://pic.rtbcdn.ru/video/2026-10-09/bf/28/bf2840ec7e5d7efc26c70828f087d590.jpg","page_url":"https://rutube.ru/video/2b94b78f19e74c69dd84ed930b4a9000/","embed_url":"https://rutube.ru/play/embed/2b94b78f19e74c69dd84ed930b4a9000","origin":"Кухня","series_title":"Кухня"},{"id":"bf7574be415264e79864c8f7d6de4456","title":"Кухня","original_title":"","year":0,"duration":1467,"type":"serial","season":4,"episode":72,"compilation":false,"official":false,"author":"Простой ремонт","poster":"https://pic.rtbcdn.ru/video/2026-10-08/32/6a/326a6d1ce85d904214808dbf8e505c98.jpg","page_url":"https://rutube.ru/video/bf7574be415264e79864c8f7d6de4456/","embed_url":"https://rutube.ru/play/embed/bf7574be415264e79864c8f7d6de4456","origin":"Кухня","series_title":"Кухня"},{"id":"c5017dbb462e14c0063a50140694a906","title":"Кухня","original_title":"","year":0,"duration":1443,"type":"serial","season":4,"episode":73,"compilation":false,"official":false,"author":"Бобёр и Гаджет","poster":"https://pic.rtbcdn.ru/video/2026-07-11/5b/20/5b20dfdac5506744e066cef8d88f960d.jpg","page_url":"https://rutube.ru/video/c5017dbb462e14c0063a50140694a906/","embed_url":"https://rutube.ru/play/embed/c5017dbb462e14c0063a50140694a906","origin":"Кухня","series_title":"Кухня"},{"id":"fb96571e6cbe3635747f3bacd941294c","title":"Кухня","original_title":"","year":0,"duration":1473,"type":"serial","season":4,"episode":74,"compilation":false,"official":false,"author":"Ремонтный мастерша","poster":"https://pic.rtbcdn.ru/video/2026-11-21/14/4e/144e310ecad68483fc0e362602cb378e.jpg","page_url":"https://rutube.ru/video/fb96571e6cbe3635747f3bacd941294c/","embed_url":"https://rutube.ru/play/embed/fb96571e6cbe3635747f3bacd941294c","origin":"Кухня","series_title":"Кухня"},{"id":"2bdd1dcee53f3ede0f779db328b3269f","title":"Кухня","original_title":"","year":0,"duration":1552,"type":"serial","season":5,"episode":83,"compilation":false,"official":false,"author":"Бытовая техника в крутых руках","poster":"https://pic.rtbcdn.ru/video/2026-10-09/a3/15/a315bc1c8709a086c212c05e16651687.jpg","page_url":"https://rutube.ru/video/2bdd1dcee53f3ede0f779db328b3269f/","embed_url":"https://rutube.ru/play/embed/2bdd1dcee53f3ede0f779db328b3269f","origin":"Кухня","series_title":"Кухня"},{"id":"0f519a9d72d4ffd18f329ea59b6df3a4","title":"Кухня","original_title":"","year":0,"duration":1485,"type":"serial","season":5,"episode":87,"compilation":false,"official":false,"author":"Ремонтные дуэли","poster":"https://pic.rtbcdn.ru/video/2026-10-09/f8/5e/f85eee163599e7b1d18594e6941be3a4.jpg","page_url":"https://rutube.ru/video/0f519a9d72d4ffd18f329ea59b6df3a4/","embed_url":"https://rutube.ru/play/embed/0f519a9d72d4ffd18f329ea59b6df3a4","origin":"Кухня","series_title":"Кухня"},{"id":"3cbc1fd78b5b5209f5b955c750a3c92e","title":"Кухня","original_title":"","year":0,"duration":1446,"type":"serial","season":5,"episode":88,"compilation":false,"official":false,"author":"Мастер-классы по ремонту","poster":"https://pic.rtbcdn.ru/video/2026-11-16/a5/1c/a51c659fed368da6320c1c1215470dab.jpg","page_url":"https://rutube.ru/video/3cbc1fd78b5b5209f5b955c750a3c92e/","embed_url":"https://rutube.ru/play/embed/3cbc1fd78b5b5209f5b955c750a3c92e","origin":"Кухня","series_title":"Кухня"},{"id":"18ae6b052e83fc21918e2d2a66c2a4a2","title":"Кухня","original_title":"","year":0,"duration":1436,"type":"serial","season":5,"episode":90,"compilation":false,"official":false,"author":"Отзывы пользователей","poster":"https://pic.rtbcdn.ru/video/2026-11-21/c8/2b/c82ba7c3a0967cfed8885fb3beb0a0d3.jpg","page_url":"https://rutube.ru/video/18ae6b052e83fc21918e2d2a66c2a4a2/","embed_url":"https://rutube.ru/play/embed/18ae6b052e83fc21918e2d2a66c2a4a2","origin":"Кухня","series_title":"Кухня"},{"id":"a2280e792673ea34e5b570b22dea4671","title":"Кухня","original_title":"","year":0,"duration":1490,"type":"serial","season":5,"episode":95,"compilation":false,"official":false,"author":"Апгрейдим Видеокарты","poster":"https://pic.rtbcdn.ru/video/2026-12-07/5f/9e/5f9e8975542e5f14093e38e574c53258.jpg","page_url":"https://rutube.ru/video/a2280e792673ea34e5b570b22dea4671/","embed_url":"https://rutube.ru/play/embed/a2280e792673ea34e5b570b22dea4671","origin":"Кухня","series_title":"Кухня"},{"id":"39a48226994553f393349909d6a93026","title":"Кухня","original_title":"","year":0,"duration":1610,"type":"serial","season":6,"episode":1,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/73/4b/734be4cabf68e26bfe29548028688a74.jpg","page_url":"https://rutube.ru/video/39a48226994553f393349909d6a93026/","embed_url":"https://rutube.ru/play/embed/39a48226994553f393349909d6a93026","origin":"Кухня","series_title":"Кухня"},{"id":"12811a11ebd3a0d7155f3b11538d6222","title":"Кухня","original_title":"","year":0,"duration":1495,"type":"serial","season":6,"episode":2,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/22/a2/22a2587f053f1898689fde279e4c19a9.jpg","page_url":"https://rutube.ru/video/12811a11ebd3a0d7155f3b11538d6222/","embed_url":"https://rutube.ru/play/embed/12811a11ebd3a0d7155f3b11538d6222","origin":"Кухня","series_title":"Кухня"},{"id":"62e7d0601adfa464dd7bdac9c0d318fb","title":"Кухня","original_title":"","year":0,"duration":1522,"type":"serial","season":6,"episode":102,"compilation":false,"official":false,"author":"Ремонтный театр","poster":"https://pic.rtbcdn.ru/video/2026-06-20/15/13/151398a73109a3b96ce297df96511cac.jpg","page_url":"https://rutube.ru/video/62e7d0601adfa464dd7bdac9c0d318fb/","embed_url":"https://rutube.ru/play/embed/62e7d0601adfa464dd7bdac9c0d318fb","origin":"Кухня","series_title":"Кухня"},{"id":"9eaf05fdd914a3709d4273a101fbd96e","title":"Отель Элеон","original_title":"","year":0,"duration":1658,"type":"serial","season":1,"episode":1,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/ec/a7/eca756760631381f2717099f6f0177a2.jpg","page_url":"https://rutube.ru/video/9eaf05fdd914a3709d4273a101fbd96e/","embed_url":"https://rutube.ru/play/embed/9eaf05fdd914a3709d4273a101fbd96e","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"7cb243710a8b1c63677af082265214f9","title":"Отель Элеон","original_title":"","year":0,"duration":1559,"type":"serial","season":1,"episode":2,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/32/05/3205b0ef27d2f79f397d793b7368b4ce.jpg","page_url":"https://rutube.ru/video/7cb243710a8b1c63677af082265214f9/","embed_url":"https://rutube.ru/play/embed/7cb243710a8b1c63677af082265214f9","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"867da3fc1b0dd423a5a949771f6b7a9a","title":"Отель Элеон","original_title":"","year":0,"duration":1472,"type":"serial","season":1,"episode":3,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/57/ae/57aea62ef62312e4e0f06045262fe032.jpg","page_url":"https://rutube.ru/video/867da3fc1b0dd423a5a949771f6b7a9a/","embed_url":"https://rutube.ru/play/embed/867da3fc1b0dd423a5a949771f6b7a9a","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"035469232abe70d3c13bbce01968d35a","title":"Отель Элеон","original_title":"","year":0,"duration":1490,"type":"serial","season":1,"episode":4,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/48/ce/48ce2ad2abdae2d8bc86ccbc138ad40a.jpg","page_url":"https://rutube.ru/video/035469232abe70d3c13bbce01968d35a/","embed_url":"https://rutube.ru/play/embed/035469232abe70d3c13bbce01968d35a","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"a679d109446b86e417252d045f7afd2c","title":"Отель Элеон","original_title":"","year":0,"duration":1468,"type":"serial","season":1,"episode":5,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/43/16/43169a1f0e7214e7d513a3fe47340eb7.jpg","page_url":"https://rutube.ru/video/a679d109446b86e417252d045f7afd2c/","embed_url":"https://rutube.ru/play/embed/a679d109446b86e417252d045f7afd2c","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"726ccfc955708e90463b97de4b4bb1d7","title":"Отель Элеон","original_title":"","year":0,"duration":1466,"type":"serial","season":1,"episode":6,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/58/4f/584f05bac76691c4fddf2b5f0a7310f5.jpg","page_url":"https://rutube.ru/video/726ccfc955708e90463b97de4b4bb1d7/","embed_url":"https://rutube.ru/play/embed/726ccfc955708e90463b97de4b4bb1d7","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"9fe5748377a3a6bf97dfc8aeb43ce753","title":"Отель Элеон","original_title":"","year":0,"duration":1459,"type":"serial","season":1,"episode":7,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/c5/ec/c5ec428c897a8bee16116e8ba2c2e8be.jpg","page_url":"https://rutube.ru/video/9fe5748377a3a6bf97dfc8aeb43ce753/","embed_url":"https://rutube.ru/play/embed/9fe5748377a3a6bf97dfc8aeb43ce753","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"6fbcec2a572133f35dbfe44902bbdfe7","title":"Отель Элеон","original_title":"","year":0,"duration":1468,"type":"serial","season":1,"episode":8,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/1a/86/1a86498d0590051b9d1e73f7a8169052.jpg","page_url":"https://rutube.ru/video/6fbcec2a572133f35dbfe44902bbdfe7/","embed_url":"https://rutube.ru/play/embed/6fbcec2a572133f35dbfe44902bbdfe7","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"64a6c936ba12ec2ab671a84309a43ada","title":"Отель Элеон","original_title":"","year":0,"duration":1472,"type":"serial","season":1,"episode":10,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/27/bd/27bd0546874ea6cbe567c887b22c3438.jpg","page_url":"https://rutube.ru/video/64a6c936ba12ec2ab671a84309a43ada/","embed_url":"https://rutube.ru/play/embed/64a6c936ba12ec2ab671a84309a43ada","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"faa45a0f75d2121af17325363ade8aee","title":"Отель Элеон","original_title":"","year":0,"duration":1471,"type":"serial","season":1,"episode":11,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/c6/af/c6af7325f473e1e4b5279dd4899a92fe.jpg","page_url":"https://rutube.ru/video/faa45a0f75d2121af17325363ade8aee/","embed_url":"https://rutube.ru/play/embed/faa45a0f75d2121af17325363ade8aee","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"e74cdbb016cbb7ebfc9cc432b5d53fff","title":"Отель Элеон","original_title":"","year":0,"duration":1468,"type":"serial","season":1,"episode":14,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/3a/73/3a73cb3d743141f52d963e04f7bea187.jpg","page_url":"https://rutube.ru/video/e74cdbb016cbb7ebfc9cc432b5d53fff/","embed_url":"https://rutube.ru/play/embed/e74cdbb016cbb7ebfc9cc432b5d53fff","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"cc9b05b79718217ee430c810e32c26a0","title":"Отель Элеон","original_title":"","year":0,"duration":1334,"type":"serial","season":1,"episode":16,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/72/91/7291cb4bd1b1938f768a6d3dad28345a.jpg","page_url":"https://rutube.ru/video/cc9b05b79718217ee430c810e32c26a0/","embed_url":"https://rutube.ru/play/embed/cc9b05b79718217ee430c810e32c26a0","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"b73ffe683630fefb2addf4ca0231f579","title":"Отель Элеон","original_title":"","year":0,"duration":1579,"type":"serial","season":1,"episode":21,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/3c/9e/3c9e68a54eee6c76fcdb06c73d24c94b.jpg","page_url":"https://rutube.ru/video/b73ffe683630fefb2addf4ca0231f579/","embed_url":"https://rutube.ru/play/embed/b73ffe683630fefb2addf4ca0231f579","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"92405cc24db1df7e70f6d73efedf70ae","title":"Отель Элеон","original_title":"","year":0,"duration":1555,"type":"serial","season":2,"episode":1,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/19/97/1997d258e2934ceab6156f890a5ee8ad.jpg","page_url":"https://rutube.ru/video/92405cc24db1df7e70f6d73efedf70ae/","embed_url":"https://rutube.ru/play/embed/92405cc24db1df7e70f6d73efedf70ae","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"fe856424d46b799240a1825266387365","title":"Отель Элеон","original_title":"","year":0,"duration":1476,"type":"serial","season":2,"episode":4,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/29/79/2979770422a9105cbe97677085ffefde.jpg","page_url":"https://rutube.ru/video/fe856424d46b799240a1825266387365/","embed_url":"https://rutube.ru/play/embed/fe856424d46b799240a1825266387365","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"92c15f618c3f9dd0b238d404185efae8","title":"Отель Элеон","original_title":"","year":0,"duration":1467,"type":"serial","season":2,"episode":6,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/db/55/db558690733f17d3c7622d159b6dfa22.jpg","page_url":"https://rutube.ru/video/92c15f618c3f9dd0b238d404185efae8/","embed_url":"https://rutube.ru/play/embed/92c15f618c3f9dd0b238d404185efae8","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"28f79113176660ff332ce8e21fc9f18d","title":"Отель Элеон","original_title":"","year":0,"duration":1485,"type":"serial","season":2,"episode":8,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/7b/55/7b556260a804536360e2ba3c40d1f24c.jpg","page_url":"https://rutube.ru/video/28f79113176660ff332ce8e21fc9f18d/","embed_url":"https://rutube.ru/play/embed/28f79113176660ff332ce8e21fc9f18d","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"bd76ec6f4b44dfdf5ec18f3e95f4d85f","title":"Отель Элеон","original_title":"","year":0,"duration":1475,"type":"serial","season":2,"episode":10,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/86/73/8673ea49c3fcf05dbb3f2ff6580df2b3.jpg","page_url":"https://rutube.ru/video/bd76ec6f4b44dfdf5ec18f3e95f4d85f/","embed_url":"https://rutube.ru/play/embed/bd76ec6f4b44dfdf5ec18f3e95f4d85f","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"47bc3a1916c1ade595df2986c153727b","title":"Отель Элеон","original_title":"","year":0,"duration":1478,"type":"serial","season":2,"episode":15,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/1c/8a/1c8a1f2cfd0c0760436e555db0204fac.jpg","page_url":"https://rutube.ru/video/47bc3a1916c1ade595df2986c153727b/","embed_url":"https://rutube.ru/play/embed/47bc3a1916c1ade595df2986c153727b","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"81338339075e7af86126c3dfc1d7799d","title":"Отель Элеон","original_title":"","year":0,"duration":1463,"type":"serial","season":2,"episode":18,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/8f/27/8f27d4d52e14e895e8e21155924720df.jpg","page_url":"https://rutube.ru/video/81338339075e7af86126c3dfc1d7799d/","embed_url":"https://rutube.ru/play/embed/81338339075e7af86126c3dfc1d7799d","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"7a7a5a401f271252109d1027e9c28df2","title":"Отель Элеон","original_title":"","year":0,"duration":1471,"type":"serial","season":2,"episode":19,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/15/21/1521729dc60a1421326fc2d333310343.jpg","page_url":"https://rutube.ru/video/7a7a5a401f271252109d1027e9c28df2/","embed_url":"https://rutube.ru/play/embed/7a7a5a401f271252109d1027e9c28df2","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"ce0884bb8163dd050ebb21b27c0f0a6f","title":"Отель Элеон","original_title":"","year":0,"duration":1554,"type":"serial","season":3,"episode":1,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/ae/d5/aed57237721157f2cdeaa1288ee258e8.jpg","page_url":"https://rutube.ru/video/ce0884bb8163dd050ebb21b27c0f0a6f/","embed_url":"https://rutube.ru/play/embed/ce0884bb8163dd050ebb21b27c0f0a6f","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"c0e0f50bb581b003acce391ceb4cee38","title":"Отель Элеон","original_title":"","year":0,"duration":1468,"type":"serial","season":3,"episode":2,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/67/3f/673f0e4afb03c424443548e46c06cb43.jpg","page_url":"https://rutube.ru/video/c0e0f50bb581b003acce391ceb4cee38/","embed_url":"https://rutube.ru/play/embed/c0e0f50bb581b003acce391ceb4cee38","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"3966da6d630154ab5cf51e2edb7ac87b","title":"Отель Элеон","original_title":"","year":0,"duration":1472,"type":"serial","season":3,"episode":4,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/da/97/da97663935177d0bd42cb904b7c236e6.jpg","page_url":"https://rutube.ru/video/3966da6d630154ab5cf51e2edb7ac87b/","embed_url":"https://rutube.ru/play/embed/3966da6d630154ab5cf51e2edb7ac87b","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"2fbba39e6baeadcecc9404023f36c18f","title":"Отель Элеон","original_title":"","year":0,"duration":1466,"type":"serial","season":3,"episode":6,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/98/b8/98b8405433699b53167717bf88a16c97.jpg","page_url":"https://rutube.ru/video/2fbba39e6baeadcecc9404023f36c18f/","embed_url":"https://rutube.ru/play/embed/2fbba39e6baeadcecc9404023f36c18f","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"b90730605bb106f9362afbb1a404ff59","title":"Отель Элеон","original_title":"","year":0,"duration":1472,"type":"serial","season":3,"episode":10,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/bf/0f/bf0f91fe60921f72a8cea035716bec83.jpg","page_url":"https://rutube.ru/video/b90730605bb106f9362afbb1a404ff59/","embed_url":"https://rutube.ru/play/embed/b90730605bb106f9362afbb1a404ff59","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"5ba6d24423205f5b5a8541fb55b8feb7","title":"Отель Элеон","original_title":"","year":0,"duration":1477,"type":"serial","season":3,"episode":11,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/25/c9/25c9a4fb92c1346c56db27f17e90be26.jpg","page_url":"https://rutube.ru/video/5ba6d24423205f5b5a8541fb55b8feb7/","embed_url":"https://rutube.ru/play/embed/5ba6d24423205f5b5a8541fb55b8feb7","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"5c5b39e99f1d2147d5803b7df7250fcf","title":"Отель Элеон","original_title":"","year":0,"duration":1474,"type":"serial","season":3,"episode":13,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/c0/3f/c03f0a644d3ca60504cd78124b90f2a5.jpg","page_url":"https://rutube.ru/video/5c5b39e99f1d2147d5803b7df7250fcf/","embed_url":"https://rutube.ru/play/embed/5c5b39e99f1d2147d5803b7df7250fcf","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"ff0a6560ecb7f97e7dc4be311c55a59b","title":"Отель Элеон","original_title":"","year":0,"duration":1474,"type":"serial","season":3,"episode":14,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/b9/a3/b9a358d4ed28fdba0fa4b02c3cdf3133.jpg","page_url":"https://rutube.ru/video/ff0a6560ecb7f97e7dc4be311c55a59b/","embed_url":"https://rutube.ru/play/embed/ff0a6560ecb7f97e7dc4be311c55a59b","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"d18868cf1f9f3ebb482590efaff97961","title":"Отель Элеон","original_title":"","year":0,"duration":1455,"type":"serial","season":3,"episode":17,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/e5/b2/e5b23c4085738dd1639f394a16ede869.jpg","page_url":"https://rutube.ru/video/d18868cf1f9f3ebb482590efaff97961/","embed_url":"https://rutube.ru/play/embed/d18868cf1f9f3ebb482590efaff97961","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"dd013df7b149de8905b18fdb63984f3c","title":"Отель Элеон","original_title":"","year":0,"duration":1433,"type":"serial","season":3,"episode":18,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/f1/45/f1451b15a003cc97fe105dccb8eab795.jpg","page_url":"https://rutube.ru/video/dd013df7b149de8905b18fdb63984f3c/","embed_url":"https://rutube.ru/play/embed/dd013df7b149de8905b18fdb63984f3c","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"99c5023256df9397488dd198a166f609","title":"Отель Элеон","original_title":"","year":0,"duration":1477,"type":"serial","season":3,"episode":19,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/6f/4e/6f4eb93470a802f9716d901a6aaebeed.jpg","page_url":"https://rutube.ru/video/99c5023256df9397488dd198a166f609/","embed_url":"https://rutube.ru/play/embed/99c5023256df9397488dd198a166f609","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"0749e6fe7fd54bbf3471c5644ecdcb22","title":"Отель Элеон","original_title":"","year":0,"duration":1463,"type":"serial","season":3,"episode":20,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/d3/86/d38608c8ac9416609608e086e1bcd940.jpg","page_url":"https://rutube.ru/video/0749e6fe7fd54bbf3471c5644ecdcb22/","embed_url":"https://rutube.ru/play/embed/0749e6fe7fd54bbf3471c5644ecdcb22","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"85aef2860239d964f50cdb5bf7e3d70a","title":"Отель Элеон","original_title":"","year":0,"duration":1636,"type":"serial","season":3,"episode":21,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/ac/25/ac2526b9ccdca0be79a0e65f442f8995.jpg","page_url":"https://rutube.ru/video/85aef2860239d964f50cdb5bf7e3d70a/","embed_url":"https://rutube.ru/play/embed/85aef2860239d964f50cdb5bf7e3d70a","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"5680ca66ddea4e66728201736ec46e99","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1445,"type":"serial","season":5,"episode":5,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-04-13/63/0b/630b360a63d51b19c56cbe69166876b6.jpg","page_url":"https://rutube.ru/video/5680ca66ddea4e66728201736ec46e99/","embed_url":"https://rutube.ru/play/embed/5680ca66ddea4e66728201736ec46e99","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"aaadf8b9cd68ed94ac28364a6a33e2a9","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1384,"type":"serial","season":5,"episode":9,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-04-17/1b/51/1b511e9207521c957d220216ba6cdbe2.jpg","page_url":"https://rutube.ru/video/aaadf8b9cd68ed94ac28364a6a33e2a9/","embed_url":"https://rutube.ru/play/embed/aaadf8b9cd68ed94ac28364a6a33e2a9","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"1f038f3e4e4772c5b37e4fbbd2a94316","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1423,"type":"serial","season":6,"episode":1,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-10-23/e8/c4/e8c44cf424ebcd22baeac586e47f1685.jpg","page_url":"https://rutube.ru/video/1f038f3e4e4772c5b37e4fbbd2a94316/","embed_url":"https://rutube.ru/play/embed/1f038f3e4e4772c5b37e4fbbd2a94316","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"0500888b68fd033a582e9982e03edc95","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1501,"type":"serial","season":6,"episode":10,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-10-23/fd/2e/fd2e79ed510ad754cbe8efee1993da27.jpg","page_url":"https://rutube.ru/video/0500888b68fd033a582e9982e03edc95/","embed_url":"https://rutube.ru/play/embed/0500888b68fd033a582e9982e03edc95","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"fd68f000a7ea713cd1a5d0aa7a0e0ef4","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1452,"type":"serial","season":6,"episode":11,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-10-26/de/ca/decacca4b30e25b98892d8907276b9f5.jpg","page_url":"https://rutube.ru/video/fd68f000a7ea713cd1a5d0aa7a0e0ef4/","embed_url":"https://rutube.ru/play/embed/fd68f000a7ea713cd1a5d0aa7a0e0ef4","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"f4ec9ba56828b1e6a1ddc1b84095db11","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1377,"type":"serial","season":6,"episode":15,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-10-26/13/28/132814c00ee0ffef1a9ac499890f3ed2.jpg","page_url":"https://rutube.ru/video/f4ec9ba56828b1e6a1ddc1b84095db11/","embed_url":"https://rutube.ru/play/embed/f4ec9ba56828b1e6a1ddc1b84095db11","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"7b4a385995eb9185b675ee7705fea53b","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1458,"type":"serial","season":6,"episode":17,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-10-26/f5/75/f5756374ceaa81980be4bfcb24756979.jpg","page_url":"https://rutube.ru/video/7b4a385995eb9185b675ee7705fea53b/","embed_url":"https://rutube.ru/play/embed/7b4a385995eb9185b675ee7705fea53b","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"85c2a4b07b0581d6d712150cf375f9fa","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1493,"type":"serial","season":6,"episode":18,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-10-26/67/8c/678c8418b7cc88bc53d6ee25370cbfbf.jpg","page_url":"https://rutube.ru/video/85c2a4b07b0581d6d712150cf375f9fa/","embed_url":"https://rutube.ru/play/embed/85c2a4b07b0581d6d712150cf375f9fa","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"c618ebf873d3f57bf25c91ab5f2e4683","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1444,"type":"serial","season":6,"episode":19,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-10-26/12/98/12982993c7b59d393e6cb52e3092d207.jpg","page_url":"https://rutube.ru/video/c618ebf873d3f57bf25c91ab5f2e4683/","embed_url":"https://rutube.ru/play/embed/c618ebf873d3f57bf25c91ab5f2e4683","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"7123f29f24ddc1915181b923e852fc14","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1538,"type":"serial","season":6,"episode":20,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-10-26/a7/45/a74584eafc8ba51c044b2c23bafd1548.jpg","page_url":"https://rutube.ru/video/7123f29f24ddc1915181b923e852fc14/","embed_url":"https://rutube.ru/play/embed/7123f29f24ddc1915181b923e852fc14","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"a61d70fb794a2225b9086b2437a2cf9b","title":"Папины дочки. Новые, 5 сезон, 1","original_title":"","year":0,"duration":2743,"type":"serial","season":5,"episode":1,"compilation":true,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-04-13/af/ca/afca087cb1cabe61f1cede5a717ca587.jpg","page_url":"https://rutube.ru/video/a61d70fb794a2225b9086b2437a2cf9b/","embed_url":"https://rutube.ru/play/embed/a61d70fb794a2225b9086b2437a2cf9b","origin":"Папины дочки","series_title":"Папины дочки. Новые, 5 сезон, 1"},{"id":"af05dd2a0d7bb41d62d5f664bdd742d7","title":"Черный список. На кухне: Нижний Новгород. Трапезная Ерема","original_title":"","year":0,"duration":2829,"type":"serial","season":5,"episode":2,"compilation":false,"official":true,"author":"Пятница","poster":"https://pic.rtbcdn.ru/video/2026-12-07/a0/e0/a0e05387a560fd31cbe6a8fe2d0a318d.jpg","page_url":"https://rutube.ru/video/af05dd2a0d7bb41d62d5f664bdd742d7/","embed_url":"https://rutube.ru/play/embed/af05dd2a0d7bb41d62d5f664bdd742d7","origin":"Кухня","series_title":"Черный список. На кухне: Нижний Новгород. Трапезная Ерема"}]};
     });
 
     __define("src/online/playback/router", function (module, exports, require) {
@@ -9093,718 +10220,6 @@ module.exports = {
         module.exports = {"schema":1,"note":"Индекс VK Видео, собранный tools/build-vk-index.js из публичного API VK с анонимным токеном. Содержит только метаданные и публичные координаты записи (owner_id, id, hash); временные MP4/HLS-адреса не публикуются. Просмотр — в официальном встроенном плеере VK.","provider":"vk","updated":"2026-12-13","built_at":"2026-12-13T17:11:12.092Z","counts":{"total":75,"groups":4},"items":[{"owner_id":"-20286388","id":"456241121","hash":"a9955d5af8a4707c","title":"Айболит-66","original_title":"","year":1966,"duration":5882,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-82.userapi.com/s/v1/ig2/IAhGKhaKD_wY9ivqb55qn4_duT3nPDrUmdRYl4O4KxhHFJGWLoeiEFVPVEH6HXLMCT3M8ChEiuOUhn-9jKR_5oDIjuvRvA.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241121","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241121&hash=a9955d5af8a4707c"},{"owner_id":"-20286388","id":"456241146","hash":"8e922e6e5421917f","title":"Акселератка","original_title":"","year":1987,"duration":4980,"type":"movie","height":720,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-46.userapi.com/s/v1/ig2/ME3Qn0bDQbYzrw5-lQOKZKxSYlbCMXLx6BMGq1JA81L0otlf772k9BDpGCbo_TEFY31_jXJAjSYgjGRjTlDMX_wO.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241146","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241146&hash=8e922e6e5421917f"},{"owner_id":"-20286388","id":"456240925","hash":"5cbb4a42e7f2de76","title":"Анна Каренина. Фильм 1","original_title":"","year":2017,"duration":5018,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-2.userapi.com/s/v1/ig2/XBEybs0gOELX9DbiTt_DVlgL8ela0D64ZhPJkr8Y5HUQmUfKmtM-w1bzbCnVgkiY7Sv-eHBBGQ4Jeh8tM5MRoxKwS-KYqA.jpg?quality=95&size=2048x1151","page_url":"https://vk.com/video-20286388_456240925","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240925&hash=5cbb4a42e7f2de76"},{"owner_id":"-20286388","id":"456240924","hash":"25d2239765f930ff","title":"Анна Каренина. Фильм 2","original_title":"","year":2017,"duration":4978,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-53.userapi.com/s/v1/ig2/PnPUorZiQsGpgGjLG3JFxwI8vF4EE752jnE6pm56wcSS-ASnXVFFK0eeWSeZ6bNZPW-P0JUZYPpPqIH5anPHE7ks.jpg?quality=95&size=2048x1151","page_url":"https://vk.com/video-20286388_456240924","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240924&hash=25d2239765f930ff"},{"owner_id":"-20286388","id":"456240923","hash":"f34c7c58adb225ed","title":"Анна Каренина. Фильм 3","original_title":"","year":2017,"duration":5490,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-66.userapi.com/s/v1/ig2/PZpsZK2sFrr2zrp220qsZ2UDClmvxX_jcOYYQdqONoXV07dtq2VTVSqAN1a_sZChHmQFFdHV0vScGzZ3HFd95Sz0.jpg?quality=95&size=2048x1151","page_url":"https://vk.com/video-20286388_456240923","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240923&hash=f34c7c58adb225ed"},{"owner_id":"-20286388","id":"456240922","hash":"2765875a9e3169b8","title":"Анна Каренина. Фильм 4","original_title":"","year":2017,"duration":5316,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-82.userapi.com/s/v1/ig2/6qTt65LKLcK0R7C8WrpTGUa04yWQGHOh5yKxWrD8Ts-m7yMTtBLCFYX5laLNekRw9v0n1RgiiWaBb34Kjei5T6Wh.jpg?quality=95&size=2048x1151","page_url":"https://vk.com/video-20286388_456240922","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240922&hash=2765875a9e3169b8"},{"owner_id":"-20286388","id":"456241011","hash":"47220a134e742927","title":"Анна Павлова","original_title":"","year":0,"duration":9120,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-8.userapi.com/s/v1/ig2/AeU9YNDrZzvTCZMRddKMhQyhUIDT95pb5YPhJrQwSnonndhw53Ma4nIgBoj5tZ5O4r7KsA-X9odWSbeRV_mKQe4Ai-hNNw.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241011","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241011&hash=47220a134e742927"},{"owner_id":"-20286388","id":"456241128","hash":"7987d0a99fa67597","title":"Валентин и Валентина","original_title":"","year":1985,"duration":5273,"type":"movie","height":720,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-56.userapi.com/s/v1/ig2/AtjLPkutAWamrrRuIbOJC1uiZckeQuoyrIHv_UjRhEAYLsLe2TGPLfjA6iyMkqr3izaO8jSlL2HzYIwiI68JCLqz.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241128","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241128&hash=7987d0a99fa67597"},{"owner_id":"-20286388","id":"456241083","hash":"bd5ff01697b8fb1d","title":"Взлёт","original_title":"","year":1979,"duration":8259,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-70.userapi.com/s/v1/ig2/qywYfgoHJxpXGxoBjzj5hz8ISdU5qEzinyO_TV3rrndmiHNa1CkS1riuVd8Jfn7-IWxd3qPQNeVsKWrpVFuFYmBg.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241083","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241083&hash=bd5ff01697b8fb1d"},{"owner_id":"-20286388","id":"456241119","hash":"eb127f418ac799f5","title":"Вий","original_title":"","year":1967,"duration":4402,"type":"movie","height":1080,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-72.userapi.com/s/v1/ig2/xXDuyjzVytRZ4KxN9Y6nasz9aDC84IXRR3rzY6c2e3YdGRWvRWTbvCZl9MaOcxVE67QwoGwZ2hu-x1okRtw16qTfHOuZDQ.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241119","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241119&hash=eb127f418ac799f5"},{"owner_id":"-20286388","id":"456240984","hash":"36b3c54ed2dd286c","title":"Вкус хлеба, фильм 1-й и 2-й","original_title":"","year":1979,"duration":9029,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-49.userapi.com/s/v1/ig2/7hozcGhcweJiGnxCXh-BYUR1WwsneZ6PLjJU3gjNr3f8SVWgtLFAtpYaE3Qi5j3q4voCnmc7JOkKLQ3aj6I0de70CIh93A.jpg?quality=95&size=1920x1094","page_url":"https://vk.com/video-20286388_456240984","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240984&hash=36b3c54ed2dd286c"},{"owner_id":"-20286388","id":"456240992","hash":"41237e7912c76edc","title":"Вкус хлеба, фильм 3-й и 4-й","original_title":"","year":1979,"duration":9073,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-49.userapi.com/s/v1/ig2/jafz140YfjiAnF3PPM7aHIN9piciH7i8CgVz2-_X6lNZ4YMQ_k256ggBwmu-lWxRdIHleEVQrUioOG-g85p9Y4lgmYstsg.jpg?quality=95&size=1920x1094","page_url":"https://vk.com/video-20286388_456240992","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240992&hash=41237e7912c76edc"},{"owner_id":"-20286388","id":"456241087","hash":"e76bfe11a57f5971","title":"Внимание, черепаха!","original_title":"","year":1969,"duration":5120,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-45.userapi.com/s/v1/ig2/LGHJDPyuJUkykJr6o8qpKFzqbwRvbQ2UOGSivcm0w2bGTaG5FJqDxuWw2_dHOjn6CYEGuC9qqd2hLtJ0-2uesMttJ_n7cw.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241087","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241087&hash=e76bfe11a57f5971"},{"owner_id":"-20286388","id":"456240932","hash":"4ac5a2cbeee54ece","title":"Восемнадцатый год","original_title":"","year":1958,"duration":6474,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-63.userapi.com/s/v1/ig2/uNLvhdlb2KZ0aYJ26PQPWaAoWM8Bxqcqa4E7Qz4QILKrDn9VlyYRsJhW4mkZL_SiWgaYOxKuV8QqQs_nz4lIGTnRzHDwSA.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456240932","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240932&hash=4ac5a2cbeee54ece"},{"owner_id":"-20286388","id":"456241124","hash":"355a1df4fb4120c5","title":"Время, вперед!","original_title":"","year":1965,"duration":4316,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-8.userapi.com/s/v1/ig2/Z-iZH0EhwdsmjvFp_hTbtZ0qt8t0Q1P8GRmrGX7bovboUBOOFNYn1YJxZHXsWfrMSTaUkJ5O0redTZNSVHspMxvq.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241124","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241124&hash=355a1df4fb4120c5"},{"owner_id":"-20286388","id":"456241123","hash":"28b8969cdae0e096","title":"Время, вперед!","original_title":"","year":1965,"duration":4900,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-69.userapi.com/s/v1/ig2/33PXdBDbkX-9qKyDP_hWhVLzmo7mDMtPILQ0o65DKyIak4V0y5eiRQhQWBtgn9meIUas4tAlC4qcKbvLFbYR2tKY.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241123","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241123&hash=28b8969cdae0e096"},{"owner_id":"-20286388","id":"456241099","hash":"802bbf7f949a3672","title":"Гори, гори, моя звезда","original_title":"","year":1969,"duration":5642,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-66.userapi.com/s/v1/ig2/mdJh3ILrsyNtoVWaUgc40Se65Y7NfLLHj4GnRtucPCzoI8UhPBT0FQ6bZn0yTUL6yWRAVyzs16Ea29wThlWy2eQf.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241099","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241099&hash=802bbf7f949a3672"},{"owner_id":"-20286388","id":"456241100","hash":"20a0f21c1acd5475","title":"Гранатовый браслет","original_title":"","year":1964,"duration":5407,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-8.userapi.com/s/v1/ig2/nxVWFl7IDm0Ac8za_ATuOEOBs2cxD4tSSRL4xh88-pZ3hrEAfHalC6ctNzsLcQXxZKe218UVAR7DDcMNrYgpwXNT.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241100","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241100&hash=20a0f21c1acd5475"},{"owner_id":"-20286388","id":"456241039","hash":"9bc68c524a5b67b6","title":"Дайте жалобную книгу","original_title":"","year":1964,"duration":5373,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-64.userapi.com/s/v1/ig2/QEn_16Bklsxji3FAJv2nJs80-SqhXCIoOcVotpSDr6QJFSUeaLBYHvR0w5SX8Y-_0LPn5wHVpwpE3uP0Ce1xyiWM4J9K4Q.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241039","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241039&hash=9bc68c524a5b67b6"},{"owner_id":"-20286388","id":"456240962","hash":"6bdc02e85752a4e7","title":"Дворянское гнездо","original_title":"","year":1969,"duration":6588,"type":"movie","height":480,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-55.userapi.com/s/v1/ig2/SQ-TACi0MdZbDFAlzROY-oq1amOMLon1uC0cFgxQPZRI_UevkqJDjFYbOvyxT3nbwG7Lir_TriTnF33rpUCpuW3V5fmJZg.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456240962","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240962&hash=6bdc02e85752a4e7"},{"owner_id":"-20286388","id":"456241103","hash":"e0b41a7e664cf9eb","title":"Деловые люди","original_title":"","year":1962,"duration":5026,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-15.userapi.com/s/v1/ig2/dy52nE2Kww7zeDT6SGatOehaLchsAjTqoeqR46yldmUIGb1xenpxHWFwLcysCc3Iib4ds5EkAbItKfUO8XzEEHn7uHO9MQ.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241103","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241103&hash=e0b41a7e664cf9eb"},{"owner_id":"-20286388","id":"456241138","hash":"fdb2d2bad4f6bdc8","title":"Дети Дон-Кихота","original_title":"","year":1966,"duration":4432,"type":"movie","height":1080,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-53.userapi.com/s/v1/ig2/yETjPCEZdyjNJVI0RrIJOXtElFHL27ws8px4EMWIPUe8xXGFPhISsG7g6bTtzNPseDTASxEeylL0G7QQ3c3S22Xon_qgIw.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241138","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241138&hash=fdb2d2bad4f6bdc8"},{"owner_id":"-20286388","id":"456240987","hash":"c289f0a2afbcda49","title":"Дни Турбиных","original_title":"","year":1976,"duration":3795,"type":"movie","height":480,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-67.userapi.com/s/v1/ig2/6ZO36twVi9_0L54yNCmvuPM8rHv02fRXXZUOj944MT1K5uybFYvOA-C1Wh4tVUViRx1aK4MJ_uZE4EhnDxp26SF85FY6Pg.jpg?quality=95&size=2048x1152","page_url":"https://vk.com/video-20286388_456240987","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240987&hash=c289f0a2afbcda49"},{"owner_id":"-20286388","id":"456240986","hash":"e2384d77ff863c0f","title":"Дни Турбиных","original_title":"","year":1976,"duration":4416,"type":"movie","height":480,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-37.userapi.com/s/v1/ig2/BkwCSMl0tOKRIq1foGHz-IujPqCJjYVWsofjAdhJwRgZ8I0EDiXSMO_mcSjzf8cBpLejP9xvFcNafo30HtExVjD4.jpg?quality=95&size=2048x1152","page_url":"https://vk.com/video-20286388_456240986","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240986&hash=e2384d77ff863c0f"},{"owner_id":"-20286388","id":"456240985","hash":"d8a3f9036c868859","title":"Дни Турбиных","original_title":"","year":1976,"duration":4534,"type":"movie","height":480,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-47.userapi.com/s/v1/ig2/u6gr_bHvFtDvCGCRjjlcQvkBsnagqqxoWT-IuXNGBjUu-Gws0g00acsLwj_FjHpdGd8cqZQ8mGaxhor0Z6EFJAux.jpg?quality=95&size=2048x1152","page_url":"https://vk.com/video-20286388_456240985","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240985&hash=d8a3f9036c868859"},{"owner_id":"-20286388","id":"456241137","hash":"2e2f7de448fa0b6d","title":"Друг мой, Колька!","original_title":"","year":1961,"duration":4983,"type":"movie","height":720,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-39.userapi.com/s/v1/ig2/h3azovGCoq1o0j1DK_jTkgrmOF8d4F_8hWI-agW-ggLnfKkq0DBH64bYoofEpRzZCBO_b6YkJVV5BWpd1D6juLs6SxSu0w.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241137","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241137&hash=2e2f7de448fa0b6d"},{"owner_id":"-20286388","id":"456241064","hash":"752b8b1afae3ffad","title":"Дядя Ваня","original_title":"","year":1970,"duration":6165,"type":"movie","height":1080,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-64.userapi.com/s/v1/ig2/RDvXFz0hDIWwC0ezsm1FIHaYzE7LwzVo6G1MPiwvleVJP6vrbj4mslCZIR9O5MJIfq6Ie_VjNEbAAWBKOHR-r3CjWrIc_Q.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241064","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241064&hash=752b8b1afae3ffad"},{"owner_id":"-20286388","id":"456241049","hash":"dda6dfcf87ba1e06","title":"Еще раз про любовь","original_title":"","year":1968,"duration":5730,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-66.userapi.com/s/v1/ig2/HtKuqti1m2h-HY7KDcfv4luxxbqZ70euMYdbY8tN5l1EuSzPS3bgj3IcIhFDiLCmqsN3jW065grzU7g1UsfKuAOI.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241049","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241049&hash=dda6dfcf87ba1e06"},{"owner_id":"-20286388","id":"456240995","hash":"3340d6cd60b7c144","title":"Забытая мелодия для флейты","original_title":"","year":1987,"duration":7943,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-9.userapi.com/s/v1/ig2/ysvUFpI0jYFtWPxlCsnH85yHRdAVslJCnA3T1zhERyq2AM4LB4SrmsLChooA-jOI2uFI2mbVZNUQz04dH9Drhoj-.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456240995","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240995&hash=3340d6cd60b7c144"},{"owner_id":"-20286388","id":"456241091","hash":"5cdf7939556a0e10","title":"Земля Санникова","original_title":"","year":1973,"duration":5605,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-66.userapi.com/s/v1/ig2/cC9twtBPmuBXgo4ECDy8pceWEuG-Y6N49FgF4-J9WsE_suqvhEaNCvKRuWMQ57vSCi1q2U8miHHAhG9cMvPcmp1ObJqgzw.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241091","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241091&hash=5cdf7939556a0e10"},{"owner_id":"-20286388","id":"456241013","hash":"baa3fda3249aa645","title":"Иваново детство","original_title":"","year":1962,"duration":5725,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-8.userapi.com/s/v1/ig2/C7rVypgASH0Nu9ovLBaS-QlvRGtq4q22lKvLA5mnbuv9-EqMsgel9Av2SNgLNbYnf3EszcaOkO3XQ76SK__45xNQ9GZvwg.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241013","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241013&hash=baa3fda3249aa645"},{"owner_id":"-20286388","id":"456241069","hash":"6a8741cccfe8fcbb","title":"История Аси Клячиной, которая любила, да не вышла замуж","original_title":"","year":0,"duration":5872,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-66.userapi.com/s/v1/ig2/R1mud_aeQp6DX8BszH86q9sQfWVbTKcXhqDoNRHL-eDntYQJNkd1lfcMcVfzteZTVOdl27FqFzl7g4K81T8x9UMomot71w.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241069","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241069&hash=6a8741cccfe8fcbb"},{"owner_id":"-20286388","id":"456241120","hash":"da0275ee1eba04a8","title":"Июльский дождь","original_title":"","year":1966,"duration":6484,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-15.userapi.com/s/v1/ig2/zh5LLpuV-gegC3_LKXau-h__yI6E9Cw-ZBWWTZKtBUkyOnnVMr241mQlQYce1eLU1yfNLi9UEY2YMOth6BzyPKAa.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241120","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241120&hash=da0275ee1eba04a8"},{"owner_id":"-20286388","id":"456241136","hash":"1729af917bd9b59b","title":"Казнены на рассвете","original_title":"","year":1964,"duration":4926,"type":"movie","height":720,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-69.userapi.com/s/v1/ig2/4ZaRYnHqvXY1r_MgYfsGg4BTE2aN4gmiIN7RpKDOFKl_01hWWb5Mfqcl_Lxq1-m4iG3kKCjBNA4BbOLtmIpcSp6x.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241136","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241136&hash=1729af917bd9b59b"},{"owner_id":"-20286388","id":"456240939","hash":"de34cd541fa19f14","title":"Капитанская дочка","original_title":"","year":1958,"duration":6290,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-64.userapi.com/s/v1/ig2/9QR13nMm6UioFbARFFJ9dM1BH99zmgGonn8SYdsPwQHfy7Fjop_3Jo8kjzgN0XUjC_jm0Aro_tQxAz8pqRmYNVl4GlhfFQ.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456240939","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240939&hash=de34cd541fa19f14"},{"owner_id":"-20286388","id":"456240965","hash":"b969e9af6481a513","title":"Карнавальная ночь","original_title":"","year":1956,"duration":4566,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-6.userapi.com/s/v1/ig2/MTQPQgj4p6odUhj3L-OMydeMH-Wnlnw8oWuQgJMC05If6df4EHl-1gcWMjDq-Npt7klFzBX0jGN5aciD9KwJ6WsGuCDnBA.jpg?quality=95&size=800x450","page_url":"https://vk.com/video-20286388_456240965","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240965&hash=b969e9af6481a513"},{"owner_id":"-20286388","id":"456241116","hash":"051aa566090da30a","title":"Красная палатка","original_title":"","year":1969,"duration":9416,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-16.userapi.com/s/v1/ig2/DWurvoomT1g04Uy5gRAQfjODu_1GyqBQrbfRWY4pjzoud4rc_rOkmkRJVxsy0Ql10vr3OREaEIZnoe49HqWIU19X.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241116","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241116&hash=051aa566090da30a"},{"owner_id":"-20286388","id":"456240967","hash":"5c6c597a8e4d3aed","title":"Красные колокола: Мексика в огне","original_title":"","year":1982,"duration":7980,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-70.userapi.com/s/v1/ig2/63ylf4SC5-nunfZ0sxmXp9RY1ABUbG8mcFkzpBYZGfX8U1tvS2dcuwvQu8GqPXoOcWh0Y5Rha6_co_XlTvWw1LxJrLIyfA.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456240967","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240967&hash=5c6c597a8e4d3aed"},{"owner_id":"-20286388","id":"456240972","hash":"5a058ddb5ef6c060","title":"Красные колокола: Я видел рождение нового мира","original_title":"","year":1982,"duration":8230,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-37.userapi.com/s/v1/ig2/cWpSVwyrZXp3L0KGI_TalvRWvG73uGnR_QiKfo0qsf5xYgnQo0ZZWM9A37KSTQ93brOZKl0w7skbq3B6I9WXeJiem6uqJQ.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456240972","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240972&hash=5a058ddb5ef6c060"},{"owner_id":"-20286388","id":"456241135","hash":"014a96fb07b8c76a","title":"Крепкий орешек","original_title":"","year":1967,"duration":4425,"type":"movie","height":720,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-83.userapi.com/s/v1/ig2/ZLbBgjLkQCaFjzJot9sZQomcG2O8MxvE0Qd2HTKBAjLzVwAhQouWZPmrqr9jZ81Y4vZFTv5egsyXca5giODkmkCd9gFd_w.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241135","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241135&hash=014a96fb07b8c76a"},{"owner_id":"-20286388","id":"456240980","hash":"591f50af90b6126c","title":"Лунная радуга","original_title":"","year":1983,"duration":5358,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-39.userapi.com/s/v1/ig2/gFUhhFtBapSywBvJwh8OjtGEfMvchnuRBggPesaVe3gho3_7muT7emdqG3fWo5M7zJJu_rzLlhWfVvTZMcNe0ijj.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456240980","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240980&hash=591f50af90b6126c"},{"owner_id":"-20286388","id":"456241117","hash":"4a98913a33f0b691","title":"Неоконченная пьеса для механического пианино","original_title":"","year":1976,"duration":6094,"type":"movie","height":1080,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-64.userapi.com/s/v1/ig2/CyMzDg3Ax1IiI_g_v3BMnJFUJouav83NJfavu4QszX8LTjmlhCrEF753W93f7XUnI-VTHRzsj0TilxrmAgF881sF.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241117","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241117&hash=4a98913a33f0b691"},{"owner_id":"-20286388","id":"456241035","hash":"372f0cfba1468d65","title":"Несколько дней из жизни И.И. Обломова","original_title":"","year":1979,"duration":8456,"type":"movie","height":1080,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-2.userapi.com/s/v1/ig2/5LBTrH4Ejw9OXnpf8p8OMGg9QFO303e7S4fI6ZG0sTnlxZVwpGOBzujQVibSV8e4TcG3K0g0nvNtLFenE1cGEvVLziPzQw.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241035","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241035&hash=372f0cfba1468d65"},{"owner_id":"-20286388","id":"456240819","hash":"a7d66e387cad3d09","title":"Операция \"Ы\" и другие приключения Шурика","original_title":"","year":1965,"duration":5437,"type":"movie","height":1080,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-77.userapi.com/s/v1/ig2/S71gR-WLmq8h-GEzFx6tY_KCpSTnpc57cdEfMMz98jpYSM6MLYNgQxO9ze52JHQd04iOUWB0vh0q5iKmC06VGDbo.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456240819","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240819&hash=a7d66e387cad3d09"},{"owner_id":"-20286388","id":"456241122","hash":"12b444758cac4bbb","title":"Пакет","original_title":"","year":1965,"duration":4072,"type":"movie","height":480,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-8.userapi.com/s/v1/ig2/OzueYgqW7uSO3oDBdG7GHPLtsjKY-bXJn39rxIAyK1CQCeHXFrKQ7E_wpl7aQ9k5lNkfKWXlCTkA112X7nv-MqGX.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241122","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241122&hash=12b444758cac4bbb"},{"owner_id":"-20286388","id":"456241062","hash":"a5d822d6a69d8734","title":"Первый учитель","original_title":"","year":1965,"duration":5954,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-77.userapi.com/s/v1/ig2/J4ME0uyaXGPOF4DDolrFr8CASAE-wl9LlsP0S8y1PBcFvReVV_1hmn4hVvABrYtaYPCN5ErO2gR0X_OmyDWN0RKI.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241062","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241062&hash=a5d822d6a69d8734"},{"owner_id":"-20286388","id":"456241070","hash":"8b18a84016196c7c","title":"По прозвищу","original_title":"","year":1990,"duration":5251,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-77.vkuserphoto.ru/s/v1/ig2/rXimFFt1TLeofTKlCM5i_g-5hI4j9GTtIJUjK4WvH2SzA6GrF29Eb7cips-ce1Mca_c9EWsMBSYpljloMKQvInvB.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241070","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241070&hash=8b18a84016196c7c"},{"owner_id":"-20286388","id":"456241133","hash":"14c89531b2f8b986","title":"Похождения зубного врача","original_title":"","year":1965,"duration":4588,"type":"movie","height":1080,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-85.userapi.com/s/v1/ig2/w5_g4-mtsDujGgMFs2_87KQop6dg4aPq4OmsrspDaPqJqR6mW-46LoDk9g6Pf0v24ZzROti7tKjL6whQ6dpWeUEnaAuq4g.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241133","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241133&hash=14c89531b2f8b986"},{"owner_id":"-20286388","id":"456241052","hash":"67ee2c8fed31e898","title":"Председатель. Серия 1","original_title":"","year":1964,"duration":5624,"type":"movie","height":1440,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-52.userapi.com/s/v1/ig2/M_fBHk590tg5f0OsDc3bruITsPbP3k0xz6-_Mv6J6znNlAerjUoAVmnOe5-5Wpa_hKhh_4wukeT6_d6IyUXr95oH.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241052","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241052&hash=67ee2c8fed31e898"},{"owner_id":"-20286388","id":"456241055","hash":"36f11604d097428a","title":"Председатель. Серия 2","original_title":"","year":1964,"duration":4199,"type":"movie","height":1440,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-39.userapi.com/s/v1/ig2/hVK8uyM0tyi_DHseLcMp9cV3SHQHu_mIFFvVSNFPtfO2GuFFNdbcDC40jmbAspyxxpVXC_Z8OZlcYd8dDMsEgFNI.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241055","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241055&hash=36f11604d097428a"},{"owner_id":"-20286388","id":"456241111","hash":"55d9fe599c0800fd","title":"Причалы","original_title":"","year":1987,"duration":4790,"type":"movie","height":720,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-64.userapi.com/s/v1/ig2/1qZs6f_cg2GsEarSrnEDbE6_ZnTYwp-zIcAkKvREH5aSpdZ-gkeJsSh3Xe9vYfYnbidS-ipNdcmutw4SgVgVHvxB.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241111","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241111&hash=55d9fe599c0800fd"},{"owner_id":"-20286388","id":"456241067","hash":"3844e0240861fe91","title":"Романс о влюбленных","original_title":"","year":1974,"duration":7058,"type":"movie","height":1080,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-15.userapi.com/s/v1/ig2/7QZGd1b6T7aVkmGwOqq1yN9OEw9PDPm2lpLepd9f7Vt92bU-F9_nFMdjWnjgCRKmyETrF4IZWXaJjBs_yKceMDbkWZbWLg.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241067","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241067&hash=3844e0240861fe91"},{"owner_id":"-20286388","id":"456241132","hash":"5d6d721368463e3f","title":"Серёжа","original_title":"","year":1960,"duration":4551,"type":"movie","height":720,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-46.userapi.com/s/v1/ig2/xb9TEYbWtmU2llQHd_Spjcu8F5DiWBeLpfJ-VPQjA47FAyVRJJb-fxLi1_6tJ8q-_-ruOapeEcC-W765NaRy7gg2K9-irQ.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241132","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241132&hash=5d6d721368463e3f"},{"owner_id":"-20286388","id":"456240931","hash":"6ed46aed40d6d9f0","title":"Сёстры","original_title":"","year":1957,"duration":6351,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-55.userapi.com/s/v1/ig2/CKrS3-xTPP6KKGVpdq6_WCXa0hcNPQvXvhLrqphT-9BclUWkfcOPOxEjSW2PuZp7jKyhdXhtpnj6nxyckUES9gpo.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456240931","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240931&hash=6ed46aed40d6d9f0"},{"owner_id":"-20286388","id":"456241073","hash":"2214eeaad0f88993","title":"Сибириада 1 и","original_title":"","year":1977,"duration":8131,"type":"movie","height":1080,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-49.userapi.com/s/v1/ig2/uAymSrdk9JrfyL0O9Nth1KsEmOsQmX_ZJlQo8oZWFq0JzHxw8mQ6ndQNh0AWT9KRXVSiAw8j2rdjmUWh-M0-vXCZdKmgCQ.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241073","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241073&hash=2214eeaad0f88993"},{"owner_id":"-20286388","id":"456241078","hash":"650a0b898b3e7a06","title":"Сибириада 3 и","original_title":"","year":1977,"duration":8273,"type":"movie","height":1080,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-2.userapi.com/s/v1/ig2/an89KzGhuH64s_iCXyJ2bmUr3tO_C3xh2oeVpg05lnrvmwKBvlr4HCv0ElNBnq9r7-jjMDoSqQylfNIMt6PxjrOV.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241078","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241078&hash=650a0b898b3e7a06"},{"owner_id":"-20286388","id":"456240990","hash":"7a57d15a97096e2f","title":"Сталинград. Серия 1","original_title":"","year":1989,"duration":5456,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-38.userapi.com/s/v1/ig2/IC9pebicrzTXOk7a7lPWBJj_6rmyVn_UF26X8qvG6RbwAZ9mG6vAcDPcauAJy0aCgQ890qWx-l6kCvY5RSH6D7p5vTleFA.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456240990","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240990&hash=7a57d15a97096e2f"},{"owner_id":"-20286388","id":"456240991","hash":"c03d617b08d2d428","title":"Сталинград. Серия 2","original_title":"","year":1989,"duration":6141,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-37.userapi.com/s/v1/ig2/k4p3FBy2P1nO8ual1SHtDjDISU7tuCrgBcFe1NVQr65gRcmyKGAv-p36qThOd63Y0J-nwopXIyQ0TlxwPeRRMkTa.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456240991","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240991&hash=c03d617b08d2d428"},{"owner_id":"-20286388","id":"456241131","hash":"e5279483656ee4b9","title":"Старый Новый год","original_title":"","year":1980,"duration":4185,"type":"movie","height":720,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-53.userapi.com/s/v1/ig2/YBz894z1inWvFlEP8p9XSJldHf6uE9L4L-se65fAgi0upN4TCq1dawTjlP4VFTX2ciNccn_0kH70DGuTUhDzy2IA7r4CIg.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241131","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241131&hash=e5279483656ee4b9"},{"owner_id":"-20286388","id":"456241130","hash":"e4a07f39af5ef35e","title":"Старый Новый год","original_title":"","year":1980,"duration":3820,"type":"movie","height":720,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-51.userapi.com/s/v1/ig2/Ay_Yr20qqMGsgeTXp6A89A6xd-d7p4nLxJGqefp5SeOmCI7DchAAhMXNChIDVyvf-UO6CtwOkljUJ97WjfIiY5Ih.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241130","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241130&hash=e4a07f39af5ef35e"},{"owner_id":"-20286388","id":"456240998","hash":"779e21853cffd535","title":"Степь","original_title":"","year":1977,"duration":7936,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-85.userapi.com/s/v1/ig2/yO9E_TjT5sFYLSSdiY5Xm4KvDgS0iuP0HAkypAECJ98xv8wLVMfjTIafWI0b8Xq2d59VuqBzmyVbWenW_n14hY2o.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456240998","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240998&hash=779e21853cffd535"},{"owner_id":"-20286388","id":"456241129","hash":"78bd3085358ad6b0","title":"Стряпуха","original_title":"","year":1965,"duration":4025,"type":"movie","height":1080,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-49.userapi.com/s/v1/ig2/V-HxUPd5yNoADRTHQQEV64GPQUMjP_s3HcdJJjBuBN5ewnsYm65otM39gSdqrbAXRpZtHBJMtI6S4KCLAOQyQHBE.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241129","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241129&hash=78bd3085358ad6b0"},{"owner_id":"-20286388","id":"456240942","hash":"a37b4616127e38f2","title":"Суворов","original_title":"","year":1940,"duration":6477,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-49.userapi.com/s/v1/ig2/uSBa_Kuel1AER7wxqmkl5dDZxEEEDZ2sZn8O7N1ltDnnRMjGGBGDkSbOMLKoe0dRdWva9NOnep4QVzFQbStqkwcfcso7UQ.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456240942","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240942&hash=a37b4616127e38f2"},{"owner_id":"-20286388","id":"456241147","hash":"ede37437c3c06941","title":"Тегеран-43","original_title":"","year":1980,"duration":9075,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-49.userapi.com/s/v1/ig2/qjwB6ocZOkGDr2E1nP2BeZJ84z_2Wvpv_3w8S7xTyXYOO7Ljy56kFIsx5Z-Bcgj3_UWRFTay79MbFl4Pcx647kQf.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241147","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241147&hash=ede37437c3c06941"},{"owner_id":"-20286388","id":"456241150","hash":"250a930d6ca95dac","title":"Ты и я","original_title":"","year":1971,"duration":5781,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-49.userapi.com/s/v1/ig2/ljxYsOmVd-czd_rixRj6cKwuZJsLhEdSKLD6ucn2LOPWsfuFr13Z3i9BSU_vbZTfFOyjTreyI6v_gQl0ckhXDw2OgTnlZw.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241150","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241150&hash=250a930d6ca95dac"},{"owner_id":"-20286388","id":"456240999","hash":"f4f69c4d404af36b","title":"Укрощение огня","original_title":"","year":1972,"duration":9843,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-8.userapi.com/s/v1/ig2/Sa2gTGcDny4dexck08QAAnmWzqj8zmDpCmtNqvp8kfr9WGrxP8zjPTT69jQz4gnrE0vMDn_vhDEKKThb6n65hIRb.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456240999","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240999&hash=f4f69c4d404af36b"},{"owner_id":"-20286388","id":"456240933","hash":"1bfaa33e909552ca","title":"Хмурое утро","original_title":"","year":1959,"duration":6593,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-65.userapi.com/s/v1/ig2/ZdyMfM3VTyWSx-w5EYYUrGbDWB2TgT2j4M4CBzsbJd6h_j5y4MT1Ju_Dh0ZQ96U7hrN88uNF5XUG_I8PrltOHfxY.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456240933","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240933&hash=1bfaa33e909552ca"},{"owner_id":"-20286388","id":"456241115","hash":"8251deb622b5c2d7","title":"Цветы от победителей","original_title":"","year":1999,"duration":6058,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-8.userapi.com/s/v1/ig2/Xnrop_Oyjw4oAbATbj_frCaH-qqtxPihXm9tsuWUQ377DocnTdSJPzEskl5ZWzTcYu8mBsnKxmYhBV313u63PxbFPUoAbQ.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241115","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241115&hash=8251deb622b5c2d7"},{"owner_id":"-20286388","id":"456241007","hash":"5dab37cd0817348a","title":"Цирк","original_title":"","year":1936,"duration":5336,"type":"movie","height":480,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-77.userapi.com/s/v1/ig2/9oqp1RQd5caWVSIT47S49VWcTUbJZLX0zIkADupR4gM9ldeaQzYfVjGWVOA95knn1cNNaIg4ixmlGrcw72mGM5ZD.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241007","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241007&hash=5dab37cd0817348a"},{"owner_id":"-20286388","id":"456241145","hash":"de453f1e4b41340d","title":"Чайка","original_title":"","year":1970,"duration":5666,"type":"movie","height":720,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-87.userapi.com/s/v1/ig2/clNonwDkw0-HkzYop_3KtxWuZq9B3smD1GtvXMuTwmkLZTLCI8NLbaLCfBck43BeV1m85rTZGOla45HiLp9pMGD1jhUfyw.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241145","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241145&hash=de453f1e4b41340d"},{"owner_id":"-20286388","id":"456241144","hash":"4ceda78998cd0ddf","title":"Чайковский","original_title":"","year":1969,"duration":4344,"type":"movie","height":720,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-66.userapi.com/s/v1/ig2/qfT7fPZdd58mQppbg1_UdWwtBMn7zpP3IaFPq0ayKM6V0py9P_NYItnKKSLG_uk5faZuLdqEyI5z3A-eQuC-nW8RRhkbzQ.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241144","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241144&hash=4ceda78998cd0ddf"},{"owner_id":"-20286388","id":"456241142","hash":"a8ad14b051cb4802","title":"Чайковский","original_title":"","year":1969,"duration":4518,"type":"movie","height":720,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-62.userapi.com/s/v1/ig2/VqKeQXv_XBVV_CgnH3W1NLC0KmcAakZGzb-LktBd-8rGrKustsLj18HMEPTjAK5I6K0m52XThS-b6zJumKf1fy9o.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241142","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241142&hash=a8ad14b051cb4802"},{"owner_id":"-20286388","id":"456241141","hash":"d4e848a7373ba4ea","title":"Человек на своем месте","original_title":"","year":1972,"duration":5759,"type":"movie","height":720,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-50.userapi.com/s/v1/ig2/2Kzrn8Cm4ngdDJ5MZpGuZP6XKiKusGb6BTeBWpwzYezyWU6Vc9xKzcXNWgrl_RanfvukLqschjIphN9HrLIgQtUK3nBLxQ.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241141","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241141&hash=d4e848a7373ba4ea"},{"owner_id":"-20286388","id":"456241140","hash":"9ceca36ba976ce43","title":"Человек-невидимка","original_title":"","year":1984,"duration":5052,"type":"movie","height":720,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-52.userapi.com/s/v1/ig2/-qv2pHHFcCwwHQ7xb5Y_GBzNTXQp8zQSwH_qVXFZhioqY56Zgu86U85jrJ7Iyvw9OFlNuexlVpi5ZrsMfSZvN0Vh.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241140","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241140&hash=9ceca36ba976ce43"},{"owner_id":"-20286388","id":"456241126","hash":"f3db76f6dc8afa01","title":"Чистое небо","original_title":"","year":1961,"duration":6237,"type":"movie","height":480,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-50.userapi.com/s/v1/ig2/zKCOgd6qBa7Im9cEe45Ul1GyTEKHTZxmIZjUSimGhNArtsePZoa74Xs5oQjgOvQa36ssWf2DVxvYM-cjYOFnw3VhWdFLSw.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241126","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241126&hash=f3db76f6dc8afa01"}]};
     });
 
-    __define("src/online/providers/rutube", function (module, exports, require) {
-/**
- * TVSMART Online - RUTUBE provider.
- *
- * WHAT IS REAL HERE (verified 2026-12-13)
- * ---------------------------------------
- * RUTUBE publishes a public API (`rutube.ru/api/search/video/`,
- * `rutube.ru/api/video/<id>/`) with real full films and real season/episode
- * numbers for serials. The official embed player (`rutube.ru/play/embed/<id>`)
- * was opened in Chromium and actually played: `video.readyState === 4`,
- * duration 5973 s for "Бриллиантовая рука", seeking to 600 s worked.
- *
- * BUT the API sends no `Access-Control-Allow-Origin`, so a plugin running in a
- * Lampa page (GitHub Pages origin) cannot call it directly: the browser blocks
- * the response. Node has no CORS, so `tools/build-rutube-index.js` harvests the
- * API at build time into `data/sources/rutube-index.json`, which GitHub Pages
- * serves with `Access-Control-Allow-Origin: *` (verified).
- *
- * So discovery is: static index (real IDs and durations) -> official iframe.
- * There is no runtime scraping and no re-hosting of video.
- *
- * Playback is ALWAYS in RUTUBE's own iframe (playback/rutube-embed.js). The
- * plugin never hands a RUTUBE page/embed URL to Lampa.Player.play as if it were
- * an MP4.
- */
-'use strict'
-
-var util = require("src/online/core/util")
-var http = require("src/online/core/http")
-var rutubeUrl = require("src/online/core/rutube-url")
-var rutubeTitle = require("src/online/core/rutube-title")
-var store = require("src/online/core/store")
-var matcher = require("src/online/core/matcher")
-var common = require("src/online/providers/common")
-
-// The bundled index is a fallback: the live copy from Pages is used when the
-// network allows it, exactly like the open catalog.
-var BUNDLED = require("data/sources/rutube-index")
-
-var REMOTE_URL = 'https://luxx777-collab.github.io/tvsmart/data/sources/rutube-index.json'
-
-var PROVIDER = {
-  id: 'rutube',
-  name: 'RUTUBE',
-  description: 'Фильмы и сериалы RUTUBE в официальном встроенном плеере (индекс из публичного API)',
-  kind: 'rutube',
-  enabled: true,
-  status: 'ready'
-}
-
-var state = {
-  items: null,
-  updated: '',
-  remote: false,
-  error: '',
-  at: 0
-}
-
-/* ------------------------------------------------------------------ */
-/* Index                                                              */
-/* ------------------------------------------------------------------ */
-
-function sanitize(list) {
-  var out = []
-
-  for (var i = 0; i < (list || []).length; i++) {
-    var item = list[i]
-
-    if (!item || !item.id) continue
-    if (!/^[a-f0-9]{32}$/i.test(String(item.id))) continue
-    if (!Number(item.duration)) continue
-    if (item.enabled === false) continue
-
-    out.push(item)
-  }
-
-  return out
-}
-
-function bundled() {
-  return sanitize((BUNDLED && BUNDLED.items) || [])
-}
-
-/**
- * Load the index once: network copy first, bundled copy as fallback.
- * A network failure is recorded but never hides the bundled records.
- */
-function load() {
-  if (state.items) return Promise.resolve(state.items)
-
-  var fallback = bundled()
-
-  return http.json(REMOTE_URL, { timeout: 9000, retries: 0 }).then(function (result) {
-    var remote = sanitize(result && result.data && result.data.items)
-
-    if (remote.length) {
-      state.items = remote
-      state.updated = (result.data.updated || '')
-      state.remote = true
-      state.error = ''
-
-      store.diagPush('rutube', 'индекс с GitHub Pages: ' + remote.length + ' записей')
-
-      return remote
-    }
-
-    state.items = fallback
-    state.remote = false
-    state.error = 'сеть вернула пустой индекс'
-    store.diagPush('rutube', 'индекс: используется встроенная копия (' + fallback.length + ')')
-
-    return fallback
-  }).catch(function (error) {
-    state.items = fallback
-    state.remote = false
-    state.error = error && error.message ? error.message : String(error)
-    state.at = util.now()
-
-    store.diagPush('rutube', 'индекс недоступен (' + state.error + '), встроенная копия: ' + fallback.length)
-
-    return fallback
-  })
-}
-
-function items() {
-  return state.items || bundled()
-}
-
-/* ------------------------------------------------------------------ */
-/* Item mapping                                                       */
-/* ------------------------------------------------------------------ */
-
-/**
- * A single film/episode record -> a normalised provider item.
- *
- * The public `identity` of a serial episode is stable: RUTUBE id. The
- * `series_title` groups episodes so getSeasons/getEpisodes can build a real
- * season list instead of returning empty arrays.
- */
-function toItem(record) {
-  var id = rutubeUrl.normalizeId(record.id)
-
-  if (!id) return null
-
-  var isSerial = record.type === 'serial' && record.season > 0 && record.episode > 0
-
-  var item = common.normalizeItem(PROVIDER, {
-    id: 'rutube-' + id,
-    title: seriesName(record),
-    original_title: '',
-    year: Number(record.year) || 0,
-    type: isSerial ? 'serial' : 'movie',
-    runtime: Number(record.duration) || 0,
-    author: record.author || '',
-    license: '',
-    licenseUrl: '',
-    sourceUrl: rutubeUrl.pageUrl(id),
-    poster: record.poster || '',
-    description: record.official
-      ? 'Официальная запись RUTUBE. Просмотр — во встроенном плеере RUTUBE.'
-      : 'Публичная запись RUTUBE. Просмотр — во встроенном плеере RUTUBE.',
-    genres: [],
-    external_id: 'rutube:' + id,
-    playbackMode: 'rutube_embed',
-    streams: []
-  })
-
-  item.externalVideoId = id
-  item.embedUrl = rutubeUrl.embedUrl(id)
-  item.pageUrl = rutubeUrl.pageUrl(id)
-  item.official = record.official === true
-  item.seriesTitle = record.series_title || ''
-  item.seasonNumber = Number(record.season) || 0
-  item.episodeNumber = Number(record.episode) || 0
-  item.duration = Number(record.duration) || 0
-
-  return item
-}
-
-/**
- * The series name for grouping. For a film this is just the film title.
- * The RUTUBE uploaders write "Кухня, 1 сезон, 2 серия | START", so the title
- * has to be reduced to "Кухня" before it can be matched to a Lampa card.
- */
-function seriesName(record) {
-  if (record.type !== 'serial') return cleanName(record.title)
-
-  return cleanName(record.series_title || record.title)
-}
-
-function cleanName(text) {
-  return String(text || '')
-    .replace(/[\u00ab\u00bb\u201c\u201d]/g, '"')
-    .replace(/\s+/g, ' ')
-    .replace(/^\s+|\s+$/g, '')
-}
-
-/**
- * A derived series item (one card per series) that owns several episodes.
- * The card's external id is the first episode's id so a manual "open" still
- * works, but every episode is reachable through getEpisodes().
- */
-function seriesItems(all) {
-  var groups = {}
-  var order = []
-
-  for (var i = 0; i < all.length; i++) {
-    var record = all[i]
-
-    if (record.type !== 'serial') continue
-
-    var key = util.normalizeTitle(record.series_title || record.title)
-
-    if (!key) continue
-
-    if (!groups[key]) {
-      groups[key] = []
-      order.push(key)
-    }
-
-    groups[key].push(record)
-  }
-
-  var out = []
-
-  for (var k = 0; k < order.length; k++) {
-    var list = groups[order[k]]
-
-    // Numeric sort so 1,2,10,11 never becomes 1,10,11,2.
-    list.sort(function (a, b) {
-      if (a.season !== b.season) return a.season - b.season
-
-      return a.episode - b.episode
-    })
-
-    var first = list[0]
-    var item = toItem(first)
-
-    if (!item) continue
-
-    item.id = 'rutube-series-' + util.normalizeTitle(item.title).replace(/[^a-zа-я0-9]+/g, '-').replace(/^-+|-+$/g, '')
-    item.type = 'serial'
-    item.episodesTotal = list.length
-    item.seasonsTotal = countSeasons(list)
-    item.external_id = 'rutube-series:' + item.id
-    item.seriesTitle = first.series_title || first.title
-    item.sourceUrl = rutubeUrl.pageUrl(first.id)
-    item.embedUrl = ''
-    item.episodeRecords = list
-    item.streams = []
-
-    out.push(item)
-  }
-
-  return out
-}
-
-function countSeasons(list) {
-  var seen = {}
-
-  for (var i = 0; i < list.length; i++) seen[list[i].season] = true
-
-  return Object.keys(seen).length
-}
-
-/* ------------------------------------------------------------------ */
-/* Search                                                             */
-/* ------------------------------------------------------------------ */
-
-/**
- * A series record often has no release year (RUTUBE does not publish one for
- * an uploader's episode list). The generic matcher then subtracts a
- * "year unknown" penalty and a correct series would never be confident.
- *
- * For series the rule is therefore explicit and still strict: the normalised
- * series title must equal the card title exactly (or the matcher must already
- * be confident). A similar title never passes. A *known* year on both sides
- * that differs by more than one still rejects the record, so the remake of a
- * same-named series is not confused with the original.
- */
-function seriesConfident(query, item, verdict) {
-  if (verdict && verdict.confident) return verdict
-  if (verdict && (verdict.conflict || verdict.method === 'id-conflict')) return verdict
-
-  var wanted = []
-
-  if (query.original_title) wanted.push(util.normalizeTitle(query.original_title))
-  if (query.title) wanted.push(util.normalizeTitle(query.title))
-  if (query.name) wanted.push(util.normalizeTitle(query.name))
-
-  var names = matcher.titlesOf(item)
-  var queryYear = parseInt(matcher.normalizeYear(query.year), 10) || 0
-  var itemYear = parseInt(matcher.yearOf(item), 10) || 0
-
-  if (queryYear && itemYear && Math.abs(queryYear - itemYear) > 1) return verdict
-
-  for (var w = 0; w < wanted.length; w++) {
-    if (!wanted[w]) continue
-
-    for (var n = 0; n < names.length; n++) {
-      if (util.normalizeTitle(names[n].text) !== wanted[w]) continue
-
-      // A year difference of exactly one is normal (premiere vs release).
-      var score = queryYear && itemYear ? (queryYear === itemYear ? 90 : 85) : 88
-
-      return {
-        score: score,
-        method: 'series-title',
-        confident: true,
-        conflict: false,
-        partial: false,
-        reasons: ['название сериала совпало точно: "' + names[n].text + '"' +
-          (itemYear ? ', год ' + itemYear : ', год в источнике не указан')]
-      }
-    }
-  }
-
-  return verdict
-}
-
-/**
- * Search the index. Films are matched strictly (confident only) so a card is
- * never resolved to a look-alike. Series additionally match on the series
- * title, because each episode's own title contains "1 сезон, 2 серия".
- */
-function search(query) {
-  if (!util.isObject(query)) return Promise.resolve([])
-
-  return load().then(function (all) {
-    var films = []
-
-    for (var i = 0; i < all.length; i++) {
-      if (all[i].type === 'movie') {
-        var item = toItem(all[i])
-
-        if (item) films.push(item)
-      }
-    }
-
-    var found = []
-    var results = matcher.matchAll(query, films)
-
-    for (var r = 0; r < results.length; r++) {
-      if (!results[r].match.confident) continue
-
-      results[r].item.match = {
-        score: results[r].match.score,
-        method: results[r].match.method,
-        reasons: results[r].match.reasons
-      }
-
-      found.push(results[r].item)
-    }
-
-    var series = seriesItems(all)
-
-    for (var s = 0; s < series.length; s++) {
-      var verdict = seriesConfident(query, series[s], matcher.match(query, series[s]))
-
-      if (!verdict || !verdict.confident) continue
-
-      series[s].match = {
-        score: verdict.score,
-        method: verdict.method,
-        reasons: verdict.reasons
-      }
-
-      found.push(series[s])
-    }
-
-    // A film outranks a series only by score; on a tie the film is simpler to
-    // play, but both stay in the list for the user.
-    found.sort(function (a, b) {
-      return (b.match ? b.match.score : 0) - (a.match ? a.match.score : 0)
-    })
-
-    return found
-  })
-}
-
-/* ------------------------------------------------------------------ */
-/* Seasons and episodes                                               */
-/* ------------------------------------------------------------------ */
-
-function episodeRecordsOf(item) {
-  if (!item) return []
-
-  if (util.isArray(item.episodeRecords) && item.episodeRecords.length) return item.episodeRecords
-
-  var all = items()
-  var wanted = util.normalizeTitle(item.seriesTitle || item.title)
-
-  return all.filter(function (record) {
-    return record.type === 'serial' && util.normalizeTitle(record.series_title || record.title) === wanted
-  })
-}
-
-/**
- * Real seasons from real episode records. Never invents a season.
- * @returns {Promise<Array<{season:number, episodes:number}>>}
- */
-function getSeasons(item) {
-  var records = episodeRecordsOf(item)
-
-  if (!records.length) return Promise.resolve([])
-
-  var map = {}
-
-  for (var i = 0; i < records.length; i++) {
-    var season = Number(records[i].season) || 1
-
-    if (!map[season]) map[season] = 0
-
-    map[season]++
-  }
-
-  var seasons = Object.keys(map).map(function (key) {
-    return { season: Number(key), episodes: map[key] }
-  })
-
-  seasons.sort(function (a, b) { return a.season - b.season })
-
-  return Promise.resolve(seasons)
-}
-
-/**
- * Real episodes of one season, numerically sorted by RUTUBE's own episode
- * number (not by array position, which changes between rebuilds).
- *
- * @param {object} item
- * @param {number|object} season season number or {season}
- * @returns {Promise<Array>}
- */
-function getEpisodes(item, season) {
-  var records = episodeRecordsOf(item)
-
-  if (!records.length) return Promise.resolve([])
-
-  var wanted = Number(season && (typeof season === 'object' ? season.season : season)) || 0
-  var out = []
-
-  for (var i = 0; i < records.length; i++) {
-    var record = records[i]
-    var recordSeason = Number(record.season) || 1
-
-    if (wanted && recordSeason !== wanted) continue
-
-    var id = rutubeUrl.normalizeId(record.id)
-
-    if (!id) continue
-
-    out.push({
-      season: recordSeason,
-      episode: Number(record.episode) || 0,
-      title: cleanName(record.title),
-      externalVideoId: id,
-      embedUrl: rutubeUrl.embedUrl(id),
-      pageUrl: rutubeUrl.pageUrl(id),
-      duration: Number(record.duration) || 0,
-      voice: 'Оригинал',
-      voiceId: 'original',
-      quality: 'auto'
-    })
-  }
-
-  out.sort(function (a, b) {
-    if (a.season !== b.season) return a.season - b.season
-
-    return a.episode - b.episode
-  })
-
-  return Promise.resolve(out)
-}
-
-/* ------------------------------------------------------------------ */
-/* Streams                                                            */
-/* ------------------------------------------------------------------ */
-
-function getVoices(item) {
-  return getStreams(item).then(function (streams) {
-    return common.voicesOf(streams)
-  })
-}
-
-function getStreams(item, options) {
-  if (!item) return Promise.resolve([])
-
-  options = options || {}
-
-  // An episode request carries explicit coordinates; otherwise the card's
-  // own record is used.
-  var episodeId = options.episodeId || options.externalVideoId || ''
-  var id = rutubeUrl.normalizeId(episodeId || item.externalVideoId || item.external_id || item.sourceUrl || item.url || '')
-
-  if (!id && item.episodeRecords && item.episodeRecords.length) {
-    var wanted = Number(options.episode) || Number(item.episodeNumber) || 0
-    var wantedSeason = Number(options.season) || Number(item.seasonNumber) || 0
-
-    for (var i = 0; i < item.episodeRecords.length; i++) {
-      var record = item.episodeRecords[i]
-
-      if (wantedSeason && Number(record.season) !== wantedSeason) continue
-      if (wanted && Number(record.episode) !== wanted) continue
-
-      id = rutubeUrl.normalizeId(record.id)
-      break
-    }
-  }
-
-  if (!id) {
-    var parsed = rutubeUrl.parse(item.sourceUrl || item.pageUrl || item.url || '')
-
-    if (parsed) id = parsed.video_id
-  }
-
-  if (!id) return Promise.resolve([])
-
-  var stream = common.normalizeStream(PROVIDER, item, {
-    id: 'rutube-embed-' + id,
-    embedUrl: rutubeUrl.embedUrl(id),
-    pageUrl: rutubeUrl.pageUrl(id),
-    playbackMode: 'rutube_embed',
-    type: 'embed',
-    quality: 'auto',
-    voice: 'Оригинал',
-    voiceId: 'original',
-    original: true,
-    ads: true, // RUTUBE shows its own advertising; TVSMART never removes it.
-    externalVideoId: id,
-    season: Number(options.season) || item.seasonNumber || 0,
-    episode: Number(options.episode) || item.episodeNumber || 0,
-    note: 'Официальный плеер RUTUBE. Прямой видеофайл не запрашивается.'
-  })
-
-  stream.itemId = item.id
-  stream.externalVideoId = id
-
-  return Promise.resolve([stream])
-}
-
-function resolveStream(stream) {
-  if (!stream) return Promise.reject(new Error('RUTUBE: нет потока'))
-
-  var id = rutubeUrl.normalizeId(stream.externalVideoId || stream.external_video_id || '')
-
-  if (!id) {
-    var parsed = rutubeUrl.parse(stream.embedUrl || stream.pageUrl || stream.url || '')
-
-    if (!parsed) return Promise.reject(new Error('RUTUBE: не удалось разобрать публичную ссылку'))
-
-    id = parsed.video_id
-  }
-
-  var embed = rutubeUrl.embedUrl(id)
-
-  if (!rutubeUrl.isRutubeHost(util.hostOf(embed))) {
-    return Promise.reject(new Error('RUTUBE: embed-адрес не принадлежит домену RUTUBE'))
-  }
-
-  return Promise.resolve(util.assign({}, stream, {
-    embedUrl: embed,
-    pageUrl: rutubeUrl.pageUrl(id),
-    externalVideoId: id,
-    playbackMode: 'rutube_embed'
-  }))
-}
-
-/* ------------------------------------------------------------------ */
-/* Manual URL and health                                              */
-/* ------------------------------------------------------------------ */
-
-function itemFromUrl(url, options) {
-  options = options || {}
-
-  var parsed = rutubeUrl.parse(url)
-
-  if (!parsed) return null
-
-  var match = null
-
-  for (var i = 0; i < items().length; i++) {
-    if (String(items()[i].id) === parsed.video_id) {
-      match = items()[i]
-      break
-    }
-  }
-
-  if (match) return toItem(match)
-
-  var item = toItem({
-    id: parsed.video_id,
-    title: options.title || ('RUTUBE ' + parsed.video_id),
-    type: 'movie'
-  })
-
-  if (!item) return null
-
-  item.manual = true
-
-  return item
-}
-
-function init() {
-  return load().then(function () { return true }).catch(function () { return true })
-}
-
-function list() {
-  var all = items()
-  var out = []
-  var seenSeries = {}
-
-  for (var i = 0; i < all.length; i++) {
-    var item = toItem(all[i])
-
-    if (!item) continue
-
-    if (item.type === 'serial') {
-      var key = util.normalizeTitle(item.seriesTitle || item.title)
-
-      if (seenSeries[key]) continue
-
-      seenSeries[key] = true
-    }
-
-    out.push(item)
-  }
-
-  return out
-}
-
-function healthCheck() {
-  var url = rutubeUrl.pageUrl((items()[0] && items()[0].id) || '')
-
-  return new Promise(function (resolve) {
-    var started = util.now()
-
-    if (!items().length) {
-      resolve({ ok: false, status: 'empty', detail: 'Индекс RUTUBE пуст: нет подтверждённых записей', ms: 0 })
-      return
-    }
-
-    http.text(url, { timeout: 6000, retries: 0 }).then(function (result) {
-      resolve({
-        ok: true,
-        status: 'ok',
-        detail: 'rutube.ru отвечает (HTTP ' + (result.meta.status || 0) + '), записей в индексе: ' + items().length,
-        ms: Math.round(util.now() - started)
-      })
-    }).catch(function (error) {
-      resolve({
-        ok: false,
-        status: error.code === 'cors' || error.code === 'timeout' ? 'unknown' : 'error',
-        detail: 'rutube.ru: ' + (error.message || error) + ' · записей: ' + items().length,
-        ms: Math.round(util.now() - started)
-      })
-    })
-  })
-}
-
-function destroy() {
-  state.items = null
-
-  return Promise.resolve(true)
-}
-
-function catalogState() {
-  var all = items()
-  var movies = 0
-  var episodes = 0
-
-  for (var i = 0; i < all.length; i++) {
-    if (all[i].type === 'serial') episodes++
-    else movies++
-  }
-
-  return {
-    updated: state.updated || (BUNDLED && BUNDLED.updated) || '',
-    count: all.length,
-    movies: movies,
-    episodes: episodes,
-    remote: state.remote,
-    error: state.error
-  }
-}
-
-module.exports = {
-  id: PROVIDER.id,
-  name: PROVIDER.name,
-  description: PROVIDER.description,
-  kind: PROVIDER.kind,
-  enabled: PROVIDER.enabled,
-  status: PROVIDER.status,
-  init: init,
-  list: list,
-  search: search,
-  getSeasons: getSeasons,
-  getEpisodes: getEpisodes,
-  getVoices: getVoices,
-  getStreams: getStreams,
-  resolveStream: resolveStream,
-  healthCheck: healthCheck,
-  destroy: destroy,
-  itemFromUrl: itemFromUrl,
-  catalogState: catalogState,
-  load: load
-}
-    });
-
-    __define("data/sources/rutube-index", function (module) {
-        module.exports = {"schema":1,"note":"Индекс RUTUBE, собранный tools/build-rutube-index.js из официального публичного API rutube.ru/api. Содержит только метаданные и публичные ID; видео воспроизводится в официальном встроенном плеере RUTUBE. API не отдаёт CORS-заголовки, поэтому вызовы выполняются на этапе сборки, а плагин читает этот статический файл с GitHub Pages.","provider":"rutube","updated":"2026-12-13","built_at":"2026-12-13T17:07:22.980Z","counts":{"total":302,"movies":178,"episodes":124,"series":11},"items":[{"id":"bcd6c5d1b886b1531ddd957fd1102d89","title":"18+ Русский боевик.\"КАВКАЗСКИЙ ПЛЕННИК\".Хороший фильм.","original_title":"","year":0,"duration":5519,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Epic Pranks","poster":"https://pic.rtbcdn.ru/video/7f/8b/7f8b672c24f738aa685ac861e6aa6c1e.jpg","page_url":"https://rutube.ru/video/bcd6c5d1b886b1531ddd957fd1102d89/","embed_url":"https://rutube.ru/play/embed/bcd6c5d1b886b1531ddd957fd1102d89","origin":"Кавказская пленница"},{"id":"dfa206856673dcff546fc58458b87096","title":"Акула: Начало","original_title":"","year":2021,"duration":6336,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Звериный мир: удивительные открытия","poster":"https://pic.rtbcdn.ru/video/2025-04-17/f7/6f/f76f6a9bca19b7adb3a6a2c5905ff88e.jpg","page_url":"https://rutube.ru/video/dfa206856673dcff546fc58458b87096/","embed_url":"https://rutube.ru/play/embed/dfa206856673dcff546fc58458b87096","origin":"Начало"},{"id":"140b601c96e31025ae3d3d5924d8a8d3","title":"Апокалипсис Z: Начало конца","original_title":"","year":2024,"duration":7081,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-11-02/89/84/89844cc4959bcf78b1b3c9db0f0bf19f.jpg","page_url":"https://rutube.ru/video/140b601c96e31025ae3d3d5924d8a8d3/","embed_url":"https://rutube.ru/play/embed/140b601c96e31025ae3d3d5924d8a8d3","origin":"Начало"},{"id":"6ccfd23f96380fb166fcc004b2e122ed","title":"АУДИОКНИГА: РОМАН СЛУЖЕБНЫЙ: ЗАПРЕЩЕНО, НО... СЛУШАТЬ ЛЮБОВНЫЙ РОМАН","original_title":"","year":0,"duration":19221,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ЭКСКЛЮЗИВНЫЕ ЛЮБОВНЫЕ РОМАНЫ","poster":"https://pic.rtbcdn.ru/video/2026-01-15/86/10/86100fbe19789cb02ea539223930ace6.jpg","page_url":"https://rutube.ru/video/6ccfd23f96380fb166fcc004b2e122ed/","embed_url":"https://rutube.ru/play/embed/6ccfd23f96380fb166fcc004b2e122ed","origin":"Служебный роман"},{"id":"1a7baf7b3eb80925774b0174b1e2c0f9","title":"Бриллиантовая рука","original_title":"","year":1968,"duration":5973,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/e0/81/e081dd88129632333a2db734f0fc083e.jpg","page_url":"https://rutube.ru/video/1a7baf7b3eb80925774b0174b1e2c0f9/","embed_url":"https://rutube.ru/play/embed/1a7baf7b3eb80925774b0174b1e2c0f9","origin":"Кавказская пленница"},{"id":"a5d12ed358175b292d71cab1deb4004e","title":"Бэтмен: Начало","original_title":"Batman Begins","year":2005,"duration":8404,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/a7/57/a757c72e223b514ba1373600689841be.jpg","page_url":"https://rutube.ru/video/a5d12ed358175b292d71cab1deb4004e/","embed_url":"https://rutube.ru/play/embed/a5d12ed358175b292d71cab1deb4004e","origin":"Начало"},{"id":"48dd5b9abcc748861ff7625bc6daa433","title":"Бэтмен: Начало","original_title":"","year":2005,"duration":8403,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/e6/12/e612102ac973689c52d34ad1d0c20e88.jpg","page_url":"https://rutube.ru/video/48dd5b9abcc748861ff7625bc6daa433/","embed_url":"https://rutube.ru/play/embed/48dd5b9abcc748861ff7625bc6daa433","origin":"Начало"},{"id":"f5396244ecb176301a662002077a826e","title":"Бэтмен: Начало","original_title":"","year":2005,"duration":8403,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ТВОЙ КИНОТЕАТР | MOVIE TIME CINEMA","poster":"https://pic.rtbcdn.ru/video/2025-01-07/f5/e2/f5e2a9a10c45aa35b6da9b4f4b7f79af.jpg","page_url":"https://rutube.ru/video/f5396244ecb176301a662002077a826e/","embed_url":"https://rutube.ru/play/embed/f5396244ecb176301a662002077a826e","origin":"Начало"},{"id":"86438421a2e46c25f0c0baaa8fb63606","title":"Бэтмен: Начало","original_title":"","year":2005,"duration":8403,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ВСЕЛЕННАЯ DC | ФИЛЬМЫ, СЕРИАЛЫ, МУЛЬТФИЛЬМЫ","poster":"https://pic.rtbcdn.ru/video/2026-10-08/33/3a/333a222f7cda0d76e4fdc1658b3c8fd3.jpg","page_url":"https://rutube.ru/video/86438421a2e46c25f0c0baaa8fb63606/","embed_url":"https://rutube.ru/play/embed/86438421a2e46c25f0c0baaa8fb63606","origin":"Начало"},{"id":"91ef93c31120d220ca060ac5fc2ce312","title":"Ворон","original_title":"","year":1994,"duration":6113,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-09/9b/ca/9bca140cfc00a1c9b9b11dfd2499d7de.jpg","page_url":"https://rutube.ru/video/91ef93c31120d220ca060ac5fc2ce312/","embed_url":"https://rutube.ru/play/embed/91ef93c31120d220ca060ac5fc2ce312","origin":"Воронины"},{"id":"785f382fa2d505865757d2792f89d1d9","title":"Голубая лагуна","original_title":"","year":2012,"duration":5337,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-11-11/13/fa/13fa1505641056b82c0833dd1e68ae00.jpg","page_url":"https://rutube.ru/video/785f382fa2d505865757d2792f89d1d9/","embed_url":"https://rutube.ru/play/embed/785f382fa2d505865757d2792f89d1d9","origin":"Любовь и голуби"},{"id":"7ac9df1b7bc81d726262bc363bece056","title":"Дайте жалобную книгу","original_title":"","year":1964,"duration":5374,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/2026-05-22/e7/74/e77441287f6d2d76916cde6c107c726f.jpg","page_url":"https://rutube.ru/video/7ac9df1b7bc81d726262bc363bece056/","embed_url":"https://rutube.ru/play/embed/7ac9df1b7bc81d726262bc363bece056","origin":"Джентльмены удачи"},{"id":"9db8bbbc998beb5ee1b909ef3c8560c8","title":"ДЕРЕВЕНСКАЯ КОМЕДИЯ ДО СЛЁЗ! Стоит каждой минуты просмотра! Сериал","original_title":"","year":0,"duration":8556,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Стас. Телефон","poster":"https://pic.rtbcdn.ru/video/2026-07-04/21/f4/21f4e7c1890132838d2a03e3d83ce1e8.jpg","page_url":"https://rutube.ru/video/9db8bbbc998beb5ee1b909ef3c8560c8/","embed_url":"https://rutube.ru/play/embed/9db8bbbc998beb5ee1b909ef3c8560c8","origin":"Сваты"},{"id":"6705d48da427975f50191bfed514e7bd","title":"Джейсон Стэйтем в фильме Гая Ричи- ОПЕРАЦИЯ ФОРТУНА","original_title":"","year":0,"duration":6821,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Из жизни Симки","poster":"https://pic.rtbcdn.ru/video/2026-07-09/22/1a/221a1c300cf3fee7d8270c48ff214ef4.jpg","page_url":"https://rutube.ru/video/6705d48da427975f50191bfed514e7bd/","embed_url":"https://rutube.ru/play/embed/6705d48da427975f50191bfed514e7bd","origin":"Операция Ы"},{"id":"8f50ed5a7841ff1418671a3c6b7440d4","title":"Джентльмены удачи","original_title":"","year":1971,"duration":5204,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/42/47/42473f488c765b1e576993ccb679a41f.jpg","page_url":"https://rutube.ru/video/8f50ed5a7841ff1418671a3c6b7440d4/","embed_url":"https://rutube.ru/play/embed/8f50ed5a7841ff1418671a3c6b7440d4","origin":"Джентльмены удачи"},{"id":"f878e03403dcf11ca6985878cbcdfb1a","title":"Джентльмены удачи","original_title":"","year":1971,"duration":4991,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные ария","poster":"https://pic.rtbcdn.ru/video/2026-10-07/bd/5c/bd5c4bd1e6203909743604449d36039a.jpg","page_url":"https://rutube.ru/video/f878e03403dcf11ca6985878cbcdfb1a/","embed_url":"https://rutube.ru/play/embed/f878e03403dcf11ca6985878cbcdfb1a","origin":"Джентльмены удачи"},{"id":"aa500e601054749b09c17de5a5332582","title":"Джентльмены удачи","original_title":"","year":0,"duration":4993,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мосфильм Тифлокомментарии","poster":"https://pic.rtbcdn.ru/video/a5/22/a522517861c5eb13894a6a0c89bcfdce.jpg","page_url":"https://rutube.ru/video/aa500e601054749b09c17de5a5332582/","embed_url":"https://rutube.ru/play/embed/aa500e601054749b09c17de5a5332582","origin":"Джентльмены удачи"},{"id":"955cdcd2721b70a3f7db00a09edb86c9","title":"Джентльмены удачи","original_title":"","year":0,"duration":6144,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мастер бытовых техник","poster":"https://pic.rtbcdn.ru/video/2026-10-07/79/a8/79a8e38a445c5a3cd6994ac477128edb.jpg","page_url":"https://rutube.ru/video/955cdcd2721b70a3f7db00a09edb86c9/","embed_url":"https://rutube.ru/play/embed/955cdcd2721b70a3f7db00a09edb86c9","origin":"Джентльмены удачи"},{"id":"a019d24fdfada57317e02260d54744ef","title":"ДОМАШНИЕ БУДНИ. ДИЛЕММА - НЕ ЗНАЮ, ЧТО И ДЕЛАТЬ? ВЛОГ. Воронина Лайф❤️","original_title":"","year":0,"duration":3096,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Воронина Лайф","poster":"https://pic.rtbcdn.ru/video/2026-12-01/ca/92/ca92232ce2cfe4155f2194e75d68bee3.jpg","page_url":"https://rutube.ru/video/a019d24fdfada57317e02260d54744ef/","embed_url":"https://rutube.ru/play/embed/a019d24fdfada57317e02260d54744ef","origin":"Воронины"},{"id":"2bcaeedd761d1b30ceda9c4e25da3301","title":"ДОМАШНИЙ ВЛОГ. Воронина Лайф❤️","original_title":"","year":0,"duration":3521,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Воронина Лайф","poster":"https://pic.rtbcdn.ru/video/2026-11-18/18/1e/181ec459624760689be9d8a55d604d43.jpg","page_url":"https://rutube.ru/video/2bcaeedd761d1b30ceda9c4e25da3301/","embed_url":"https://rutube.ru/play/embed/2bcaeedd761d1b30ceda9c4e25da3301","origin":"Воронины"},{"id":"0003ba66fe7d6d814ffdf79c2dc00940","title":"Екатерина Воронина","original_title":"","year":1957,"duration":5491,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Союздетфильм","poster":"https://pic.rtbcdn.ru/video/ab/2f/ab2f0be4d02e5be35aa56a84e8dd3979.jpg","page_url":"https://rutube.ru/video/0003ba66fe7d6d814ffdf79c2dc00940/","embed_url":"https://rutube.ru/play/embed/0003ba66fe7d6d814ffdf79c2dc00940","origin":"Воронины"},{"id":"56fcb44b30611241d9f089579591f719","title":"Зигзаг удачи","original_title":"","year":1968,"duration":4968,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/a0/95/a095e5950719722e83dde990dd0d152c.png","page_url":"https://rutube.ru/video/56fcb44b30611241d9f089579591f719/","embed_url":"https://rutube.ru/play/embed/56fcb44b30611241d9f089579591f719","origin":"Джентльмены удачи"},{"id":"de108b940b59e5e9d361077328ca9201","title":"Иван Васильевич меняет профессию","original_title":"","year":1973,"duration":5274,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/20/bf/20bf211ef9fc2f4fb098d2293a8c3f7e.jpg","page_url":"https://rutube.ru/video/de108b940b59e5e9d361077328ca9201/","embed_url":"https://rutube.ru/play/embed/de108b940b59e5e9d361077328ca9201","origin":"Джентльмены удачи"},{"id":"1c9beecd4ad2a30ef9294477e98658d7","title":"Интерны","original_title":"","year":0,"duration":3007,"type":"movie","season":0,"episode":2,"compilation":true,"official":false,"author":"maybe gli_ee","poster":"https://pic.rtbcdn.ru/video/2026-11-14/5e/0a/5e0a4117749301bd8e82d5e4e5cf50a7.jpg","page_url":"https://rutube.ru/video/1c9beecd4ad2a30ef9294477e98658d7/","embed_url":"https://rutube.ru/play/embed/1c9beecd4ad2a30ef9294477e98658d7","origin":"Интерны"},{"id":"1bc972393952c8949e8d42a3d53a8597","title":"ИНТЕРНЫ: 1 сезон","original_title":"22- @TNT_serials","year":0,"duration":4027,"type":"movie","season":0,"episode":24,"compilation":true,"official":false,"author":"Технический парк","poster":"https://pic.rtbcdn.ru/video/2026-10-08/ac/fc/acfcf5de5e0259fd1dd1fbefd3c31587.jpg","page_url":"https://rutube.ru/video/1bc972393952c8949e8d42a3d53a8597/","embed_url":"https://rutube.ru/play/embed/1bc972393952c8949e8d42a3d53a8597","origin":"Интерны"},{"id":"55f6c6efc51e702e6ef5dbe85512106a","title":"ИНТЕРНЫ: 2 сезон","original_title":"49- @TNT_serials","year":0,"duration":4182,"type":"movie","season":0,"episode":51,"compilation":true,"official":false,"author":"Электромеханик-герой","poster":"https://pic.rtbcdn.ru/video/2026-11-04/28/71/28713918648fe80b8d1512cf4a729311.jpg","page_url":"https://rutube.ru/video/55f6c6efc51e702e6ef5dbe85512106a/","embed_url":"https://rutube.ru/play/embed/55f6c6efc51e702e6ef5dbe85512106a","origin":"Интерны"},{"id":"feaa4f5ec26b54f5272625f7fec74a9f","title":"ИНТЕРНЫ: 2 сезон","original_title":"4- @TNT_serials","year":0,"duration":4179,"type":"movie","season":0,"episode":6,"compilation":true,"official":false,"author":"Бытовая акула","poster":"https://pic.rtbcdn.ru/video/2026-12-04/d0/19/d019882d1b75b1b8e7571cb8c7b274d8.jpg","page_url":"https://rutube.ru/video/feaa4f5ec26b54f5272625f7fec74a9f/","embed_url":"https://rutube.ru/play/embed/feaa4f5ec26b54f5272625f7fec74a9f","origin":"Интерны"},{"id":"47bab6c31c688ee0d6c64f96e07ef2e9","title":"ИНТЕРНЫ: 2 сезон","original_title":"16- @TNT_serials","year":0,"duration":4177,"type":"movie","season":0,"episode":18,"compilation":true,"official":false,"author":"Домашняя техника","poster":"https://pic.rtbcdn.ru/video/2026-10-08/03/66/036698c19b8a3532263a71319b6e8afa.jpg","page_url":"https://rutube.ru/video/47bab6c31c688ee0d6c64f96e07ef2e9/","embed_url":"https://rutube.ru/play/embed/47bab6c31c688ee0d6c64f96e07ef2e9","origin":"Интерны"},{"id":"fe7453a5a53f16ca0689da4a8d740344","title":"ИНТЕРНЫ: 2 сезон","original_title":"7- @TNT_serials","year":0,"duration":4014,"type":"movie","season":0,"episode":9,"compilation":true,"official":false,"author":"Ремонтный мистицизм","poster":"https://pic.rtbcdn.ru/video/2026-10-08/db/78/db785e3001586efdd1e1d365af42738c.jpg","page_url":"https://rutube.ru/video/fe7453a5a53f16ca0689da4a8d740344/","embed_url":"https://rutube.ru/play/embed/fe7453a5a53f16ca0689da4a8d740344","origin":"Интерны"},{"id":"d5c4ce2d727dce9fa3c4001422199333","title":"ИНТЕРНЫ: 2 сезон","original_title":"10- @TNT_serials","year":0,"duration":4223,"type":"movie","season":0,"episode":12,"compilation":true,"official":false,"author":"Комфорт в домашней обстановке","poster":"https://pic.rtbcdn.ru/video/2026-10-08/e9/5b/e95b452b7ae5500358dcc05953428d98.jpg","page_url":"https://rutube.ru/video/d5c4ce2d727dce9fa3c4001422199333/","embed_url":"https://rutube.ru/play/embed/d5c4ce2d727dce9fa3c4001422199333","origin":"Интерны"},{"id":"3b2c486b5d3b8cb8c6410604ac641c25","title":"ИНТЕРНЫ: 3 сезон","original_title":"","year":0,"duration":4107,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовая техника в услуге вашего автомобиля","poster":"https://pic.rtbcdn.ru/video/2026-11-03/f4/82/f4828f18ca18a79a4f003d9dfd75862a.jpg","page_url":"https://rutube.ru/video/3b2c486b5d3b8cb8c6410604ac641c25/","embed_url":"https://rutube.ru/play/embed/3b2c486b5d3b8cb8c6410604ac641c25","origin":"Интерны"},{"id":"28c71c854e6c2390e024ad971d0d4da4","title":"ИНТЕРНЫ: 3 сезон","original_title":"49- @TNT_serials","year":0,"duration":4116,"type":"movie","season":0,"episode":51,"compilation":true,"official":false,"author":"Герои ремонта","poster":"https://pic.rtbcdn.ru/video/2026-10-08/59/5e/595e7633ff9eee568461d6f90f3cb8dd.jpg","page_url":"https://rutube.ru/video/28c71c854e6c2390e024ad971d0d4da4/","embed_url":"https://rutube.ru/play/embed/28c71c854e6c2390e024ad971d0d4da4","origin":"Интерны"},{"id":"ea5099f11d1774dca7267180b4aa8651","title":"ИНТЕРНЫ: 3 сезон","original_title":"19- @TNT_serials","year":0,"duration":4116,"type":"movie","season":0,"episode":21,"compilation":true,"official":false,"author":"Ремонт бытовых устройств","poster":"https://pic.rtbcdn.ru/video/2026-10-08/6e/23/6e23302f7a6fa4bf3b11e3689bd39d75.jpg","page_url":"https://rutube.ru/video/ea5099f11d1774dca7267180b4aa8651/","embed_url":"https://rutube.ru/play/embed/ea5099f11d1774dca7267180b4aa8651","origin":"Интерны"},{"id":"fb78a02cb67f5b6383248775fa7dec8f","title":"ИНТЕРНЫ: 3 сезон","original_title":"16- @TNT_serials","year":0,"duration":4203,"type":"movie","season":0,"episode":18,"compilation":true,"official":false,"author":"Простой и быстрый ремонт","poster":"https://pic.rtbcdn.ru/video/2026-10-08/0c/80/0c80fb14f5401a298a73e06b2808bae1.jpg","page_url":"https://rutube.ru/video/fb78a02cb67f5b6383248775fa7dec8f/","embed_url":"https://rutube.ru/play/embed/fb78a02cb67f5b6383248775fa7dec8f","origin":"Интерны"},{"id":"aaf7db98908bb8b90a460a8595e2bebf","title":"ИНТЕРНЫ: 4 сезон","original_title":"37- @TNT_serials","year":0,"duration":4359,"type":"movie","season":0,"episode":39,"compilation":true,"official":false,"author":"Ремонтные герои","poster":"https://pic.rtbcdn.ru/video/2026-10-08/a9/71/a971fba0118aa8c60d6ec08c66bd2f5e.jpg","page_url":"https://rutube.ru/video/aaf7db98908bb8b90a460a8595e2bebf/","embed_url":"https://rutube.ru/play/embed/aaf7db98908bb8b90a460a8595e2bebf","origin":"Интерны"},{"id":"17465fc541700b94ebd5648423675100","title":"Интерстеллар","original_title":"Interstellar","year":2014,"duration":10144,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/74/a4/74a4ed2b725bb8fc28cf55cebf8af54e.jpg","page_url":"https://rutube.ru/video/17465fc541700b94ebd5648423675100/","embed_url":"https://rutube.ru/play/embed/17465fc541700b94ebd5648423675100","origin":"Интерстеллар"},{"id":"854ce20ade387f87041ca1e29e002448","title":"Интерстеллар","original_title":"","year":2014,"duration":10144,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/4b/0d/4b0d2743a399b56f8991b13be3ec2b74.jpg","page_url":"https://rutube.ru/video/854ce20ade387f87041ca1e29e002448/","embed_url":"https://rutube.ru/play/embed/854ce20ade387f87041ca1e29e002448","origin":"Интерстеллар"},{"id":"2f14b6a023091a7e8f0a817fea517942","title":"Интерстеллар","original_title":"","year":2014,"duration":10144,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"КИНОЧИЛЛ — фильмы и сериалы","poster":"https://pic.rtbcdn.ru/video/2026-01-04/7e/64/7e64309f1f4b81828abb8bdb74d81aa5.jpg","page_url":"https://rutube.ru/video/2f14b6a023091a7e8f0a817fea517942/","embed_url":"https://rutube.ru/play/embed/2f14b6a023091a7e8f0a817fea517942","origin":"Интерстеллар"},{"id":"615b673e86b6612a80155a60836d4637","title":"Интерстеллар","original_title":"","year":2014,"duration":10144,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ТВОЙ КИНОТЕАТР | MOVIE TIME CINEMA","poster":"https://pic.rtbcdn.ru/video/2024-11-29/65/8d/658de0c7f1f76acb15582070db9c0b77.jpg","page_url":"https://rutube.ru/video/615b673e86b6612a80155a60836d4637/","embed_url":"https://rutube.ru/play/embed/615b673e86b6612a80155a60836d4637","origin":"Интерстеллар"},{"id":"efc8d3d7de969a99b6f82e4062e5d0cc","title":"Интерстеллар","original_title":"","year":2014,"duration":10144,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотреть онлайн","poster":"https://pic.rtbcdn.ru/video/39/67/3967cb08dee43861bb67b247a75ec278.jpg","page_url":"https://rutube.ru/video/efc8d3d7de969a99b6f82e4062e5d0cc/","embed_url":"https://rutube.ru/play/embed/efc8d3d7de969a99b6f82e4062e5d0cc","origin":"Интерстеллар"},{"id":"9caf77252663bc0d7d20ef9e866618e8","title":"Интерстеллар","original_title":"","year":0,"duration":3639,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ASMR Fantasy","poster":"https://pic.rtbcdn.ru/video/eb/32/eb3241f96518991650648f8d4a5819b3.jpg","page_url":"https://rutube.ru/video/9caf77252663bc0d7d20ef9e866618e8/","embed_url":"https://rutube.ru/play/embed/9caf77252663bc0d7d20ef9e866618e8","origin":"Интерстеллар"},{"id":"993957d07ad13e2b7748b115aad405a6","title":"Интерстеллар","original_title":"Interstellar","year":2014,"duration":10144,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ПРАЙМ-ТАЙМ","poster":"https://pic.rtbcdn.ru/video/2025-01-08/a2/68/a26847fd52da12212b58a3da49c71c1c.jpg","page_url":"https://rutube.ru/video/993957d07ad13e2b7748b115aad405a6/","embed_url":"https://rutube.ru/play/embed/993957d07ad13e2b7748b115aad405a6","origin":"Интерстеллар"},{"id":"a1fd513cf71aedba0c9fa6bf6bd24ba4","title":"Интерстеллар","original_title":"","year":2014,"duration":10144,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотреть онлайн","poster":"https://pic.rtbcdn.ru/video/2025-01-06/a0/20/a02076e6cb6e28c0b38c5751d129c413.jpg","page_url":"https://rutube.ru/video/a1fd513cf71aedba0c9fa6bf6bd24ba4/","embed_url":"https://rutube.ru/play/embed/a1fd513cf71aedba0c9fa6bf6bd24ba4","origin":"Интерстеллар"},{"id":"2ca127b9ff2226a8d248a7aa1255bcde","title":"Интерстеллар - красивая Космическая музыка по мотивам фильма - Ambient Music","original_title":"","year":0,"duration":7590,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Аудиобиблиотека №1","poster":"https://pic.rtbcdn.ru/video/2025-01-30/c5/41/c541f45c347505e634858f4fe05c031e.jpg","page_url":"https://rutube.ru/video/2ca127b9ff2226a8d248a7aa1255bcde/","embed_url":"https://rutube.ru/play/embed/2ca127b9ff2226a8d248a7aa1255bcde","origin":"Интерстеллар"},{"id":"9950dfe315b5f3c1997f0cf9a4d8fa1e","title":"Интерстеллар – музыка и атмосфера","original_title":"","year":0,"duration":3637,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Fantasy atmosphere 💙","poster":"https://pic.rtbcdn.ru/video/2025-05-30/43/6e/436efb679750d87da92b7ca0b3dc65e6.jpg","page_url":"https://rutube.ru/video/9950dfe315b5f3c1997f0cf9a4d8fa1e/","embed_url":"https://rutube.ru/play/embed/9950dfe315b5f3c1997f0cf9a4d8fa1e","origin":"Интерстеллар"},{"id":"3cf0a3aa981fe62ac0ed1ad1b7970d31","title":"Интерстеллар другими глазами","original_title":"","year":0,"duration":8706,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Mr. Tube","poster":"https://pic.rtbcdn.ru/video/2025-02-16/70/e1/70e14c03c137ab1f572d594da36e2a94.jpg","page_url":"https://rutube.ru/video/3cf0a3aa981fe62ac0ed1ad1b7970d31/","embed_url":"https://rutube.ru/play/embed/3cf0a3aa981fe62ac0ed1ad1b7970d31","origin":"Интерстеллар"},{"id":"7c4efa87cc18739764b9435d39d81018","title":"Кавказская пленница","original_title":"","year":0,"duration":3318,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Танцы для развития женской эмоциональной выразительности","poster":"https://pic.rtbcdn.ru/video/f9/a4/f9a429a3d7ba4a70e157fe711e8799d9.jpg","page_url":"https://rutube.ru/video/7c4efa87cc18739764b9435d39d81018/","embed_url":"https://rutube.ru/play/embed/7c4efa87cc18739764b9435d39d81018","origin":"Кавказская пленница"},{"id":"2959f7a99504290930cc68951bd2f5ce","title":"Кавказская пленница, или Новые приключения Шурика","original_title":"","year":1966,"duration":4909,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/2b/5d/2b5d729e80b798262a487614acaf13f9.jpg","page_url":"https://rutube.ru/video/2959f7a99504290930cc68951bd2f5ce/","embed_url":"https://rutube.ru/play/embed/2959f7a99504290930cc68951bd2f5ce","origin":"Операция Ы"},{"id":"cb532b8ade9fab0ac6bcf78b5e02effb","title":"Кавказская пленница, или Новые приключения Шурика","original_title":"","year":1966,"duration":4870,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Экологический подход","poster":"https://pic.rtbcdn.ru/video/2026-06-25/0e/51/0e5192a853aa51079eae58c2107d2f5f.jpg","page_url":"https://rutube.ru/video/cb532b8ade9fab0ac6bcf78b5e02effb/","embed_url":"https://rutube.ru/play/embed/cb532b8ade9fab0ac6bcf78b5e02effb","origin":"Кавказская пленница"},{"id":"fc285cc5032329a03d0d7378b05f8640","title":"Кавказская пленница.","original_title":"","year":0,"duration":5735,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтный созвездие","poster":"https://pic.rtbcdn.ru/video/2026-11-10/b2/dc/b2dc7453da91554aa7986b5234e85985.jpg","page_url":"https://rutube.ru/video/fc285cc5032329a03d0d7378b05f8640/","embed_url":"https://rutube.ru/play/embed/fc285cc5032329a03d0d7378b05f8640","origin":"Кавказская пленница"},{"id":"9a0c6dccba255b0a4b6cf718fa415698","title":"КАК НАМ ВЫМОТАЛИ НЕРВЫ ПОКУПАТЕЛИ ДАЧИ... КАКИЕ ВОЗНИКЛИ СЛОЖНОСТИ??? Воронина Лайф❤️","original_title":"","year":0,"duration":3881,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Воронина Лайф","poster":"https://pic.rtbcdn.ru/video/2026-12-11/31/a0/31a0ec98cc81875ce7ded56cc0e80b57.jpg","page_url":"https://rutube.ru/video/9a0c6dccba255b0a4b6cf718fa415698/","embed_url":"https://rutube.ru/play/embed/9a0c6dccba255b0a4b6cf718fa415698","origin":"Воронины"},{"id":"267e6a0686abb811c1f236cb3d0c7a61","title":"Клим Жуков про","original_title":"","year":0,"duration":6150,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Дмитрий Пучков","poster":"https://pic.rtbcdn.ru/video/9a/d0/9ad0254fb1855e9d692813e6b6753997.jpg","page_url":"https://rutube.ru/video/267e6a0686abb811c1f236cb3d0c7a61/","embed_url":"https://rutube.ru/play/embed/267e6a0686abb811c1f236cb3d0c7a61","origin":"Интерстеллар"},{"id":"787acde47cd55ea477f6c143fdf5c773","title":"Комедия которую хочется советовать всем! - Сваты Искусство педагогики","original_title":"","year":0,"duration":8698,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовой специалист","poster":"https://pic.rtbcdn.ru/video/2026-10-09/92/45/924519ef683614df0fca502a74cec26b.jpg","page_url":"https://rutube.ru/video/787acde47cd55ea477f6c143fdf5c773/","embed_url":"https://rutube.ru/play/embed/787acde47cd55ea477f6c143fdf5c773","origin":"Сваты"},{"id":"70f1a21887e8e7c45aec78bfb86c188e","title":"Комедия от которой невозможно не смеяться - СВАТЫ 6","original_title":"","year":0,"duration":6066,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовая мастер","poster":"https://pic.rtbcdn.ru/video/2026-10-07/0f/fd/0ffd40912c0e9cf4aeaab1878ae1a1c4.jpg","page_url":"https://rutube.ru/video/70f1a21887e8e7c45aec78bfb86c188e/","embed_url":"https://rutube.ru/play/embed/70f1a21887e8e7c45aec78bfb86c188e","origin":"Сваты"},{"id":"02b7526317e153ef2fa9129f0fffa842","title":"Комедия покорила интернет! СВАТЫ. Кум-вор. Лучшие сериалы, фильмы HD","original_title":"","year":0,"duration":8634,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтный райский космический корабль-университет","poster":"https://pic.rtbcdn.ru/video/2026-10-07/f1/2a/f12ace97be346b67ad08f024704a5e98.jpg","page_url":"https://rutube.ru/video/02b7526317e153ef2fa9129f0fffa842/","embed_url":"https://rutube.ru/play/embed/02b7526317e153ef2fa9129f0fffa842","origin":"Сваты"},{"id":"58e2e9b16ee965569a912a8922c10a4c","title":"Кощей. Начало","original_title":"","year":0,"duration":5940,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤ ㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤ ㅤㅤㅤㅤㅤㅤㅤㅤ","poster":"https://pic.rtbcdn.ru/video/a0/3b/a03b198a30f483b1129e0bc18d9cb81e.jpg","page_url":"https://rutube.ru/video/58e2e9b16ee965569a912a8922c10a4c/","embed_url":"https://rutube.ru/play/embed/58e2e9b16ee965569a912a8922c10a4c","origin":"Начало"},{"id":"6c89cb3b3bf99deaa8c05b66e057ceba","title":"кухня последняя битва","original_title":"","year":0,"duration":6418,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Жизненная сила эзотерики","poster":"https://pic.rtbcdn.ru/video/b9/c0/b9c06b8a3cb2fc2b1da1842901e5ef8a.jpg","page_url":"https://rutube.ru/video/6c89cb3b3bf99deaa8c05b66e057ceba/","embed_url":"https://rutube.ru/play/embed/6c89cb3b3bf99deaa8c05b66e057ceba","origin":"Кухня"},{"id":"2eb1e50e9c6445a8353487fd2d0bc569","title":"Кухня. Война за отель","original_title":"","year":0,"duration":7250,"type":"movie","season":0,"episode":0,"compilation":true,"official":false,"author":"Ремонт бытовой техники - качество на все случаи жизни","poster":"https://pic.rtbcdn.ru/video/2026-10-07/ae/6f/ae6f8496b139699832765e753ee1c393.jpg","page_url":"https://rutube.ru/video/2eb1e50e9c6445a8353487fd2d0bc569/","embed_url":"https://rutube.ru/play/embed/2eb1e50e9c6445a8353487fd2d0bc569","origin":"Кухня"},{"id":"c44411ec5b6ae3fc9410d0a174ce7e4e","title":"Кухня. Война за отель","original_title":"","year":0,"duration":5879,"type":"movie","season":0,"episode":0,"compilation":true,"official":false,"author":"Бытовая азарт","poster":"https://pic.rtbcdn.ru/video/2026-12-04/e0/13/e01373863c0739bef85ad8ed1abe6a4c.jpg","page_url":"https://rutube.ru/video/c44411ec5b6ae3fc9410d0a174ce7e4e/","embed_url":"https://rutube.ru/play/embed/c44411ec5b6ae3fc9410d0a174ce7e4e","origin":"Кухня"},{"id":"6828fe304770767d566b4ca0123db3e4","title":"Кухня. Война за отель","original_title":"","year":0,"duration":5785,"type":"movie","season":0,"episode":0,"compilation":true,"official":false,"author":"Электронная медсестра","poster":"https://pic.rtbcdn.ru/video/2026-10-08/a1/d1/a1d1c58f3a4e141de2397d58c9bf5a1f.jpg","page_url":"https://rutube.ru/video/6828fe304770767d566b4ca0123db3e4/","embed_url":"https://rutube.ru/play/embed/6828fe304770767d566b4ca0123db3e4","origin":"Кухня"},{"id":"cc6649b0fbd9554eb693f032c3ab5c92","title":"Легендарные Сваты! Семейная комедия, которую обожают миллионы","original_title":"","year":0,"duration":8796,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Уютное жилье","poster":"https://pic.rtbcdn.ru/video/2026-10-08/03/9f/039f17c99ccb5769ce4051d3351d63dd.jpg","page_url":"https://rutube.ru/video/cc6649b0fbd9554eb693f032c3ab5c92/","embed_url":"https://rutube.ru/play/embed/cc6649b0fbd9554eb693f032c3ab5c92","origin":"Сваты"},{"id":"20dd39d84ae60ae897cc11fabd83c6d4","title":"Лига выдающихся джентльменов","original_title":"The League of Extraordinary Gentlemen","year":2003,"duration":6607,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/ae/96/ae967a3688ae726d15f5ea01cc73c855.jpg","page_url":"https://rutube.ru/video/20dd39d84ae60ae897cc11fabd83c6d4/","embed_url":"https://rutube.ru/play/embed/20dd39d84ae60ae897cc11fabd83c6d4","origin":"Джентльмены удачи"},{"id":"68781d890618ea50933ec020fd5060bf","title":"Любовь и голуби","original_title":"","year":1984,"duration":6317,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/2024-11-25/30/c6/30c6653b1cf7f2ab43d774d84ee572e8.jpg","page_url":"https://rutube.ru/video/68781d890618ea50933ec020fd5060bf/","embed_url":"https://rutube.ru/play/embed/68781d890618ea50933ec020fd5060bf","origin":"Любовь и голуби"},{"id":"0fe97d15052836021e6e9fccdf583501","title":"Любовь и голуби","original_title":"","year":1984,"duration":6318,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Сэкономь время и деньги","poster":"https://pic.rtbcdn.ru/video/2026-10-06/85/f0/85f0f8e3c8bf2fdf6226a6d190c1bc7e.jpg","page_url":"https://rutube.ru/video/0fe97d15052836021e6e9fccdf583501/","embed_url":"https://rutube.ru/play/embed/0fe97d15052836021e6e9fccdf583501","origin":"Любовь и голуби"},{"id":"5b552a15dad2802ef4d3e092c0bd5046","title":"Любовь и голуби","original_title":"","year":1984,"duration":6284,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовая техника в мастерских","poster":"https://pic.rtbcdn.ru/video/2026-10-09/d7/5b/d75b44b6acbbb9f73d0b27256ac2b985.jpg","page_url":"https://rutube.ru/video/5b552a15dad2802ef4d3e092c0bd5046/","embed_url":"https://rutube.ru/play/embed/5b552a15dad2802ef4d3e092c0bd5046","origin":"Любовь и голуби"},{"id":"52367f2e471577bd3a788c600218082c","title":"Любовь и голуби","original_title":"","year":0,"duration":6051,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мосфильм Тифлокомментарии","poster":"https://pic.rtbcdn.ru/video/41/0f/410f94019e6565cb4d327defc974b3cd.jpg","page_url":"https://rutube.ru/video/52367f2e471577bd3a788c600218082c/","embed_url":"https://rutube.ru/play/embed/52367f2e471577bd3a788c600218082c","origin":"Любовь и голуби"},{"id":"e7f8031769f7f4b316ec65b11a758b7a","title":"Любовь и голуби","original_title":"","year":0,"duration":7142,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"#Cosmos","poster":"https://pic.rtbcdn.ru/video/2024-11-26/6c/93/6c935f30b3b320c38b7aaa3e4f9d6344.jpg","page_url":"https://rutube.ru/video/e7f8031769f7f4b316ec65b11a758b7a/","embed_url":"https://rutube.ru/play/embed/e7f8031769f7f4b316ec65b11a758b7a","origin":"Любовь и голуби"},{"id":"2a6080e9da64defa0c325a295cfc3637","title":"Любовь и голуби","original_title":"","year":0,"duration":5348,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Центральный Дом Культуры р.п.Качуг","poster":"https://pic.rtbcdn.ru/video/2026-04-22/27/34/27347f69b6110a26efc6aae22d1f894e.jpg","page_url":"https://rutube.ru/video/2a6080e9da64defa0c325a295cfc3637/","embed_url":"https://rutube.ru/play/embed/2a6080e9da64defa0c325a295cfc3637","origin":"Любовь и голуби"},{"id":"1eab57ff236f5cf5fcb2e32cfb11c115","title":"Любовь и голуби","original_title":"","year":0,"duration":6390,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Церковь \"Лоза\"","poster":"https://pic.rtbcdn.ru/video/36/36/36367006e953f4eb2eaa878d7b7afc56.jpg","page_url":"https://rutube.ru/video/1eab57ff236f5cf5fcb2e32cfb11c115/","embed_url":"https://rutube.ru/play/embed/1eab57ff236f5cf5fcb2e32cfb11c115","origin":"Любовь и голуби"},{"id":"58fe82c2fefe9e175b5b2075e90f9592","title":"Любовь и голуби. Владимир Гуркин. Радиоспектакль 1986год.","original_title":"","year":0,"duration":7172,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Радиотеатр Дома","poster":"https://pic.rtbcdn.ru/video/e7/36/e736f311d30c2fa933bfee6e82f830a2.jpg","page_url":"https://rutube.ru/video/58fe82c2fefe9e175b5b2075e90f9592/","embed_url":"https://rutube.ru/play/embed/58fe82c2fefe9e175b5b2075e90f9592","origin":"Любовь и голуби"},{"id":"8647d5dc1e3fda6368ac580538a30d5b","title":"ЛЮБОВЬ И ГОЛУБИ=2026","original_title":"","year":0,"duration":4616,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"МОЙ КАНАЛ","poster":"https://pic.rtbcdn.ru/video/2026-03-13/53/e9/53e9f85217e1c7b66ec3b165113754ba.jpg","page_url":"https://rutube.ru/video/8647d5dc1e3fda6368ac580538a30d5b/","embed_url":"https://rutube.ru/play/embed/8647d5dc1e3fda6368ac580538a30d5b","origin":"Любовь и голуби"},{"id":"d8379eca1404f28704ae2a08c5e43a74","title":"Люди Икс: Начало. Росомаха","original_title":"X-Men Origins: Wolverine","year":2009,"duration":6441,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/79/47/79471de8f4340f14a4d095eea0fb7b77.jpg","page_url":"https://rutube.ru/video/d8379eca1404f28704ae2a08c5e43a74/","embed_url":"https://rutube.ru/play/embed/d8379eca1404f28704ae2a08c5e43a74","origin":"Начало"},{"id":"845e5e13fc77aa8847d7f89899af1ca1","title":"Люди Икс: Начало. Росомаха","original_title":"","year":2009,"duration":6444,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-11-11/42/77/42770f9338df0b8b0fadc8a77cb43e4d.jpg","page_url":"https://rutube.ru/video/845e5e13fc77aa8847d7f89899af1ca1/","embed_url":"https://rutube.ru/play/embed/845e5e13fc77aa8847d7f89899af1ca1","origin":"Начало"},{"id":"63bd9ddb15147acea22ae2b68f6c680c","title":"Миссия: Красный","original_title":"Red One","year":2024,"duration":7475,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/2024-11-12/0d/af/0daf7adfe6bad5acd7f747aae0f45a55.jpg","page_url":"https://rutube.ru/video/63bd9ddb15147acea22ae2b68f6c680c/","embed_url":"https://rutube.ru/play/embed/63bd9ddb15147acea22ae2b68f6c680c","origin":"Операция Ы"},{"id":"8350999291556691af33ce7736ca989c","title":"МНОГО ИНТЕРЕСНОГО! РАЗНОЕ... Воронина Лайф❤️","original_title":"","year":0,"duration":5260,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Воронина Лайф","poster":"https://pic.rtbcdn.ru/video/2026-11-06/97/ec/97ec40c5c4e3d431e2fc0e8deb255424.jpg","page_url":"https://rutube.ru/video/8350999291556691af33ce7736ca989c/","embed_url":"https://rutube.ru/play/embed/8350999291556691af33ce7736ca989c","origin":"Воронины"},{"id":"84269be0c89fcaa525e9f4b5a878f5df","title":"Монстры на каникулах","original_title":"","year":2012,"duration":5491,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мультимейшин","poster":"https://pic.rtbcdn.ru/video/2025-07-14/90/74/9074c7b8106523cefb69fcf08f1603d2.jpg","page_url":"https://rutube.ru/video/84269be0c89fcaa525e9f4b5a878f5df/","embed_url":"https://rutube.ru/play/embed/84269be0c89fcaa525e9f4b5a878f5df","origin":"Отель Элеон"},{"id":"4eb84094d4af3073fc32631492f10c73","title":"Москва слезам не верит","original_title":"","year":1979,"duration":8898,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Uncharted Territory","poster":"https://pic.rtbcdn.ru/video/2025-05-07/7e/6a/7e6a30abfd835a95c35a49c12b170fb4.jpg","page_url":"https://rutube.ru/video/4eb84094d4af3073fc32631492f10c73/","embed_url":"https://rutube.ru/play/embed/4eb84094d4af3073fc32631492f10c73","origin":"Москва слезам не верит"},{"id":"993a315cc6dbb860b88d1b1171e85d3b","title":"Москва слезам не верит","original_title":"","year":1979,"duration":4895,"type":"movie","season":0,"episode":2,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/2026-01-19/3c/bc/3cbc2877e2fb4cc5e1ef8256e9a1c576.jpg","page_url":"https://rutube.ru/video/993a315cc6dbb860b88d1b1171e85d3b/","embed_url":"https://rutube.ru/play/embed/993a315cc6dbb860b88d1b1171e85d3b","origin":"Москва слезам не верит"},{"id":"d5cf927c22d30b4199a654079713a682","title":"Москва слезам не верит","original_title":"","year":0,"duration":8536,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мосфильм Тифлокомментарии","poster":"https://pic.rtbcdn.ru/video/96/15/96152749ade3182ff93054e1f18162a4.jpg","page_url":"https://rutube.ru/video/d5cf927c22d30b4199a654079713a682/","embed_url":"https://rutube.ru/play/embed/d5cf927c22d30b4199a654079713a682","origin":"Москва слезам не верит"},{"id":"f5582183f59349180df8e7f40e2d9700","title":"Москва слезам не верит","original_title":"","year":0,"duration":14583,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"КультПросвет","poster":"https://pic.rtbcdn.ru/video/2026-10-25/9c/db/9cdbd05d8b1453314d02e3bc789544d7.jpg","page_url":"https://rutube.ru/video/f5582183f59349180df8e7f40e2d9700/","embed_url":"https://rutube.ru/play/embed/f5582183f59349180df8e7f40e2d9700","origin":"Москва слезам не верит"},{"id":"8573bdb070834d0c5d517542a133222f","title":"Москва слезам не верит","original_title":"","year":1979,"duration":4887,"type":"movie","season":0,"episode":2,"compilation":false,"official":false,"author":"Ремонтный анализ","poster":"https://pic.rtbcdn.ru/video/2026-10-06/bb/e7/bbe7e587a6c3d75f5ff1c08fbd649351.jpg","page_url":"https://rutube.ru/video/8573bdb070834d0c5d517542a133222f/","embed_url":"https://rutube.ru/play/embed/8573bdb070834d0c5d517542a133222f","origin":"Москва слезам не верит"},{"id":"b42c04f9cb3a6eed94c14f4e248f5703","title":"МОСКВА СЛЕЗАМ НЕ ВЕРИТ ВСЕ СЕРИИ ПОДРЯД","original_title":"","year":0,"duration":3556,"type":"movie","season":0,"episode":2,"compilation":false,"official":false,"author":"channel49191279","poster":"https://pic.rtbcdn.ru/video/2024-11-25/39/66/3966e3d247dffd2be83814e1974be742.jpg","page_url":"https://rutube.ru/video/b42c04f9cb3a6eed94c14f4e248f5703/","embed_url":"https://rutube.ru/play/embed/b42c04f9cb3a6eed94c14f4e248f5703","origin":"Москва слезам не верит"},{"id":"58dd33fc12193c8ef3e8a4e3a22f65be","title":"Москва слезам не верит Год: Страна: СССР Жанр: мелодрама, комедия Режиссер: Владимир Меньшов","original_title":"","year":1979,"duration":8898,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Водяные авантюры","poster":"https://pic.rtbcdn.ru/video/2025-05-06/94/23/9423aa1616ce82a4e8806bc626c653bd.jpg","page_url":"https://rutube.ru/video/58dd33fc12193c8ef3e8a4e3a22f65be/","embed_url":"https://rutube.ru/play/embed/58dd33fc12193c8ef3e8a4e3a22f65be","origin":"Москва слезам не верит"},{"id":"9c2585100040e60a356406c57139792f","title":"МОСКВА СЛЕЗАМ НЕ ВЕРИТ СМОТРЕТЬ СЕРИАЛ В КАЧЕСТВЕ 1080","original_title":"","year":0,"duration":3556,"type":"movie","season":0,"episode":2,"compilation":false,"official":false,"author":"channel49225185","poster":"https://pic.rtbcdn.ru/video/2024-11-26/78/5c/785c770822289afedc0a4c639e14c76e.jpg","page_url":"https://rutube.ru/video/9c2585100040e60a356406c57139792f/","embed_url":"https://rutube.ru/play/embed/9c2585100040e60a356406c57139792f","origin":"Москва слезам не верит"},{"id":"57bc5afacae5955cde7c91ca87442db1","title":"Москва слезам не верит, , драма, реж Владимир Меньшов, г","original_title":"","year":1979,"duration":4011,"type":"movie","season":0,"episode":1,"compilation":false,"official":false,"author":"Уютная Сборка","poster":"https://pic.rtbcdn.ru/video/2026-09-21/58/6d/586de7afd6b2c91890be81baef71104f.jpg","page_url":"https://rutube.ru/video/57bc5afacae5955cde7c91ca87442db1/","embed_url":"https://rutube.ru/play/embed/57bc5afacae5955cde7c91ca87442db1","origin":"Москва слезам не верит"},{"id":"9b6b897c7efe6793519eccc777c53fb6","title":"Москва слезам не верит, , драма, реж Владимир Меньшов, г","original_title":"","year":1979,"duration":4887,"type":"movie","season":0,"episode":2,"compilation":false,"official":false,"author":"Ремонтная команда","poster":"https://pic.rtbcdn.ru/video/2026-10-07/ed/9d/ed9d1826131c4ed6b50451711367d117.jpg","page_url":"https://rutube.ru/video/9b6b897c7efe6793519eccc777c53fb6/","embed_url":"https://rutube.ru/play/embed/9b6b897c7efe6793519eccc777c53fb6","origin":"Москва слезам не верит"},{"id":"8c6be4a7b76b162723ef685f34e8326c","title":"Москва слезам не верит. Всё только начинается\" – премьера в кинотеатре","original_title":"","year":0,"duration":5039,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Непростая связь","poster":"https://pic.rtbcdn.ru/video/2025-09-03/90/0d/900d8473aa55aa171659d63a6816dc05.jpg","page_url":"https://rutube.ru/video/8c6be4a7b76b162723ef685f34e8326c/","embed_url":"https://rutube.ru/play/embed/8c6be4a7b76b162723ef685f34e8326c","origin":"Москва слезам не верит"},{"id":"a436364cc8a60829e5b7ab7c108e5529","title":"Мультфильм Удача","original_title":"Luck","year":2022,"duration":6326,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мультимейшин","poster":"https://pic.rtbcdn.ru/video/b2/ae/b2ae29999b56d616d9dee2a88dedbcd8.jpg","page_url":"https://rutube.ru/video/a436364cc8a60829e5b7ab7c108e5529/","embed_url":"https://rutube.ru/play/embed/a436364cc8a60829e5b7ab7c108e5529","origin":"Джентльмены удачи"},{"id":"1652cd924476f590ce6872387a23d868","title":"Назад в будущее","original_title":"Back to the Future","year":1985,"duration":6964,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/2025-07-08/4b/88/4b88b8cbd81adc973c9a4c36e71a85c3.jpg","page_url":"https://rutube.ru/video/1652cd924476f590ce6872387a23d868/","embed_url":"https://rutube.ru/play/embed/1652cd924476f590ce6872387a23d868","origin":"Начало"},{"id":"b50bdec402cc216d1f19fe3fff830dd6","title":"Начало","original_title":"Inception","year":2010,"duration":8888,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/36/3b/363b6350693a922b4895b2bcd43d3c06.jpg","page_url":"https://rutube.ru/video/b50bdec402cc216d1f19fe3fff830dd6/","embed_url":"https://rutube.ru/play/embed/b50bdec402cc216d1f19fe3fff830dd6","origin":"Начало"},{"id":"27c335dcbef386ff6adfd3fb392465c0","title":"Начало","original_title":"","year":2010,"duration":8888,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/8c/5a/8c5ab14dad5707a53427609405f28e18.jpg","page_url":"https://rutube.ru/video/27c335dcbef386ff6adfd3fb392465c0/","embed_url":"https://rutube.ru/play/embed/27c335dcbef386ff6adfd3fb392465c0","origin":"Начало"},{"id":"67ed74894dd6c24233391f97a0ddea09","title":"Начало","original_title":"","year":2010,"duration":8888,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"КИНОЧИЛЛ — фильмы и сериалы","poster":"https://pic.rtbcdn.ru/video/2026-01-04/e2/23/e22306b39272dc619472d3cf687404c7.jpg","page_url":"https://rutube.ru/video/67ed74894dd6c24233391f97a0ddea09/","embed_url":"https://rutube.ru/play/embed/67ed74894dd6c24233391f97a0ddea09","origin":"Начало"},{"id":"05493f15f7393c99dbdeee2745219e97","title":"Начало","original_title":"","year":0,"duration":5169,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Киностудия Ленфильм","poster":"https://pic.rtbcdn.ru/video/53/2d/532db42ef21543f9b3ec1f9426ec0128.jpg","page_url":"https://rutube.ru/video/05493f15f7393c99dbdeee2745219e97/","embed_url":"https://rutube.ru/play/embed/05493f15f7393c99dbdeee2745219e97","origin":"Начало"},{"id":"22069d5218190b46db29c5c9b71319ec","title":"Начало","original_title":"","year":2010,"duration":8888,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ясный Медведь","poster":"https://pic.rtbcdn.ru/video/8c/5a/8c5ab14dad5707a53427609405f28e18.jpg","page_url":"https://rutube.ru/video/22069d5218190b46db29c5c9b71319ec/","embed_url":"https://rutube.ru/play/embed/22069d5218190b46db29c5c9b71319ec","origin":"Начало"},{"id":"cf6d508deadb01d4a4ebd513a1c019dd","title":"Начало","original_title":"Inception","year":2010,"duration":8888,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ВИДЕОКАССЕТА","poster":"https://pic.rtbcdn.ru/video/2025-01-08/48/25/4825b1008b4266b9b16583327791cb69.jpg","page_url":"https://rutube.ru/video/cf6d508deadb01d4a4ebd513a1c019dd/","embed_url":"https://rutube.ru/play/embed/cf6d508deadb01d4a4ebd513a1c019dd","origin":"Начало"},{"id":"e58eb157799bca1872575ec5d3df8f66","title":"Начало","original_title":"","year":2010,"duration":8888,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ПРАЙМ-ТАЙМ","poster":"https://pic.rtbcdn.ru/video/9f/38/9f38e893dbbc2578495319004bdfee75.jpg","page_url":"https://rutube.ru/video/e58eb157799bca1872575ec5d3df8f66/","embed_url":"https://rutube.ru/play/embed/e58eb157799bca1872575ec5d3df8f66","origin":"Начало"},{"id":"d9eb86d827e81b4c915f366dfe1b446c","title":"Начало","original_title":"","year":2010,"duration":8888,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ТВОЙ КИНОТЕАТР | MOVIE TIME CINEMA","poster":"https://pic.rtbcdn.ru/video/2024-10-30/56/53/565343b715b5e2a7401fc8623a60f408.jpg","page_url":"https://rutube.ru/video/d9eb86d827e81b4c915f366dfe1b446c/","embed_url":"https://rutube.ru/play/embed/d9eb86d827e81b4c915f366dfe1b446c","origin":"Начало"},{"id":"49ceadeb6bedfd333cf34dc3285bb82b","title":"Начало времен","original_title":"Year One","year":2009,"duration":5813,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотреть онлайн","poster":"https://pic.rtbcdn.ru/video/2025-09-01/05/cb/05cb5a0ea4ca96c7332f903d90eb7aa2.jpg","page_url":"https://rutube.ru/video/49ceadeb6bedfd333cf34dc3285bb82b/","embed_url":"https://rutube.ru/play/embed/49ceadeb6bedfd333cf34dc3285bb82b","origin":"Начало"},{"id":"ebdf4f9151edd95a06265c5733c2b20f","title":"Начало времён","original_title":"","year":2009,"duration":5813,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-31/62/68/626819e493edb1c6321b6b478ec12b4c.jpg","page_url":"https://rutube.ru/video/ebdf4f9151edd95a06265c5733c2b20f/","embed_url":"https://rutube.ru/play/embed/ebdf4f9151edd95a06265c5733c2b20f","origin":"Начало"},{"id":"79d5c99cdbbda9367483d5c93b0250ce","title":"НАЧАЛО\" - Невыдуманная история. 1- .","original_title":"","year":0,"duration":11687,"type":"movie","season":0,"episode":5,"compilation":true,"official":false,"author":"Мастерство и Талант","poster":"https://pic.rtbcdn.ru/video/8a/5b/8a5bdec9a00418d6bef8c92bc068f8c0.jpg","page_url":"https://rutube.ru/video/79d5c99cdbbda9367483d5c93b0250ce/","embed_url":"https://rutube.ru/play/embed/79d5c99cdbbda9367483d5c93b0250ce","origin":"Начало"},{"id":"d3d389aee72290d0a1a714cb9c96d8c2","title":"НАЧАЛО\" - Невыдуманная история. 6- .","original_title":"","year":0,"duration":11872,"type":"movie","season":0,"episode":10,"compilation":true,"official":false,"author":"Тайна эзотерической души","poster":"https://pic.rtbcdn.ru/video/6d/36/6d36e77b1cedd7352d289c1e588e0e67.jpg","page_url":"https://rutube.ru/video/d3d389aee72290d0a1a714cb9c96d8c2/","embed_url":"https://rutube.ru/play/embed/d3d389aee72290d0a1a714cb9c96d8c2","origin":"Начало"},{"id":"8f229c21a41bdcf88650a01f3b93edb6","title":"Не могу сказать прощай","original_title":"","year":1982,"duration":5140,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киностудия Горького","poster":"https://pic.rtbcdn.ru/video/2025-01-16/bf/d0/bfd09b3c00e727708c1343f602f05a44.jpg","page_url":"https://rutube.ru/video/8f229c21a41bdcf88650a01f3b93edb6/","embed_url":"https://rutube.ru/play/embed/8f229c21a41bdcf88650a01f3b93edb6","origin":"Москва слезам не верит"},{"id":"6b3e5f4ac58c142d8ecaacbce0f10e56","title":"Не может быть","original_title":"","year":1975,"duration":5499,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/3b/97/3b97ff75acbfa0b14e98b9ed1306b962.jpg","page_url":"https://rutube.ru/video/6b3e5f4ac58c142d8ecaacbce0f10e56/","embed_url":"https://rutube.ru/play/embed/6b3e5f4ac58c142d8ecaacbce0f10e56","origin":"Москва слезам не верит"},{"id":"3469e3e8df1f7fe1a7422017607e7a3e","title":"Не смотрите наверх","original_title":"Don't Look Up","year":2021,"duration":8493,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/82/a5/82a523f17ad935cf7eb4f90990d97eaa.jpg","page_url":"https://rutube.ru/video/3469e3e8df1f7fe1a7422017607e7a3e/","embed_url":"https://rutube.ru/play/embed/3469e3e8df1f7fe1a7422017607e7a3e","origin":"Москва слезам не верит"},{"id":"5ee29127f8d7cc4770b8523c2af259bf","title":"НЕВЕРОЯТНАЯ КОМЕДИЯ ВЫСШЕГО КЛАССА! Бесподобный смешной фильм! 🎥 Сериал \"Сваты\" Лучшие Фильмы HD","original_title":"","year":0,"duration":8557,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные решения","poster":"https://pic.rtbcdn.ru/video/2026-10-08/48/24/4824aee74f73a161b1a26f9634d43283.jpg","page_url":"https://rutube.ru/video/5ee29127f8d7cc4770b8523c2af259bf/","embed_url":"https://rutube.ru/play/embed/5ee29127f8d7cc4770b8523c2af259bf","origin":"Сваты"},{"id":"45983c3b3524c43676013f5cbeebccc8","title":"Неожиданный \"Служебный роман","original_title":"","year":0,"duration":3018,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киновидеообъединение \"Крупный план\"","poster":"https://pic.rtbcdn.ru/video/2025-03-05/e5/52/e552eb1b3c19a86537cf32f58252dcd2.jpg","page_url":"https://rutube.ru/video/45983c3b3524c43676013f5cbeebccc8/","embed_url":"https://rutube.ru/play/embed/45983c3b3524c43676013f5cbeebccc8","origin":"Служебный роман"},{"id":"c626c1df7a57e6cb23d6ba99d7624d9e","title":"Неожиданный служебный роман\" - фильм о съемках и истории создания к/ф","original_title":"","year":0,"duration":3018,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Вячеслав Захарчук","poster":"https://pic.rtbcdn.ru/video/61/18/6118da83609951141bb22e90f152c2d0.jpg","page_url":"https://rutube.ru/video/c626c1df7a57e6cb23d6ba99d7624d9e/","embed_url":"https://rutube.ru/play/embed/c626c1df7a57e6cb23d6ba99d7624d9e","origin":"Служебный роман"},{"id":"fd962c47348c947b12339608b16e7e98","title":"НОВАЯ КАВКАЗСКАЯ ПЛЕННИЦА","original_title":"","year":2019,"duration":5435,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мир Прошивки","poster":"https://pic.rtbcdn.ru/video/2026-12-11/cf/0b/cf0b0c62a3aacad0ed7c44d7af10ec2c.jpg","page_url":"https://rutube.ru/video/fd962c47348c947b12339608b16e7e98/","embed_url":"https://rutube.ru/play/embed/fd962c47348c947b12339608b16e7e98","origin":"Кавказская пленница"},{"id":"2037e459745d59dad57a9d9bcd6d376d","title":"Новогодние Сваты","original_title":"","year":0,"duration":5771,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смелые решения","poster":"https://pic.rtbcdn.ru/video/51/7e/517eaf7cafdb633e3ef2976e81358d4c.jpg","page_url":"https://rutube.ru/video/2037e459745d59dad57a9d9bcd6d376d/","embed_url":"https://rutube.ru/play/embed/2037e459745d59dad57a9d9bcd6d376d","origin":"Сваты"},{"id":"b4da2af1fe2933d8359f8a845c6f1f04","title":"Он станет вашим любимым фильмом! Актёры в главной роли настоящие таланты! СВАТЫ - ГЕРОИ ПРИКЛЮЧЕНИЙ","original_title":"","year":0,"duration":17889,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Кулинарные находки от Людмилы","poster":"https://pic.rtbcdn.ru/video/0c/36/0c363eeef113ff197afeb53308f70e59.jpg","page_url":"https://rutube.ru/video/b4da2af1fe2933d8359f8a845c6f1f04/","embed_url":"https://rutube.ru/play/embed/b4da2af1fe2933d8359f8a845c6f1f04","origin":"Сваты"},{"id":"ea34f921b9024a8ca20dbcda32510f0f","title":"Операция","original_title":"","year":1996,"duration":6593,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные знания","poster":"https://pic.rtbcdn.ru/video/2026-10-07/18/c9/18c97ad485027c4be3cc9849b687f7e8.jpg","page_url":"https://rutube.ru/video/ea34f921b9024a8ca20dbcda32510f0f/","embed_url":"https://rutube.ru/play/embed/ea34f921b9024a8ca20dbcda32510f0f","origin":"Операция Ы"},{"id":"bab8a8f16fe0db7f1b8c89c1842e9e81","title":"Операция","original_title":"","year":2023,"duration":6755,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-09/17/d0/17d0f6fa907d1c958f1118f19c2c372b.jpg","page_url":"https://rutube.ru/video/bab8a8f16fe0db7f1b8c89c1842e9e81/","embed_url":"https://rutube.ru/play/embed/bab8a8f16fe0db7f1b8c89c1842e9e81","origin":"Операция Ы"},{"id":"88eb081e7ea9cd43c93c5915d3e7d736","title":"Операция","original_title":"Valkyrie","year":2008,"duration":7221,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/75/dc/75dc5af3df0f26272bec3e6a20a09796.jpg","page_url":"https://rutube.ru/video/88eb081e7ea9cd43c93c5915d3e7d736/","embed_url":"https://rutube.ru/play/embed/88eb081e7ea9cd43c93c5915d3e7d736","origin":"Операция Ы"},{"id":"ae79c0271f5bc65e61fa3167c5ee009f","title":"Операция \"Дезертир\".","original_title":"","year":0,"duration":3033,"type":"movie","season":0,"episode":1,"compilation":false,"official":true,"author":"НТВ","poster":"https://pic.rtbcdn.ru/video/2026-05-13/a9/38/a9389ead1119bd2a205150fdd30647e9.jpg","page_url":"https://rutube.ru/video/ae79c0271f5bc65e61fa3167c5ee009f/","embed_url":"https://rutube.ru/play/embed/ae79c0271f5bc65e61fa3167c5ee009f","origin":"Операция Ы"},{"id":"bc724f1dc20d50f689da89fb2156eded","title":"Операция \"Мёртвый снег\" 2","original_title":"","year":2014,"duration":6041,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-11-20/8f/f3/8ff34154f455b6cb76421d6ddea1c001.jpg","page_url":"https://rutube.ru/video/bc724f1dc20d50f689da89fb2156eded/","embed_url":"https://rutube.ru/play/embed/bc724f1dc20d50f689da89fb2156eded","origin":"Операция Ы"},{"id":"fcb693c38528938caa3b70101b7c58bf","title":"Операция \"Ы\" и другие приключения Шурика","original_title":"","year":1965,"duration":5743,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/ff/bd/ffbd828e5fe5e3c6a1349ed3110c2c8c.jpg","page_url":"https://rutube.ru/video/fcb693c38528938caa3b70101b7c58bf/","embed_url":"https://rutube.ru/play/embed/fcb693c38528938caa3b70101b7c58bf","origin":"Операция Ы"},{"id":"c18ed13dc35cbbb290683ec4b97b217d","title":"Операция \"Ы\" и другие приключения Шурика","original_title":"","year":0,"duration":5439,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мосфильм Тифлокомментарии","poster":"https://pic.rtbcdn.ru/video/fc/f5/fcf51ff6916328be2449ff90d4f60b6b.jpg","page_url":"https://rutube.ru/video/c18ed13dc35cbbb290683ec4b97b217d/","embed_url":"https://rutube.ru/play/embed/c18ed13dc35cbbb290683ec4b97b217d","origin":"Операция Ы"},{"id":"815886a6c23658142c6b19b9a57189e0","title":"Операция \"Ы\" и другие приключения Шурика","original_title":"","year":1965,"duration":5564,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные преображения","poster":"https://pic.rtbcdn.ru/video/2026-11-03/c2/0c/c20cc4a691a74704a0a41fbd7c56311d.jpg","page_url":"https://rutube.ru/video/815886a6c23658142c6b19b9a57189e0/","embed_url":"https://rutube.ru/play/embed/815886a6c23658142c6b19b9a57189e0","origin":"Операция Ы"},{"id":"38aa4892b9a5e24e639790f31475980b","title":"Операция Ы","original_title":"","year":0,"duration":5674,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мелочи для дома: мини-структуры","poster":"https://pic.rtbcdn.ru/video/2025-03-09/6b/21/6b21d62a10a91a3bbd4f3f5dcc7d727d.jpg","page_url":"https://rutube.ru/video/38aa4892b9a5e24e639790f31475980b/","embed_url":"https://rutube.ru/play/embed/38aa4892b9a5e24e639790f31475980b","origin":"Операция Ы"},{"id":"a5c3e7a232182f4c114bddbe777a7eea","title":"Освобождение. Фильм 1-й. Огненная дуга","original_title":"","year":1968,"duration":5508,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/2026-05-06/f8/48/f8483da9908d1c9362bebe9fdee8da7a.jpg","page_url":"https://rutube.ru/video/a5c3e7a232182f4c114bddbe777a7eea/","embed_url":"https://rutube.ru/play/embed/a5c3e7a232182f4c114bddbe777a7eea","origin":"Операция Ы"},{"id":"7979f128783c43c9407664027f4a7600","title":"ОЧЕНЬ СМЕШНАЯ КОМЕДИЯ в своё время взорвала интернет! \"Сваты 6\" Сериалы, Фильмы","original_title":"","year":0,"duration":8955,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовая профессионал","poster":"https://pic.rtbcdn.ru/video/2026-10-07/5a/77/5a77dfabbc462c9e3b34cd0f48b59b4b.jpg","page_url":"https://rutube.ru/video/7979f128783c43c9407664027f4a7600/","embed_url":"https://rutube.ru/play/embed/7979f128783c43c9407664027f4a7600","origin":"Сваты"},{"id":"017b99a09056f87390d4c8fc9136ca0a","title":"Племянница","original_title":"","year":1974,"duration":4810,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-11-10/e3/9a/e39a7d6be0d820fa883defa1d867ed4d.jpg","page_url":"https://rutube.ru/video/017b99a09056f87390d4c8fc9136ca0a/","embed_url":"https://rutube.ru/play/embed/017b99a09056f87390d4c8fc9136ca0a","origin":"Кавказская пленница"},{"id":"5685f8a8296d261c9fd937e9f9e5bca2","title":"ПРАЗДНИЧНАЯ ПРОГРАММА","original_title":"","year":0,"duration":4468,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ловозерский ЦРДК","poster":"https://pic.rtbcdn.ru/video/2025-03-15/84/ba/84ba1b80e428de2fc4290f564fc807a7.jpg","page_url":"https://rutube.ru/video/5685f8a8296d261c9fd937e9f9e5bca2/","embed_url":"https://rutube.ru/play/embed/5685f8a8296d261c9fd937e9f9e5bca2","origin":"Любовь и голуби"},{"id":"93b49927008657dcc63eb60b96b24d93","title":"продолжение сваты сезон 7 все серии","original_title":"","year":0,"duration":14036,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Stories of the Ancient Era","poster":"https://pic.rtbcdn.ru/video/2026-09-08/f6/46/f646ba43bf327ae16fcd9ebe1ee24982.jpg","page_url":"https://rutube.ru/video/93b49927008657dcc63eb60b96b24d93/","embed_url":"https://rutube.ru/play/embed/93b49927008657dcc63eb60b96b24d93","origin":"Сваты"},{"id":"91ae7724c02efe21442a97602a5f3a02","title":"Роман с камнем","original_title":"Romancing the Stone","year":1984,"duration":6346,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/0e/24/0e24e3ebb01ddc1c89d67ca6d5e31d94.jpg","page_url":"https://rutube.ru/video/91ae7724c02efe21442a97602a5f3a02/","embed_url":"https://rutube.ru/play/embed/91ae7724c02efe21442a97602a5f3a02","origin":"Служебный роман"},{"id":"dd65280ef351d0702216af1285878000","title":"Роман с камнем","original_title":"","year":1984,"duration":6348,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотреть онлайн","poster":"https://pic.rtbcdn.ru/video/2024-10-21/b6/09/b6094dfdbe898e409df54f25bb088e9d.jpg","page_url":"https://rutube.ru/video/dd65280ef351d0702216af1285878000/","embed_url":"https://rutube.ru/play/embed/dd65280ef351d0702216af1285878000","origin":"Служебный роман"},{"id":"729b5f6f1bf6bb20ce234eeac753d7cd","title":"Самая обаятельная и привлекательная","original_title":"","year":1985,"duration":5030,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/15/76/1576aa6d3ab9c63c6f9cdd88d5c939fe.jpg","page_url":"https://rutube.ru/video/729b5f6f1bf6bb20ce234eeac753d7cd/","embed_url":"https://rutube.ru/play/embed/729b5f6f1bf6bb20ce234eeac753d7cd","origin":"Служебный роман"},{"id":"b893ac1d6e58ec3c3ce1640d3cc5df7d","title":"Сваты 1 сезон","original_title":"","year":0,"duration":4167,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Эфирна","poster":"https://pic.rtbcdn.ru/video/2026-06-16/05/ef/05ef173b57fdd38fc9614335bedacf6a.jpg","page_url":"https://rutube.ru/video/b893ac1d6e58ec3c3ce1640d3cc5df7d/","embed_url":"https://rutube.ru/play/embed/b893ac1d6e58ec3c3ce1640d3cc5df7d","origin":"Сваты"},{"id":"617b9d9daa86c30b6478e92b9038262b","title":"Сваты 3","original_title":"","year":0,"duration":3007,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Домашний механик","poster":"https://pic.rtbcdn.ru/video/2026-10-08/14/73/147336dd6c846b43ac591224b3f4005a.jpg","page_url":"https://rutube.ru/video/617b9d9daa86c30b6478e92b9038262b/","embed_url":"https://rutube.ru/play/embed/617b9d9daa86c30b6478e92b9038262b","origin":"Сваты"},{"id":"68f593ae1b24e3cbad65cc985c63c8a8","title":"Сваты 4","original_title":"","year":0,"duration":3175,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мастер-техник по ремонту бытовой электроники","poster":"https://pic.rtbcdn.ru/video/2026-10-07/5e/8f/5e8f8405e66c218b43fa38a5ebc59a02.jpg","page_url":"https://rutube.ru/video/68f593ae1b24e3cbad65cc985c63c8a8/","embed_url":"https://rutube.ru/play/embed/68f593ae1b24e3cbad65cc985c63c8a8","origin":"Сваты"},{"id":"7b1295147f951cde9d685f136b312b47","title":"Сваты 4","original_title":"","year":0,"duration":3184,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовая энтузиастка","poster":"https://pic.rtbcdn.ru/video/2026-10-07/60/1e/601e5a5f693ae318dec0d6ad6a0ffea2.jpg","page_url":"https://rutube.ru/video/7b1295147f951cde9d685f136b312b47/","embed_url":"https://rutube.ru/play/embed/7b1295147f951cde9d685f136b312b47","origin":"Сваты"},{"id":"a72d56fb2e550a01459bec9c17056940","title":"Сваты 4","original_title":"","year":0,"duration":3018,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтный лабиринт","poster":"https://pic.rtbcdn.ru/video/2026-10-07/36/d2/36d28a77bde543678d14fe715dd2c532.jpg","page_url":"https://rutube.ru/video/a72d56fb2e550a01459bec9c17056940/","embed_url":"https://rutube.ru/play/embed/a72d56fb2e550a01459bec9c17056940","origin":"Сваты"},{"id":"72cb948bcbb878a5b304e371c224f413","title":"Сваты 5","original_title":"","year":0,"duration":3114,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные герои-умельницы","poster":"https://pic.rtbcdn.ru/video/2026-12-04/02/f3/02f330aeacca822bafcc56c552bce61c.jpg","page_url":"https://rutube.ru/video/72cb948bcbb878a5b304e371c224f413/","embed_url":"https://rutube.ru/play/embed/72cb948bcbb878a5b304e371c224f413","origin":"Сваты"},{"id":"ffeab714360348e707d2887a957ee52c","title":"Сваты 5","original_title":"","year":0,"duration":3151,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтный агент","poster":"https://pic.rtbcdn.ru/video/2026-10-07/26/6d/266da5b00f7fc15cfeaf3e2bcc421ad9.jpg","page_url":"https://rutube.ru/video/ffeab714360348e707d2887a957ee52c/","embed_url":"https://rutube.ru/play/embed/ffeab714360348e707d2887a957ee52c","origin":"Сваты"},{"id":"fe648be448120f01aab727d4ff19c3db","title":"Сваты 5","original_title":"","year":0,"duration":3010,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтный концерт","poster":"https://pic.rtbcdn.ru/video/2026-10-07/7a/39/7a39675cc19c977a0e32e893a9ff87da.jpg","page_url":"https://rutube.ru/video/fe648be448120f01aab727d4ff19c3db/","embed_url":"https://rutube.ru/play/embed/fe648be448120f01aab727d4ff19c3db","origin":"Сваты"},{"id":"00c091a6173bc20923a21eca49d0b72b","title":"Сваты 5","original_title":"","year":0,"duration":3124,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтный анализ","poster":"https://pic.rtbcdn.ru/video/2026-10-07/af/6b/af6b87bd9c55c8d5805fa105553055c8.jpg","page_url":"https://rutube.ru/video/00c091a6173bc20923a21eca49d0b72b/","embed_url":"https://rutube.ru/play/embed/00c091a6173bc20923a21eca49d0b72b","origin":"Сваты"},{"id":"888a730e590d35d8bb3906aa9c051ead","title":"Сваты 5","original_title":"","year":0,"duration":3129,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Технический фольклор","poster":"https://pic.rtbcdn.ru/video/2026-10-08/45/26/4526e34bb5450ab1294a5096e599dbc4.jpg","page_url":"https://rutube.ru/video/888a730e590d35d8bb3906aa9c051ead/","embed_url":"https://rutube.ru/play/embed/888a730e590d35d8bb3906aa9c051ead","origin":"Сваты"},{"id":"18080c1f4e5c94b741261e179d65a536","title":"Сваты 5","original_title":"","year":0,"duration":3138,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные костюмы","poster":"https://pic.rtbcdn.ru/video/2026-11-03/ce/04/ce047cb7f3be9481fa5b73982967469a.jpg","page_url":"https://rutube.ru/video/18080c1f4e5c94b741261e179d65a536/","embed_url":"https://rutube.ru/play/embed/18080c1f4e5c94b741261e179d65a536","origin":"Сваты"},{"id":"d58f5fad05f1c36764ca7c4207b6ee87","title":"Сваты 5","original_title":"","year":0,"duration":3130,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовая техника - ремонт с умом","poster":"https://pic.rtbcdn.ru/video/2026-10-07/c6/eb/c6ebf9a92fa23422547c44b02583e848.jpg","page_url":"https://rutube.ru/video/d58f5fad05f1c36764ca7c4207b6ee87/","embed_url":"https://rutube.ru/play/embed/d58f5fad05f1c36764ca7c4207b6ee87","origin":"Сваты"},{"id":"dda500125e68c795267c1e87e8605c30","title":"Сваты 6","original_title":"","year":0,"duration":3142,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Быстрый ремонт","poster":"https://pic.rtbcdn.ru/video/2026-10-07/b0/33/b0334c5379a8faadfbe56f2b25736e0b.jpg","page_url":"https://rutube.ru/video/dda500125e68c795267c1e87e8605c30/","embed_url":"https://rutube.ru/play/embed/dda500125e68c795267c1e87e8605c30","origin":"Сваты"},{"id":"19b1e4567561621a70e47ef596e6dcda","title":"Сваты 6","original_title":"","year":0,"duration":3530,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные чудеса","poster":"https://pic.rtbcdn.ru/video/2026-10-06/cc/56/cc56cc17f963766ce3e335de9ba0a76b.jpg","page_url":"https://rutube.ru/video/19b1e4567561621a70e47ef596e6dcda/","embed_url":"https://rutube.ru/play/embed/19b1e4567561621a70e47ef596e6dcda","origin":"Сваты"},{"id":"b7b5b24ee96826c9efdf11c021b51c83","title":"Сваты 6","original_title":"","year":0,"duration":3146,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Домашняя ремонтная работа","poster":"https://pic.rtbcdn.ru/video/2026-10-06/f0/05/f005e37779befade5f7d0567f422b953.jpg","page_url":"https://rutube.ru/video/b7b5b24ee96826c9efdf11c021b51c83/","embed_url":"https://rutube.ru/play/embed/b7b5b24ee96826c9efdf11c021b51c83","origin":"Сваты"},{"id":"94b7248194ca0bea62eebd2fd2a80cbf","title":"Сваты 6","original_title":"","year":0,"duration":3147,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Специалисты по ремонту","poster":"https://pic.rtbcdn.ru/video/2026-10-07/5f/fc/5ffc79f939118d5eaa078886c117fb75.jpg","page_url":"https://rutube.ru/video/94b7248194ca0bea62eebd2fd2a80cbf/","embed_url":"https://rutube.ru/play/embed/94b7248194ca0bea62eebd2fd2a80cbf","origin":"Сваты"},{"id":"16375595aa31563320c294ac044b6131","title":"Сваты Опять За Своё! Иван Будько И Митяй Устроили Такое, Что Валюха Не Простит","original_title":"","year":0,"duration":8609,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные самураи","poster":"https://pic.rtbcdn.ru/video/2026-10-10/43/1a/431a665b9cba48dff9c3f3446c0c71a8.jpg","page_url":"https://rutube.ru/video/16375595aa31563320c294ac044b6131/","embed_url":"https://rutube.ru/play/embed/16375595aa31563320c294ac044b6131","origin":"Сваты"},{"id":"476940a5a846ad0e0f6d709ff05aeb86","title":"Сваты\" — сериал, который смотрят снова и снова! Лучшая семейная комедия","original_title":"","year":0,"duration":8720,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Умная Симка","poster":"https://pic.rtbcdn.ru/video/2026-07-04/d3/22/d32264ae9040d0b55e1b58c74a7bf0b0.jpg","page_url":"https://rutube.ru/video/476940a5a846ad0e0f6d709ff05aeb86/","embed_url":"https://rutube.ru/play/embed/476940a5a846ad0e0f6d709ff05aeb86","origin":"Сваты"},{"id":"c33377218ac48becc6cb81188c41ac0a","title":"Сериал \"Сваты\" 2","original_title":"","year":0,"duration":3419,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные ария","poster":"https://pic.rtbcdn.ru/video/2026-10-06/36/82/36824071857710b0b22b5dc5f7effd4f.jpg","page_url":"https://rutube.ru/video/c33377218ac48becc6cb81188c41ac0a/","embed_url":"https://rutube.ru/play/embed/c33377218ac48becc6cb81188c41ac0a","origin":"Сваты"},{"id":"9874e8b958cf1e55da7ac945b41b801b","title":"Сериал \"Сваты\" 2","original_title":"","year":0,"duration":3436,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мастер бытовых умений","poster":"https://pic.rtbcdn.ru/video/2026-10-09/62/7d/627daf1a1be1853d47d571e4c83c1973.jpg","page_url":"https://rutube.ru/video/9874e8b958cf1e55da7ac945b41b801b/","embed_url":"https://rutube.ru/play/embed/9874e8b958cf1e55da7ac945b41b801b","origin":"Сваты"},{"id":"e6505d274e81583fb59a4190515397ab","title":"Сериал Сваты 4","original_title":"","year":0,"duration":3162,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Профессиональные ремонтники","poster":"https://pic.rtbcdn.ru/video/2026-10-06/b0/13/b013f04e35324081d0a8aac3674f7a3f.jpg","page_url":"https://rutube.ru/video/e6505d274e81583fb59a4190515397ab/","embed_url":"https://rutube.ru/play/embed/e6505d274e81583fb59a4190515397ab","origin":"Сваты"},{"id":"9b8a20607f7a35bde58aaf51fd9d8348","title":"Служебный роман","original_title":"","year":1977,"duration":5040,"type":"movie","season":0,"episode":1,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/96/95/96959752e2a8bb42ce5155db9bed5f1c.jpg","page_url":"https://rutube.ru/video/9b8a20607f7a35bde58aaf51fd9d8348/","embed_url":"https://rutube.ru/play/embed/9b8a20607f7a35bde58aaf51fd9d8348","origin":"Служебный роман"},{"id":"45fd0c7752add6e3cad61521a8869dac","title":"Служебный роман","original_title":"","year":1977,"duration":4020,"type":"movie","season":0,"episode":2,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/76/d6/76d62cae5ce68e0fd7e1b038dd9f1fd7.jpg","page_url":"https://rutube.ru/video/45fd0c7752add6e3cad61521a8869dac/","embed_url":"https://rutube.ru/play/embed/45fd0c7752add6e3cad61521a8869dac","origin":"Служебный роман"},{"id":"87ae7337d8fe09f7d9fb3b55b796ba0c","title":"Служебный роман","original_title":"","year":0,"duration":9019,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мосфильм Тифлокомментарии","poster":"https://pic.rtbcdn.ru/video/e4/38/e43809031f4ea9b6c14555b029dfbf10.jpg","page_url":"https://rutube.ru/video/87ae7337d8fe09f7d9fb3b55b796ba0c/","embed_url":"https://rutube.ru/play/embed/87ae7337d8fe09f7d9fb3b55b796ba0c","origin":"Служебный роман"},{"id":"50541832b3031cfc4d2d96fc37758257","title":"Служебный роман - Наше время","original_title":"","year":0,"duration":5239,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мистические леса","poster":"https://pic.rtbcdn.ru/video/92/3e/923eb207f897ca66f2b749769d48f366.jpg","page_url":"https://rutube.ru/video/50541832b3031cfc4d2d96fc37758257/","embed_url":"https://rutube.ru/play/embed/50541832b3031cfc4d2d96fc37758257","origin":"Служебный роман"},{"id":"13277c238de059a1b10f7a070b04ba32","title":"Служебный роман год","original_title":"","year":1977,"duration":5230,"type":"movie","season":0,"episode":1,"compilation":false,"official":false,"author":"Домашний гениус","poster":"https://pic.rtbcdn.ru/video/2026-10-08/6f/85/6f85a0d5ae28a1ce2332e66ce5f5bd2d.jpg","page_url":"https://rutube.ru/video/13277c238de059a1b10f7a070b04ba32/","embed_url":"https://rutube.ru/play/embed/13277c238de059a1b10f7a070b04ba32","origin":"Служебный роман"},{"id":"d776bb08dc92b82dfed4539af972d343","title":"Служебный роман\" - лицемерный и мерзкий фильм?","original_title":"","year":0,"duration":6424,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Дмитрий Пучков","poster":"https://pic.rtbcdn.ru/video/00/a7/00a7822e43492cb178399d775500cc3d.jpg","page_url":"https://rutube.ru/video/d776bb08dc92b82dfed4539af972d343/","embed_url":"https://rutube.ru/play/embed/d776bb08dc92b82dfed4539af972d343","origin":"Служебный роман"},{"id":"dc1776a5fb2590dfdd697280667f4d79","title":"СМЕШНАЯ ДОМАШНЯЯ КОМЕДИЯ! \"Лето у Сватов\" КОМЕДИИ, НОВИНКИ КИНО","original_title":"","year":0,"duration":8690,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Пироги с грабом и болгарским перцем","poster":"https://pic.rtbcdn.ru/video/ff/60/ff607bdbd2345739fc263cfba205eb47.jpg","page_url":"https://rutube.ru/video/dc1776a5fb2590dfdd697280667f4d79/","embed_url":"https://rutube.ru/play/embed/dc1776a5fb2590dfdd697280667f4d79","origin":"Сваты"},{"id":"a9face27d5ce5afb57efd2dbfaa03a13","title":"Смешная комедия до слёз! \"Сваты 4\" Русские фильмы HD","original_title":"","year":0,"duration":8890,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовой специалист","poster":"https://pic.rtbcdn.ru/video/2026-10-07/c9/fa/c9faa9ac52046ce0f473f43e79c71cac.jpg","page_url":"https://rutube.ru/video/a9face27d5ce5afb57efd2dbfaa03a13/","embed_url":"https://rutube.ru/play/embed/a9face27d5ce5afb57efd2dbfaa03a13","origin":"Сваты"},{"id":"0eac1ea14590cf5ed75b4f493fdbb184","title":"СМЕШНАЯ НОВОГОДНЯЯ КОМЕДИЯ: Отличный фильм","original_title":"","year":0,"duration":6323,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Технический мастерша","poster":"https://pic.rtbcdn.ru/video/2026-10-07/3f/77/3f77452452a4dac709f776aedcabf2ca.jpg","page_url":"https://rutube.ru/video/0eac1ea14590cf5ed75b4f493fdbb184/","embed_url":"https://rutube.ru/play/embed/0eac1ea14590cf5ed75b4f493fdbb184","origin":"Сваты"},{"id":"eeef5e15618da12dfa093a6a9ed15d0d","title":"Темный рыцарь","original_title":"The Dark Knight","year":2008,"duration":9132,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/1a/99/1a9953fefa5c722099499648fb29bf70.jpg","page_url":"https://rutube.ru/video/eeef5e15618da12dfa093a6a9ed15d0d/","embed_url":"https://rutube.ru/play/embed/eeef5e15618da12dfa093a6a9ed15d0d","origin":"Начало"},{"id":"74fb252e6f3a0e6eaedb0909dc6eaf29","title":"Тёмный рыцарь","original_title":"","year":2008,"duration":9133,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/9b/fa/9bfab28a0bd98c7c6cccbff5d46f40de.jpg","page_url":"https://rutube.ru/video/74fb252e6f3a0e6eaedb0909dc6eaf29/","embed_url":"https://rutube.ru/play/embed/74fb252e6f3a0e6eaedb0909dc6eaf29","origin":"Начало"},{"id":"fcb89a6c65332f3d89dec5a55637d3e0","title":"ТОР 4 ОБЗОР - ЛЮБОВЬ И ГОЛУБИ","original_title":"","year":0,"duration":3126,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Nikilangelo","poster":"https://pic.rtbcdn.ru/video/db/66/db66ec8d511fce756bec3b3c6813c785.jpg","page_url":"https://rutube.ru/video/fcb89a6c65332f3d89dec5a55637d3e0/","embed_url":"https://rutube.ru/play/embed/fcb89a6c65332f3d89dec5a55637d3e0","origin":"Любовь и голуби"},{"id":"0b951bc725ff5b20a0ce41ef7a6b721a","title":"Трансформеры: Начало","original_title":"Transformers One","year":2024,"duration":6243,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/2024-10-29/aa/2f/aa2f7f934cc1706c18c1013be8fc3f6d.jpg","page_url":"https://rutube.ru/video/0b951bc725ff5b20a0ce41ef7a6b721a/","embed_url":"https://rutube.ru/play/embed/0b951bc725ff5b20a0ce41ef7a6b721a","origin":"Начало"},{"id":"f3af729f43d8ac41d1172747eb3adfbe","title":"Трансформеры: Начало","original_title":"","year":2024,"duration":6255,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мультимейшин","poster":"https://pic.rtbcdn.ru/video/2024-10-30/ac/e4/ace4aef112bd99f6a0f6ee70c27e94b9.jpg","page_url":"https://rutube.ru/video/f3af729f43d8ac41d1172747eb3adfbe/","embed_url":"https://rutube.ru/play/embed/f3af729f43d8ac41d1172747eb3adfbe","origin":"Начало"},{"id":"85cb75984434974a970835752e2852bb","title":"Трансформеры: Начало","original_title":"","year":2024,"duration":6255,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ТВОЙ КИНОТЕАТР | MOVIE TIME CINEMA","poster":"https://pic.rtbcdn.ru/video/2024-10-30/cb/8b/cb8b0b8b738f1213a8015722d534cfd5.jpg","page_url":"https://rutube.ru/video/85cb75984434974a970835752e2852bb/","embed_url":"https://rutube.ru/play/embed/85cb75984434974a970835752e2852bb","origin":"Начало"},{"id":"13027f33fae675ee131648f6e51b59a4","title":"Трансформеры: Начало","original_title":"","year":2024,"duration":6242,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"КИНОЧИЛЛ — фильмы и сериалы","poster":"https://pic.rtbcdn.ru/video/2025-10-11/bb/f8/bbf8f52f16a91b8f56e22c8db1be352d.jpg","page_url":"https://rutube.ru/video/13027f33fae675ee131648f6e51b59a4/","embed_url":"https://rutube.ru/play/embed/13027f33fae675ee131648f6e51b59a4","origin":"Начало"},{"id":"8a412fbd2420ec29700753ea2297168f","title":"Трансформеры: Начало","original_title":"","year":2024,"duration":6255,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мультач — лучшие мультфильмы","poster":"https://pic.rtbcdn.ru/video/2026-10-10/6e/05/6e05e8774acfe8ab4eeaf6cd47e27adb.jpg","page_url":"https://rutube.ru/video/8a412fbd2420ec29700753ea2297168f/","embed_url":"https://rutube.ru/play/embed/8a412fbd2420ec29700753ea2297168f","origin":"Начало"},{"id":"be7480e2c7439e70c20136225d4ec3ba","title":"УГАРНАЯ КОМЕДИЯ СДЕЛАЕТ ВАШ ВЕЧЕР! Возращение Женьки. Лучшие фильмы. Комедии. Новинки","original_title":"","year":0,"duration":23224,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Расшифровка символов","poster":"https://pic.rtbcdn.ru/video/af/a5/afa5ac81d870c1706d033d2f0c29e7fc.jpg","page_url":"https://rutube.ru/video/be7480e2c7439e70c20136225d4ec3ba/","embed_url":"https://rutube.ru/play/embed/be7480e2c7439e70c20136225d4ec3ba","origin":"Сваты"},{"id":"bb31709c21e8f99c1b4718eb28e56145","title":"Фильм Кухня в Париже - комедия","original_title":"","year":2014,"duration":6146,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовая техника в кругу друзей -","poster":"https://pic.rtbcdn.ru/video/2026-10-07/f4/48/f448cb077fb5b94b89b66b176629a921.jpg","page_url":"https://rutube.ru/video/bb31709c21e8f99c1b4718eb28e56145/","embed_url":"https://rutube.ru/play/embed/bb31709c21e8f99c1b4718eb28e56145","origin":"Кухня"},{"id":"476d54d0641be5dadd90167b338cfa5b","title":"Фильм Кухня. Последняя битва","original_title":"","year":0,"duration":6609,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные самураи","poster":"https://pic.rtbcdn.ru/video/2026-10-07/03/8d/038d2283c69a627bd2ffd5c7b78e0f14.jpg","page_url":"https://rutube.ru/video/476d54d0641be5dadd90167b338cfa5b/","embed_url":"https://rutube.ru/play/embed/476d54d0641be5dadd90167b338cfa5b","origin":"Кухня"},{"id":"f1138999e44cec17efba03382ed9939f","title":"Фильм Отель \"Белград\" - комедия, мелодрама","original_title":"","year":0,"duration":6318,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Особые ремонты","poster":"https://pic.rtbcdn.ru/video/2026-10-07/88/e3/88e32b9e2ef211ea8f7d772b86315adf.jpg","page_url":"https://rutube.ru/video/f1138999e44cec17efba03382ed9939f/","embed_url":"https://rutube.ru/play/embed/f1138999e44cec17efba03382ed9939f","origin":"Отель Элеон"},{"id":"770ff68623c764ff610922431e083bf1","title":"Шикарная комедия входит во все мировые топы! Сваты. Лучшие фильмы","original_title":"","year":0,"duration":8736,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные легенды","poster":"https://pic.rtbcdn.ru/video/2026-10-09/1e/6f/1e6ff2a3901624706fe35a88f73a000e.jpg","page_url":"https://rutube.ru/video/770ff68623c764ff610922431e083bf1/","embed_url":"https://rutube.ru/play/embed/770ff68623c764ff610922431e083bf1","origin":"Сваты"},{"id":"abc25c2c4c93fd6d93b1b118efaaba43","title":"Шикарная комедия смотри скорее! не пропусти! - СВАТЫ","original_title":"","year":0,"duration":5921,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовая техника - ремонт с любительским рвением","poster":"https://pic.rtbcdn.ru/video/2026-10-08/04/59/0459baabafd0f596d04dd0e211943f3c.jpg","page_url":"https://rutube.ru/video/abc25c2c4c93fd6d93b1b118efaaba43/","embed_url":"https://rutube.ru/play/embed/abc25c2c4c93fd6d93b1b118efaaba43","origin":"Сваты"},{"id":"b69bf7786e8a32dd428119d656188536","title":"Экскурсия по квартире героев сериала \"Воронины года","original_title":"","year":2016,"duration":3196,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Доступные цены","poster":"https://pic.rtbcdn.ru/video/2026-11-12/60/ed/60ed947442e521b2efa513c1f79cc81f.jpg","page_url":"https://rutube.ru/video/b69bf7786e8a32dd428119d656188536/","embed_url":"https://rutube.ru/play/embed/b69bf7786e8a32dd428119d656188536","origin":"Воронины"},{"id":"fc94306c60d690a9ddd138a56ecc60b6","title":"Эль Камино: Во все тяжкие. Фильм","original_title":"","year":2019,"duration":7362,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/a8/dc/a8dc0a6bb78b38efc9be4786ac7dba20.jpg","page_url":"https://rutube.ru/video/fc94306c60d690a9ddd138a56ecc60b6/","embed_url":"https://rutube.ru/play/embed/fc94306c60d690a9ddd138a56ecc60b6","origin":"Во все тяжкие"},{"id":"b50b849cf6d0aa1090d992055d324fae","title":"Я – начало","original_title":"I Origins","year":2014,"duration":6475,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/a1/3d/a13d6f6c178cf9ea7e6e39d3f8d8a934.jpg","page_url":"https://rutube.ru/video/b50b849cf6d0aa1090d992055d324fae/","embed_url":"https://rutube.ru/play/embed/b50b849cf6d0aa1090d992055d324fae","origin":"Начало"},{"id":"3b65d47b25134257c7b49885664e0800","title":"Я — начало","original_title":"","year":2014,"duration":6487,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-11-11/04/41/04418265d375b92698b5755fcb42204c.jpg","page_url":"https://rutube.ru/video/3b65d47b25134257c7b49885664e0800/","embed_url":"https://rutube.ru/play/embed/3b65d47b25134257c7b49885664e0800","origin":"Начало"},{"id":"0bb5e4cbcae4807c78ff4f6e9dcd4410","title":"King’s Man: Начало","original_title":"The King's Man","year":2021,"duration":7838,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/2d/24/2d24bcbc1bb982de0f5cfe78fe4eec17.jpg","page_url":"https://rutube.ru/video/0bb5e4cbcae4807c78ff4f6e9dcd4410/","embed_url":"https://rutube.ru/play/embed/0bb5e4cbcae4807c78ff4f6e9dcd4410","origin":"Начало"},{"id":"19c5d45a01a57fdf2c19875f664a73d6","title":"Kingsman: Начало","original_title":"","year":2021,"duration":7847,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ТВОЙ КИНОТЕАТР | MOVIE TIME CINEMA","poster":"https://pic.rtbcdn.ru/video/2026-04-17/21/0e/210e575fb28308d09ca37ec3af08c56e.jpg","page_url":"https://rutube.ru/video/19c5d45a01a57fdf2c19875f664a73d6/","embed_url":"https://rutube.ru/play/embed/19c5d45a01a57fdf2c19875f664a73d6","origin":"Начало"},{"id":"01806cb6c28bb9cacd0a0de56d64aa6d","title":"Kingsman: Начало","original_title":"","year":2021,"duration":7808,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-11-18/12/53/125331fd6c935cc5294b4f1e3e54dfba.jpg","page_url":"https://rutube.ru/video/01806cb6c28bb9cacd0a0de56d64aa6d/","embed_url":"https://rutube.ru/play/embed/01806cb6c28bb9cacd0a0de56d64aa6d","origin":"Начало"},{"id":"c122b6d3f69a3e34ea22d0427dc40174","title":"Во все тяжкие","original_title":"","year":2008,"duration":3487,"type":"serial","season":1,"episode":1,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/db/7a/db7ace7e6e53fe444609fef9ebced3f2.jpg","page_url":"https://rutube.ru/video/c122b6d3f69a3e34ea22d0427dc40174/","embed_url":"https://rutube.ru/play/embed/c122b6d3f69a3e34ea22d0427dc40174","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"8826689d8ac37b03eefaa5cedcf7904a","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":3487,"type":"serial","season":1,"episode":1,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/73/9a/739a9a8ae5fdcf34600e251959d96b8e.jpg","page_url":"https://rutube.ru/video/8826689d8ac37b03eefaa5cedcf7904a/","embed_url":"https://rutube.ru/play/embed/8826689d8ac37b03eefaa5cedcf7904a","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"451d239b2c513d511c13ddb7a05b518b","title":"Во все тяжкие","original_title":"","year":2008,"duration":3487,"type":"serial","season":1,"episode":1,"compilation":false,"official":false,"author":"КИНОЧИЛЛ — фильмы и сериалы","poster":"https://pic.rtbcdn.ru/video/2025-02-15/8d/7c/8d7c01ee7ad666eed78ea22059273e3a.jpg","page_url":"https://rutube.ru/video/451d239b2c513d511c13ddb7a05b518b/","embed_url":"https://rutube.ru/play/embed/451d239b2c513d511c13ddb7a05b518b","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"5e6d33a1256efd8d5c2469352b09f367","title":"Во все тяжкие","original_title":"","year":2008,"duration":2893,"type":"serial","season":1,"episode":2,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/b9/fe/b9fef0d4e11cfbdb9542e4c094cf00c6.jpg","page_url":"https://rutube.ru/video/5e6d33a1256efd8d5c2469352b09f367/","embed_url":"https://rutube.ru/play/embed/5e6d33a1256efd8d5c2469352b09f367","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"b491249847c4ee2002d70954bd0c2289","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2893,"type":"serial","season":1,"episode":2,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/65/b7/65b7edbc21a08a98e0bbcb979258b268.jpg","page_url":"https://rutube.ru/video/b491249847c4ee2002d70954bd0c2289/","embed_url":"https://rutube.ru/play/embed/b491249847c4ee2002d70954bd0c2289","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"791ebc0708bfd76a373b2c118dad2c60","title":"Во все тяжкие","original_title":"","year":2008,"duration":2892,"type":"serial","season":1,"episode":3,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/e9/8e/e98e26d2d1caeece066aee34a0c6d2ae.jpg","page_url":"https://rutube.ru/video/791ebc0708bfd76a373b2c118dad2c60/","embed_url":"https://rutube.ru/play/embed/791ebc0708bfd76a373b2c118dad2c60","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"34c6162505598fabe6b9b3ccac6aa32d","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2892,"type":"serial","season":1,"episode":3,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/cf/a7/cfa759523d449de409a820b1ea8c003e.jpg","page_url":"https://rutube.ru/video/34c6162505598fabe6b9b3ccac6aa32d/","embed_url":"https://rutube.ru/play/embed/34c6162505598fabe6b9b3ccac6aa32d","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"ebc187b6360f1029b95d9bc2423dbaf7","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2896,"type":"serial","season":1,"episode":4,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/71/1a/711ab3e2367da09ec63a82a1de2c2642.jpg","page_url":"https://rutube.ru/video/ebc187b6360f1029b95d9bc2423dbaf7/","embed_url":"https://rutube.ru/play/embed/ebc187b6360f1029b95d9bc2423dbaf7","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"8a9d88f53b8cc59915ec40277f9d0e35","title":"Во все тяжкие","original_title":"","year":2008,"duration":2896,"type":"serial","season":1,"episode":4,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/5a/4d/5a4d24216e91644852b90bff288c156f.jpg","page_url":"https://rutube.ru/video/8a9d88f53b8cc59915ec40277f9d0e35/","embed_url":"https://rutube.ru/play/embed/8a9d88f53b8cc59915ec40277f9d0e35","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"64306c960ce28021264b4bcd3ded0ba9","title":"Во все тяжкие","original_title":"","year":2008,"duration":2892,"type":"serial","season":1,"episode":5,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/f1/56/f156e1bffcf4f5374cda6947d0f9307d.jpg","page_url":"https://rutube.ru/video/64306c960ce28021264b4bcd3ded0ba9/","embed_url":"https://rutube.ru/play/embed/64306c960ce28021264b4bcd3ded0ba9","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"0d9b541270813da1aaf5b82a7146b7b9","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2892,"type":"serial","season":1,"episode":5,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/a1/7c/a17c7f3b30b2bfa1e4a06e6473e1c071.jpg","page_url":"https://rutube.ru/video/0d9b541270813da1aaf5b82a7146b7b9/","embed_url":"https://rutube.ru/play/embed/0d9b541270813da1aaf5b82a7146b7b9","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"fa91524ab9ba807c6b2b3b1eb50061ed","title":"Во все тяжкие","original_title":"","year":2008,"duration":2885,"type":"serial","season":1,"episode":6,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/ce/77/ce772a90129d47cd0f2616640a91e586.jpg","page_url":"https://rutube.ru/video/fa91524ab9ba807c6b2b3b1eb50061ed/","embed_url":"https://rutube.ru/play/embed/fa91524ab9ba807c6b2b3b1eb50061ed","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"2c1c84a53788c7fbd2af14c8b27322ec","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2863,"type":"serial","season":1,"episode":7,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/81/05/8105b32c8fee9515b85e9a14ea05cced.jpg","page_url":"https://rutube.ru/video/2c1c84a53788c7fbd2af14c8b27322ec/","embed_url":"https://rutube.ru/play/embed/2c1c84a53788c7fbd2af14c8b27322ec","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"328bfd35a3651a097d2432b40b8752e6","title":"Во все тяжкие","original_title":"","year":2009,"duration":2836,"type":"serial","season":2,"episode":1,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/2f/ec/2fec8ca3115fe4cdae632baf99f1a5fb.jpg","page_url":"https://rutube.ru/video/328bfd35a3651a097d2432b40b8752e6/","embed_url":"https://rutube.ru/play/embed/328bfd35a3651a097d2432b40b8752e6","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"452eea5cf4a8dcfc064321eee73e019b","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2836,"type":"serial","season":2,"episode":1,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/ca/3c/ca3ccebd368d9b362ab8bb3a7fcfbe25.jpg","page_url":"https://rutube.ru/video/452eea5cf4a8dcfc064321eee73e019b/","embed_url":"https://rutube.ru/play/embed/452eea5cf4a8dcfc064321eee73e019b","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"83b3e4359aa4dc7790c0527c6d10b428","title":"Во все тяжкие","original_title":"","year":2009,"duration":2878,"type":"serial","season":2,"episode":2,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/cd/e2/cde2f0c01ccb58d5293661bd430a544f.jpg","page_url":"https://rutube.ru/video/83b3e4359aa4dc7790c0527c6d10b428/","embed_url":"https://rutube.ru/play/embed/83b3e4359aa4dc7790c0527c6d10b428","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"1fc7d31de9d89302918e1d7a0286cbd0","title":"Во все тяжкие","original_title":"","year":2009,"duration":2845,"type":"serial","season":2,"episode":4,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/19/0b/190bf5e5f467b6ad15457aadf91d89e7.jpg","page_url":"https://rutube.ru/video/1fc7d31de9d89302918e1d7a0286cbd0/","embed_url":"https://rutube.ru/play/embed/1fc7d31de9d89302918e1d7a0286cbd0","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"9e2053235f88bc82dc0555d7a009c37b","title":"Во все тяжкие","original_title":"","year":2009,"duration":2836,"type":"serial","season":2,"episode":5,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/56/04/5604c06cc92a504afda5b554c3e24132.jpg","page_url":"https://rutube.ru/video/9e2053235f88bc82dc0555d7a009c37b/","embed_url":"https://rutube.ru/play/embed/9e2053235f88bc82dc0555d7a009c37b","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"df102e1d459d04b61b04ff412c20cc1e","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2835,"type":"serial","season":2,"episode":5,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/db/52/db52666bf2c9c16ca9641cbf1547757f.jpg","page_url":"https://rutube.ru/video/df102e1d459d04b61b04ff412c20cc1e/","embed_url":"https://rutube.ru/play/embed/df102e1d459d04b61b04ff412c20cc1e","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"dd7b9f9e4890312541c60c44ac15589c","title":"Во все тяжкие","original_title":"","year":2009,"duration":2843,"type":"serial","season":2,"episode":6,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/35/59/35598e4d13dbefd77bb080e69c2a187b.jpg","page_url":"https://rutube.ru/video/dd7b9f9e4890312541c60c44ac15589c/","embed_url":"https://rutube.ru/play/embed/dd7b9f9e4890312541c60c44ac15589c","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"14b3da024551e9eaea5b617c23a1961e","title":"Во все тяжкие","original_title":"","year":2009,"duration":2842,"type":"serial","season":2,"episode":7,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/f8/19/f819d476e3dc36a7eed71356137239cf.jpg","page_url":"https://rutube.ru/video/14b3da024551e9eaea5b617c23a1961e/","embed_url":"https://rutube.ru/play/embed/14b3da024551e9eaea5b617c23a1961e","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"2eb0122c17c784975128d5de361ba2ba","title":"Во все тяжкие","original_title":"","year":2009,"duration":2842,"type":"serial","season":2,"episode":8,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/06/dc/06dcd77c65145abdae7e82ff9e531fa5.jpg","page_url":"https://rutube.ru/video/2eb0122c17c784975128d5de361ba2ba/","embed_url":"https://rutube.ru/play/embed/2eb0122c17c784975128d5de361ba2ba","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"31d30f21f9d0d530056f5810b6ddb230","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2842,"type":"serial","season":2,"episode":8,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/2c/87/2c8760e7bc205a909c42dda3fa90525b.jpg","page_url":"https://rutube.ru/video/31d30f21f9d0d530056f5810b6ddb230/","embed_url":"https://rutube.ru/play/embed/31d30f21f9d0d530056f5810b6ddb230","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"a887de593a184e93b50b60e0ac7eab55","title":"Во все тяжкие","original_title":"","year":2009,"duration":2842,"type":"serial","season":2,"episode":11,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/85/d5/85d5a75577971f3814b6c4d4ea1a033f.jpg","page_url":"https://rutube.ru/video/a887de593a184e93b50b60e0ac7eab55/","embed_url":"https://rutube.ru/play/embed/a887de593a184e93b50b60e0ac7eab55","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"0df442f3dfaa5b09879aee87be81b570","title":"Во все тяжкие","original_title":"","year":2010,"duration":2833,"type":"serial","season":3,"episode":1,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/5b/dc/5bdca6282d94352e57a819e96434b6e8.jpg","page_url":"https://rutube.ru/video/0df442f3dfaa5b09879aee87be81b570/","embed_url":"https://rutube.ru/play/embed/0df442f3dfaa5b09879aee87be81b570","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"5938bd2634f6b3880c742399804c7c25","title":"Во все тяжкие","original_title":"","year":2010,"duration":2833,"type":"serial","season":3,"episode":2,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/ee/7d/ee7d96dfe2162cbfda5004fb8511db36.jpg","page_url":"https://rutube.ru/video/5938bd2634f6b3880c742399804c7c25/","embed_url":"https://rutube.ru/play/embed/5938bd2634f6b3880c742399804c7c25","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"5e380f68ece5853aa1486578a886275b","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2834,"type":"serial","season":3,"episode":3,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/51/1a/511a76ac455c9360c0b7b53bccb8b1b7.jpg","page_url":"https://rutube.ru/video/5e380f68ece5853aa1486578a886275b/","embed_url":"https://rutube.ru/play/embed/5e380f68ece5853aa1486578a886275b","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"d75b6afe030822f3f4b5f82d40a9bfb2","title":"Во все тяжкие","original_title":"","year":2010,"duration":2834,"type":"serial","season":3,"episode":5,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/41/6e/416e839e308914956240e2e5b16e569d.jpg","page_url":"https://rutube.ru/video/d75b6afe030822f3f4b5f82d40a9bfb2/","embed_url":"https://rutube.ru/play/embed/d75b6afe030822f3f4b5f82d40a9bfb2","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"7d5ccfa2a457cea6873dad3f0b452231","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2834,"type":"serial","season":3,"episode":6,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/b4/f3/b4f39109c92ffa18c6b466361802a806.jpg","page_url":"https://rutube.ru/video/7d5ccfa2a457cea6873dad3f0b452231/","embed_url":"https://rutube.ru/play/embed/7d5ccfa2a457cea6873dad3f0b452231","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"7eb4bced80f260870e1bcc73f3bde9e4","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2834,"type":"serial","season":3,"episode":7,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/1f/bf/1fbfd01ca2e7475bdc3a32af6464141a.jpg","page_url":"https://rutube.ru/video/7eb4bced80f260870e1bcc73f3bde9e4/","embed_url":"https://rutube.ru/play/embed/7eb4bced80f260870e1bcc73f3bde9e4","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"6929dc696a787a22e97da7861ef98aec","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2834,"type":"serial","season":3,"episode":10,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/43/63/4363bbaa2b8457ba883a0c927f76669b.jpg","page_url":"https://rutube.ru/video/6929dc696a787a22e97da7861ef98aec/","embed_url":"https://rutube.ru/play/embed/6929dc696a787a22e97da7861ef98aec","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"b17237916b7de765191a90692c4db795","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2832,"type":"serial","season":4,"episode":1,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/d4/05/d40559020590738cd1ccb42eb94e9ce2.jpg","page_url":"https://rutube.ru/video/b17237916b7de765191a90692c4db795/","embed_url":"https://rutube.ru/play/embed/b17237916b7de765191a90692c4db795","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"6520ec9a1a0b8293553841b67259ff78","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2759,"type":"serial","season":4,"episode":2,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/d3/ed/d3ed95354d077c6e9890304a6b1fd1ec.jpg","page_url":"https://rutube.ru/video/6520ec9a1a0b8293553841b67259ff78/","embed_url":"https://rutube.ru/play/embed/6520ec9a1a0b8293553841b67259ff78","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"96ad9463a433f3e30e337ab5e07b94b6","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2774,"type":"serial","season":4,"episode":3,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/b3/b2/b3b2f8950ec19ec8e4a283e93bfd07bf.jpg","page_url":"https://rutube.ru/video/96ad9463a433f3e30e337ab5e07b94b6/","embed_url":"https://rutube.ru/play/embed/96ad9463a433f3e30e337ab5e07b94b6","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"0aa05dc64f7b565a46726363617741a1","title":"Во все тяжкие","original_title":"","year":2012,"duration":2609,"type":"serial","season":5,"episode":1,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/f9/9d/f99d980d73d58acefdfd9725b3640b9e.jpg","page_url":"https://rutube.ru/video/0aa05dc64f7b565a46726363617741a1/","embed_url":"https://rutube.ru/play/embed/0aa05dc64f7b565a46726363617741a1","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"144760fedb895fd10bb26b8f200b2480","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2609,"type":"serial","season":5,"episode":1,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/7d/31/7d31039cc3ea36168ce41993c3148a79.jpg","page_url":"https://rutube.ru/video/144760fedb895fd10bb26b8f200b2480/","embed_url":"https://rutube.ru/play/embed/144760fedb895fd10bb26b8f200b2480","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"db99e765d05a24e8eb443abcb5eb4d29","title":"Во все тяжкие","original_title":"","year":2012,"duration":2868,"type":"serial","season":5,"episode":3,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/29/6d/296d288edcc9c1cc33b9a679db35d860.jpg","page_url":"https://rutube.ru/video/db99e765d05a24e8eb443abcb5eb4d29/","embed_url":"https://rutube.ru/play/embed/db99e765d05a24e8eb443abcb5eb4d29","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"e7acddd775300734ce56cb36a91fa610","title":"Во все тяжкие \"Бизнес","original_title":"","year":2008,"duration":2863,"type":"serial","season":1,"episode":7,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/38/f5/38f5e456871f8ec7fe5447a5eabe78f2.jpg","page_url":"https://rutube.ru/video/e7acddd775300734ce56cb36a91fa610/","embed_url":"https://rutube.ru/play/embed/e7acddd775300734ce56cb36a91fa610","origin":"Во все тяжкие","series_title":"Во все тяжкие \"Бизнес"},{"id":"508645430eab89f768f2da1febfeb569","title":"Во все тяжкие \"Я.П.Т.","original_title":"","year":0,"duration":2834,"type":"serial","season":3,"episode":3,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/84/ff/84ff7628bed36675242f468c1b02c3ee.jpg","page_url":"https://rutube.ru/video/508645430eab89f768f2da1febfeb569/","embed_url":"https://rutube.ru/play/embed/508645430eab89f768f2da1febfeb569","origin":"Во все тяжкие","series_title":"Во все тяжкие \"Я.П.Т."},{"id":"ebb35cb1fc6002c954ae04d1a4f07917","title":"Гранд","original_title":"","year":0,"duration":1706,"type":"serial","season":1,"episode":1,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-11-10/ff/fc/fffc034a37a615998d9e8be5f6491944.jpg","page_url":"https://rutube.ru/video/ebb35cb1fc6002c954ae04d1a4f07917/","embed_url":"https://rutube.ru/play/embed/ebb35cb1fc6002c954ae04d1a4f07917","origin":"Отель Элеон","series_title":"Гранд"},{"id":"117b02b35df581b9e0d6884355b64336","title":"Джентльмены","original_title":"","year":2024,"duration":4028,"type":"serial","season":1,"episode":1,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-01/01/c0/01c0a3b6279547585b103613f15b8d8b.jpg","page_url":"https://rutube.ru/video/117b02b35df581b9e0d6884355b64336/","embed_url":"https://rutube.ru/play/embed/117b02b35df581b9e0d6884355b64336","origin":"Джентльмены удачи","series_title":"Джентльмены"},{"id":"6c4e7a6749f0c31ab1926264bf14b94d","title":"Интерны","original_title":"","year":0,"duration":1510,"type":"serial","season":1,"episode":1,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/e0/40/e0400045270eac1fefd292fa43fb67f3.jpg","page_url":"https://rutube.ru/video/6c4e7a6749f0c31ab1926264bf14b94d/","embed_url":"https://rutube.ru/play/embed/6c4e7a6749f0c31ab1926264bf14b94d","origin":"Интерны","series_title":"Интерны"},{"id":"91b864e9a7bcb4c88d7a7b5797663b4f","title":"Интерны","original_title":"","year":0,"duration":1510,"type":"serial","season":1,"episode":2,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/2f/e4/2fe4b7fd7cca59449c6ab1f854544796.jpg","page_url":"https://rutube.ru/video/91b864e9a7bcb4c88d7a7b5797663b4f/","embed_url":"https://rutube.ru/play/embed/91b864e9a7bcb4c88d7a7b5797663b4f","origin":"Интерны","series_title":"Интерны"},{"id":"8e5094218eaaf6358bd09986f385bbe2","title":"Интерны","original_title":"","year":0,"duration":1497,"type":"serial","season":1,"episode":3,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/e0/ce/e0cedb9f03f72bf51bba2382131f7dfc.jpg","page_url":"https://rutube.ru/video/8e5094218eaaf6358bd09986f385bbe2/","embed_url":"https://rutube.ru/play/embed/8e5094218eaaf6358bd09986f385bbe2","origin":"Интерны","series_title":"Интерны"},{"id":"3f2e9c4c4c6fa6e57c026184c0233b98","title":"Интерны","original_title":"","year":0,"duration":1509,"type":"serial","season":1,"episode":5,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/1d/d4/1dd4f4ed7d418f001017993421016276.jpg","page_url":"https://rutube.ru/video/3f2e9c4c4c6fa6e57c026184c0233b98/","embed_url":"https://rutube.ru/play/embed/3f2e9c4c4c6fa6e57c026184c0233b98","origin":"Интерны","series_title":"Интерны"},{"id":"348f01ee1c0a7c4de244be0714fa760e","title":"Интерны","original_title":"","year":0,"duration":1508,"type":"serial","season":1,"episode":9,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/64/01/6401d41d55d207f6d809e5259cfae7c5.jpg","page_url":"https://rutube.ru/video/348f01ee1c0a7c4de244be0714fa760e/","embed_url":"https://rutube.ru/play/embed/348f01ee1c0a7c4de244be0714fa760e","origin":"Интерны","series_title":"Интерны"},{"id":"740ccf6f06b446218fff365e3646773e","title":"Интерны","original_title":"","year":0,"duration":1461,"type":"serial","season":1,"episode":10,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/7f/b9/7fb994a6204b89af62d940f23c0fb214.jpg","page_url":"https://rutube.ru/video/740ccf6f06b446218fff365e3646773e/","embed_url":"https://rutube.ru/play/embed/740ccf6f06b446218fff365e3646773e","origin":"Интерны","series_title":"Интерны"},{"id":"81acdfc06dfcaf768cb8e758ced065c7","title":"Интерны","original_title":"","year":0,"duration":1501,"type":"serial","season":1,"episode":11,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/b7/15/b715c90b9cd301741171eafee3b3d406.jpg","page_url":"https://rutube.ru/video/81acdfc06dfcaf768cb8e758ced065c7/","embed_url":"https://rutube.ru/play/embed/81acdfc06dfcaf768cb8e758ced065c7","origin":"Интерны","series_title":"Интерны"},{"id":"035b9133ef9400088994030943122d5a","title":"Интерны","original_title":"","year":0,"duration":1486,"type":"serial","season":1,"episode":20,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/d2/34/d234a829aee76e2538ee412bd3184161.jpg","page_url":"https://rutube.ru/video/035b9133ef9400088994030943122d5a/","embed_url":"https://rutube.ru/play/embed/035b9133ef9400088994030943122d5a","origin":"Интерны","series_title":"Интерны"},{"id":"b6fe96009e30b9bcb4c2ded5c9ee8d33","title":"Интерны","original_title":"","year":0,"duration":1490,"type":"serial","season":1,"episode":22,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/36/4b/364ba9641b6b41be3069f999dadaf242.jpg","page_url":"https://rutube.ru/video/b6fe96009e30b9bcb4c2ded5c9ee8d33/","embed_url":"https://rutube.ru/play/embed/b6fe96009e30b9bcb4c2ded5c9ee8d33","origin":"Интерны","series_title":"Интерны"},{"id":"06dac3a2eda486c1f91a392988ee1856","title":"Интерны","original_title":"","year":0,"duration":1384,"type":"serial","season":1,"episode":50,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/42/b1/42b19cbec5984ce5e3bd03ec75330a6b.jpg","page_url":"https://rutube.ru/video/06dac3a2eda486c1f91a392988ee1856/","embed_url":"https://rutube.ru/play/embed/06dac3a2eda486c1f91a392988ee1856","origin":"Интерны","series_title":"Интерны"},{"id":"e25a50b4e00503d776dc2f62fd07a1d2","title":"Интерны","original_title":"","year":0,"duration":1495,"type":"serial","season":2,"episode":1,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/2b/50/2b50aa4441fa37aa0f9f8ac2a1350be8.jpg","page_url":"https://rutube.ru/video/e25a50b4e00503d776dc2f62fd07a1d2/","embed_url":"https://rutube.ru/play/embed/e25a50b4e00503d776dc2f62fd07a1d2","origin":"Интерны","series_title":"Интерны"},{"id":"9ec6cdf7be39948e047fa3817a6f915f","title":"Интерны","original_title":"","year":0,"duration":1479,"type":"serial","season":2,"episode":3,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/4e/1f/4e1fe478c4de0008956115e46614f692.jpg","page_url":"https://rutube.ru/video/9ec6cdf7be39948e047fa3817a6f915f/","embed_url":"https://rutube.ru/play/embed/9ec6cdf7be39948e047fa3817a6f915f","origin":"Интерны","series_title":"Интерны"},{"id":"4a3ce4b727c5875c7e57d6a1a96cc202","title":"Интерны","original_title":"","year":0,"duration":1443,"type":"serial","season":2,"episode":7,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/8f/94/8f9418d4458212f4b02fd451d8d49e7b.jpg","page_url":"https://rutube.ru/video/4a3ce4b727c5875c7e57d6a1a96cc202/","embed_url":"https://rutube.ru/play/embed/4a3ce4b727c5875c7e57d6a1a96cc202","origin":"Интерны","series_title":"Интерны"},{"id":"66b2e356bed6b8ad0935f864d3dbcdd0","title":"Интерны","original_title":"","year":0,"duration":1413,"type":"serial","season":3,"episode":1,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/f1/75/f175b62cf4134b920b1fb0234d9ddeb2.jpg","page_url":"https://rutube.ru/video/66b2e356bed6b8ad0935f864d3dbcdd0/","embed_url":"https://rutube.ru/play/embed/66b2e356bed6b8ad0935f864d3dbcdd0","origin":"Интерны","series_title":"Интерны"},{"id":"4fc234056dd691208133cfb330eb459e","title":"Интерны","original_title":"","year":0,"duration":1505,"type":"serial","season":4,"episode":1,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/a9/2a/a92a230939cd21fd915663e74850fa7e.jpg","page_url":"https://rutube.ru/video/4fc234056dd691208133cfb330eb459e/","embed_url":"https://rutube.ru/play/embed/4fc234056dd691208133cfb330eb459e","origin":"Интерны","series_title":"Интерны"},{"id":"a541c9cdc6bb88e9bab09f5a72583d7a","title":"Интерны","original_title":"","year":0,"duration":1502,"type":"serial","season":4,"episode":2,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/5b/41/5b4120d94eb7736297d650b11d7040c1.jpg","page_url":"https://rutube.ru/video/a541c9cdc6bb88e9bab09f5a72583d7a/","embed_url":"https://rutube.ru/play/embed/a541c9cdc6bb88e9bab09f5a72583d7a","origin":"Интерны","series_title":"Интерны"},{"id":"a42457381017db43bb97eba07a6d31ad","title":"Интерны","original_title":"","year":0,"duration":1506,"type":"serial","season":4,"episode":95,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/ba/d8/bad8b0c0752378215aafe0f9612fffcd.jpg","page_url":"https://rutube.ru/video/a42457381017db43bb97eba07a6d31ad/","embed_url":"https://rutube.ru/play/embed/a42457381017db43bb97eba07a6d31ad","origin":"Интерны","series_title":"Интерны"},{"id":"cbacc82b21d7a0d61b9a1ee2ae0bf688","title":"Интерны","original_title":"","year":0,"duration":1470,"type":"serial","season":4,"episode":97,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/a3/44/a344dea2075957a5abf02ff44135b29a.jpg","page_url":"https://rutube.ru/video/cbacc82b21d7a0d61b9a1ee2ae0bf688/","embed_url":"https://rutube.ru/play/embed/cbacc82b21d7a0d61b9a1ee2ae0bf688","origin":"Интерны","series_title":"Интерны"},{"id":"0f5b52fb612b8120dd191dcd0c4f6aee","title":"Интерны","original_title":"","year":0,"duration":1509,"type":"serial","season":4,"episode":98,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/f3/15/f3156b1938dc830bba675020d131c18f.jpg","page_url":"https://rutube.ru/video/0f5b52fb612b8120dd191dcd0c4f6aee/","embed_url":"https://rutube.ru/play/embed/0f5b52fb612b8120dd191dcd0c4f6aee","origin":"Интерны","series_title":"Интерны"},{"id":"d71dfdbb8c3553e46939c9cbe253003b","title":"Интерны","original_title":"","year":0,"duration":1505,"type":"serial","season":4,"episode":100,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/bd/f4/bdf4ef366d4795a7375ec4545c85dc16.jpg","page_url":"https://rutube.ru/video/d71dfdbb8c3553e46939c9cbe253003b/","embed_url":"https://rutube.ru/play/embed/d71dfdbb8c3553e46939c9cbe253003b","origin":"Интерны","series_title":"Интерны"},{"id":"898d78de882c0fb34a9baa1313684c64","title":"Интерны","original_title":"","year":0,"duration":2799,"type":"serial","season":4,"episode":101,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/e6/55/e65502b37e9f7d3387ce27caa883911f.jpg","page_url":"https://rutube.ru/video/898d78de882c0fb34a9baa1313684c64/","embed_url":"https://rutube.ru/play/embed/898d78de882c0fb34a9baa1313684c64","origin":"Интерны","series_title":"Интерны"},{"id":"528ab9fa49b650ddaedf61d96634f16a","title":"Кухня","original_title":"","year":0,"duration":1547,"type":"serial","season":1,"episode":1,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/b8/8a/b88a652236980d5d62e6ee2585b43b4d.jpg","page_url":"https://rutube.ru/video/528ab9fa49b650ddaedf61d96634f16a/","embed_url":"https://rutube.ru/play/embed/528ab9fa49b650ddaedf61d96634f16a","origin":"Кухня","series_title":"Кухня"},{"id":"d7de2f9f8d8d122b1ab15088fea0d674","title":"Кухня","original_title":"","year":0,"duration":1529,"type":"serial","season":1,"episode":1,"compilation":false,"official":false,"author":"Ремонтное космическое агентство","poster":"https://pic.rtbcdn.ru/video/2026-10-09/4c/1c/4c1cd2c0601bcabb6efb6efa88c12bc5.jpg","page_url":"https://rutube.ru/video/d7de2f9f8d8d122b1ab15088fea0d674/","embed_url":"https://rutube.ru/play/embed/d7de2f9f8d8d122b1ab15088fea0d674","origin":"Кухня","series_title":"Кухня"},{"id":"baeb93f891526cf0f0ef86def152dd72","title":"Кухня","original_title":"","year":0,"duration":1466,"type":"serial","season":3,"episode":46,"compilation":false,"official":false,"author":"Ремонтный титан","poster":"https://pic.rtbcdn.ru/video/2026-06-25/20/3a/203a951aa8def58fb07a8cb2fa711682.jpg","page_url":"https://rutube.ru/video/baeb93f891526cf0f0ef86def152dd72/","embed_url":"https://rutube.ru/play/embed/baeb93f891526cf0f0ef86def152dd72","origin":"Кухня","series_title":"Кухня"},{"id":"71ca63be6fb7664576077d31a8e7c464","title":"Кухня","original_title":"","year":0,"duration":1472,"type":"serial","season":3,"episode":59,"compilation":false,"official":false,"author":"Ремонтный ковбой","poster":"https://pic.rtbcdn.ru/video/2026-10-09/00/5a/005abe8bdf273f6f1477ea24ef8ae57f.jpg","page_url":"https://rutube.ru/video/71ca63be6fb7664576077d31a8e7c464/","embed_url":"https://rutube.ru/play/embed/71ca63be6fb7664576077d31a8e7c464","origin":"Кухня","series_title":"Кухня"},{"id":"2b94b78f19e74c69dd84ed930b4a9000","title":"Кухня","original_title":"","year":0,"duration":1473,"type":"serial","season":4,"episode":71,"compilation":false,"official":false,"author":"Ремонтная магия","poster":"https://pic.rtbcdn.ru/video/2026-10-09/bf/28/bf2840ec7e5d7efc26c70828f087d590.jpg","page_url":"https://rutube.ru/video/2b94b78f19e74c69dd84ed930b4a9000/","embed_url":"https://rutube.ru/play/embed/2b94b78f19e74c69dd84ed930b4a9000","origin":"Кухня","series_title":"Кухня"},{"id":"bf7574be415264e79864c8f7d6de4456","title":"Кухня","original_title":"","year":0,"duration":1467,"type":"serial","season":4,"episode":72,"compilation":false,"official":false,"author":"Простой ремонт","poster":"https://pic.rtbcdn.ru/video/2026-10-08/32/6a/326a6d1ce85d904214808dbf8e505c98.jpg","page_url":"https://rutube.ru/video/bf7574be415264e79864c8f7d6de4456/","embed_url":"https://rutube.ru/play/embed/bf7574be415264e79864c8f7d6de4456","origin":"Кухня","series_title":"Кухня"},{"id":"c5017dbb462e14c0063a50140694a906","title":"Кухня","original_title":"","year":0,"duration":1443,"type":"serial","season":4,"episode":73,"compilation":false,"official":false,"author":"Бобёр и Гаджет","poster":"https://pic.rtbcdn.ru/video/2026-07-11/5b/20/5b20dfdac5506744e066cef8d88f960d.jpg","page_url":"https://rutube.ru/video/c5017dbb462e14c0063a50140694a906/","embed_url":"https://rutube.ru/play/embed/c5017dbb462e14c0063a50140694a906","origin":"Кухня","series_title":"Кухня"},{"id":"fb96571e6cbe3635747f3bacd941294c","title":"Кухня","original_title":"","year":0,"duration":1473,"type":"serial","season":4,"episode":74,"compilation":false,"official":false,"author":"Ремонтный мастерша","poster":"https://pic.rtbcdn.ru/video/2026-11-21/14/4e/144e310ecad68483fc0e362602cb378e.jpg","page_url":"https://rutube.ru/video/fb96571e6cbe3635747f3bacd941294c/","embed_url":"https://rutube.ru/play/embed/fb96571e6cbe3635747f3bacd941294c","origin":"Кухня","series_title":"Кухня"},{"id":"2bdd1dcee53f3ede0f779db328b3269f","title":"Кухня","original_title":"","year":0,"duration":1552,"type":"serial","season":5,"episode":83,"compilation":false,"official":false,"author":"Бытовая техника в крутых руках","poster":"https://pic.rtbcdn.ru/video/2026-10-09/a3/15/a315bc1c8709a086c212c05e16651687.jpg","page_url":"https://rutube.ru/video/2bdd1dcee53f3ede0f779db328b3269f/","embed_url":"https://rutube.ru/play/embed/2bdd1dcee53f3ede0f779db328b3269f","origin":"Кухня","series_title":"Кухня"},{"id":"0f519a9d72d4ffd18f329ea59b6df3a4","title":"Кухня","original_title":"","year":0,"duration":1485,"type":"serial","season":5,"episode":87,"compilation":false,"official":false,"author":"Ремонтные дуэли","poster":"https://pic.rtbcdn.ru/video/2026-10-09/f8/5e/f85eee163599e7b1d18594e6941be3a4.jpg","page_url":"https://rutube.ru/video/0f519a9d72d4ffd18f329ea59b6df3a4/","embed_url":"https://rutube.ru/play/embed/0f519a9d72d4ffd18f329ea59b6df3a4","origin":"Кухня","series_title":"Кухня"},{"id":"3cbc1fd78b5b5209f5b955c750a3c92e","title":"Кухня","original_title":"","year":0,"duration":1446,"type":"serial","season":5,"episode":88,"compilation":false,"official":false,"author":"Мастер-классы по ремонту","poster":"https://pic.rtbcdn.ru/video/2026-11-16/a5/1c/a51c659fed368da6320c1c1215470dab.jpg","page_url":"https://rutube.ru/video/3cbc1fd78b5b5209f5b955c750a3c92e/","embed_url":"https://rutube.ru/play/embed/3cbc1fd78b5b5209f5b955c750a3c92e","origin":"Кухня","series_title":"Кухня"},{"id":"18ae6b052e83fc21918e2d2a66c2a4a2","title":"Кухня","original_title":"","year":0,"duration":1436,"type":"serial","season":5,"episode":90,"compilation":false,"official":false,"author":"Отзывы пользователей","poster":"https://pic.rtbcdn.ru/video/2026-11-21/c8/2b/c82ba7c3a0967cfed8885fb3beb0a0d3.jpg","page_url":"https://rutube.ru/video/18ae6b052e83fc21918e2d2a66c2a4a2/","embed_url":"https://rutube.ru/play/embed/18ae6b052e83fc21918e2d2a66c2a4a2","origin":"Кухня","series_title":"Кухня"},{"id":"a2280e792673ea34e5b570b22dea4671","title":"Кухня","original_title":"","year":0,"duration":1490,"type":"serial","season":5,"episode":95,"compilation":false,"official":false,"author":"Апгрейдим Видеокарты","poster":"https://pic.rtbcdn.ru/video/2026-12-07/5f/9e/5f9e8975542e5f14093e38e574c53258.jpg","page_url":"https://rutube.ru/video/a2280e792673ea34e5b570b22dea4671/","embed_url":"https://rutube.ru/play/embed/a2280e792673ea34e5b570b22dea4671","origin":"Кухня","series_title":"Кухня"},{"id":"39a48226994553f393349909d6a93026","title":"Кухня","original_title":"","year":0,"duration":1610,"type":"serial","season":6,"episode":1,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/73/4b/734be4cabf68e26bfe29548028688a74.jpg","page_url":"https://rutube.ru/video/39a48226994553f393349909d6a93026/","embed_url":"https://rutube.ru/play/embed/39a48226994553f393349909d6a93026","origin":"Кухня","series_title":"Кухня"},{"id":"12811a11ebd3a0d7155f3b11538d6222","title":"Кухня","original_title":"","year":0,"duration":1495,"type":"serial","season":6,"episode":2,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/22/a2/22a2587f053f1898689fde279e4c19a9.jpg","page_url":"https://rutube.ru/video/12811a11ebd3a0d7155f3b11538d6222/","embed_url":"https://rutube.ru/play/embed/12811a11ebd3a0d7155f3b11538d6222","origin":"Кухня","series_title":"Кухня"},{"id":"62e7d0601adfa464dd7bdac9c0d318fb","title":"Кухня","original_title":"","year":0,"duration":1522,"type":"serial","season":6,"episode":102,"compilation":false,"official":false,"author":"Ремонтный театр","poster":"https://pic.rtbcdn.ru/video/2026-06-20/15/13/151398a73109a3b96ce297df96511cac.jpg","page_url":"https://rutube.ru/video/62e7d0601adfa464dd7bdac9c0d318fb/","embed_url":"https://rutube.ru/play/embed/62e7d0601adfa464dd7bdac9c0d318fb","origin":"Кухня","series_title":"Кухня"},{"id":"9eaf05fdd914a3709d4273a101fbd96e","title":"Отель Элеон","original_title":"","year":0,"duration":1658,"type":"serial","season":1,"episode":1,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/ec/a7/eca756760631381f2717099f6f0177a2.jpg","page_url":"https://rutube.ru/video/9eaf05fdd914a3709d4273a101fbd96e/","embed_url":"https://rutube.ru/play/embed/9eaf05fdd914a3709d4273a101fbd96e","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"7cb243710a8b1c63677af082265214f9","title":"Отель Элеон","original_title":"","year":0,"duration":1559,"type":"serial","season":1,"episode":2,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/32/05/3205b0ef27d2f79f397d793b7368b4ce.jpg","page_url":"https://rutube.ru/video/7cb243710a8b1c63677af082265214f9/","embed_url":"https://rutube.ru/play/embed/7cb243710a8b1c63677af082265214f9","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"867da3fc1b0dd423a5a949771f6b7a9a","title":"Отель Элеон","original_title":"","year":0,"duration":1472,"type":"serial","season":1,"episode":3,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/57/ae/57aea62ef62312e4e0f06045262fe032.jpg","page_url":"https://rutube.ru/video/867da3fc1b0dd423a5a949771f6b7a9a/","embed_url":"https://rutube.ru/play/embed/867da3fc1b0dd423a5a949771f6b7a9a","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"035469232abe70d3c13bbce01968d35a","title":"Отель Элеон","original_title":"","year":0,"duration":1490,"type":"serial","season":1,"episode":4,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/48/ce/48ce2ad2abdae2d8bc86ccbc138ad40a.jpg","page_url":"https://rutube.ru/video/035469232abe70d3c13bbce01968d35a/","embed_url":"https://rutube.ru/play/embed/035469232abe70d3c13bbce01968d35a","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"a679d109446b86e417252d045f7afd2c","title":"Отель Элеон","original_title":"","year":0,"duration":1468,"type":"serial","season":1,"episode":5,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/43/16/43169a1f0e7214e7d513a3fe47340eb7.jpg","page_url":"https://rutube.ru/video/a679d109446b86e417252d045f7afd2c/","embed_url":"https://rutube.ru/play/embed/a679d109446b86e417252d045f7afd2c","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"726ccfc955708e90463b97de4b4bb1d7","title":"Отель Элеон","original_title":"","year":0,"duration":1466,"type":"serial","season":1,"episode":6,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/58/4f/584f05bac76691c4fddf2b5f0a7310f5.jpg","page_url":"https://rutube.ru/video/726ccfc955708e90463b97de4b4bb1d7/","embed_url":"https://rutube.ru/play/embed/726ccfc955708e90463b97de4b4bb1d7","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"9fe5748377a3a6bf97dfc8aeb43ce753","title":"Отель Элеон","original_title":"","year":0,"duration":1459,"type":"serial","season":1,"episode":7,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/c5/ec/c5ec428c897a8bee16116e8ba2c2e8be.jpg","page_url":"https://rutube.ru/video/9fe5748377a3a6bf97dfc8aeb43ce753/","embed_url":"https://rutube.ru/play/embed/9fe5748377a3a6bf97dfc8aeb43ce753","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"6fbcec2a572133f35dbfe44902bbdfe7","title":"Отель Элеон","original_title":"","year":0,"duration":1468,"type":"serial","season":1,"episode":8,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/1a/86/1a86498d0590051b9d1e73f7a8169052.jpg","page_url":"https://rutube.ru/video/6fbcec2a572133f35dbfe44902bbdfe7/","embed_url":"https://rutube.ru/play/embed/6fbcec2a572133f35dbfe44902bbdfe7","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"64a6c936ba12ec2ab671a84309a43ada","title":"Отель Элеон","original_title":"","year":0,"duration":1472,"type":"serial","season":1,"episode":10,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/27/bd/27bd0546874ea6cbe567c887b22c3438.jpg","page_url":"https://rutube.ru/video/64a6c936ba12ec2ab671a84309a43ada/","embed_url":"https://rutube.ru/play/embed/64a6c936ba12ec2ab671a84309a43ada","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"faa45a0f75d2121af17325363ade8aee","title":"Отель Элеон","original_title":"","year":0,"duration":1471,"type":"serial","season":1,"episode":11,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/c6/af/c6af7325f473e1e4b5279dd4899a92fe.jpg","page_url":"https://rutube.ru/video/faa45a0f75d2121af17325363ade8aee/","embed_url":"https://rutube.ru/play/embed/faa45a0f75d2121af17325363ade8aee","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"e74cdbb016cbb7ebfc9cc432b5d53fff","title":"Отель Элеон","original_title":"","year":0,"duration":1468,"type":"serial","season":1,"episode":14,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/3a/73/3a73cb3d743141f52d963e04f7bea187.jpg","page_url":"https://rutube.ru/video/e74cdbb016cbb7ebfc9cc432b5d53fff/","embed_url":"https://rutube.ru/play/embed/e74cdbb016cbb7ebfc9cc432b5d53fff","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"cc9b05b79718217ee430c810e32c26a0","title":"Отель Элеон","original_title":"","year":0,"duration":1334,"type":"serial","season":1,"episode":16,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/72/91/7291cb4bd1b1938f768a6d3dad28345a.jpg","page_url":"https://rutube.ru/video/cc9b05b79718217ee430c810e32c26a0/","embed_url":"https://rutube.ru/play/embed/cc9b05b79718217ee430c810e32c26a0","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"b73ffe683630fefb2addf4ca0231f579","title":"Отель Элеон","original_title":"","year":0,"duration":1579,"type":"serial","season":1,"episode":21,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/3c/9e/3c9e68a54eee6c76fcdb06c73d24c94b.jpg","page_url":"https://rutube.ru/video/b73ffe683630fefb2addf4ca0231f579/","embed_url":"https://rutube.ru/play/embed/b73ffe683630fefb2addf4ca0231f579","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"92405cc24db1df7e70f6d73efedf70ae","title":"Отель Элеон","original_title":"","year":0,"duration":1555,"type":"serial","season":2,"episode":1,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/19/97/1997d258e2934ceab6156f890a5ee8ad.jpg","page_url":"https://rutube.ru/video/92405cc24db1df7e70f6d73efedf70ae/","embed_url":"https://rutube.ru/play/embed/92405cc24db1df7e70f6d73efedf70ae","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"fe856424d46b799240a1825266387365","title":"Отель Элеон","original_title":"","year":0,"duration":1476,"type":"serial","season":2,"episode":4,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/29/79/2979770422a9105cbe97677085ffefde.jpg","page_url":"https://rutube.ru/video/fe856424d46b799240a1825266387365/","embed_url":"https://rutube.ru/play/embed/fe856424d46b799240a1825266387365","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"92c15f618c3f9dd0b238d404185efae8","title":"Отель Элеон","original_title":"","year":0,"duration":1467,"type":"serial","season":2,"episode":6,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/db/55/db558690733f17d3c7622d159b6dfa22.jpg","page_url":"https://rutube.ru/video/92c15f618c3f9dd0b238d404185efae8/","embed_url":"https://rutube.ru/play/embed/92c15f618c3f9dd0b238d404185efae8","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"28f79113176660ff332ce8e21fc9f18d","title":"Отель Элеон","original_title":"","year":0,"duration":1485,"type":"serial","season":2,"episode":8,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/7b/55/7b556260a804536360e2ba3c40d1f24c.jpg","page_url":"https://rutube.ru/video/28f79113176660ff332ce8e21fc9f18d/","embed_url":"https://rutube.ru/play/embed/28f79113176660ff332ce8e21fc9f18d","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"bd76ec6f4b44dfdf5ec18f3e95f4d85f","title":"Отель Элеон","original_title":"","year":0,"duration":1475,"type":"serial","season":2,"episode":10,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/86/73/8673ea49c3fcf05dbb3f2ff6580df2b3.jpg","page_url":"https://rutube.ru/video/bd76ec6f4b44dfdf5ec18f3e95f4d85f/","embed_url":"https://rutube.ru/play/embed/bd76ec6f4b44dfdf5ec18f3e95f4d85f","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"47bc3a1916c1ade595df2986c153727b","title":"Отель Элеон","original_title":"","year":0,"duration":1478,"type":"serial","season":2,"episode":15,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/1c/8a/1c8a1f2cfd0c0760436e555db0204fac.jpg","page_url":"https://rutube.ru/video/47bc3a1916c1ade595df2986c153727b/","embed_url":"https://rutube.ru/play/embed/47bc3a1916c1ade595df2986c153727b","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"81338339075e7af86126c3dfc1d7799d","title":"Отель Элеон","original_title":"","year":0,"duration":1463,"type":"serial","season":2,"episode":18,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/8f/27/8f27d4d52e14e895e8e21155924720df.jpg","page_url":"https://rutube.ru/video/81338339075e7af86126c3dfc1d7799d/","embed_url":"https://rutube.ru/play/embed/81338339075e7af86126c3dfc1d7799d","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"7a7a5a401f271252109d1027e9c28df2","title":"Отель Элеон","original_title":"","year":0,"duration":1471,"type":"serial","season":2,"episode":19,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/15/21/1521729dc60a1421326fc2d333310343.jpg","page_url":"https://rutube.ru/video/7a7a5a401f271252109d1027e9c28df2/","embed_url":"https://rutube.ru/play/embed/7a7a5a401f271252109d1027e9c28df2","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"ce0884bb8163dd050ebb21b27c0f0a6f","title":"Отель Элеон","original_title":"","year":0,"duration":1554,"type":"serial","season":3,"episode":1,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/ae/d5/aed57237721157f2cdeaa1288ee258e8.jpg","page_url":"https://rutube.ru/video/ce0884bb8163dd050ebb21b27c0f0a6f/","embed_url":"https://rutube.ru/play/embed/ce0884bb8163dd050ebb21b27c0f0a6f","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"c0e0f50bb581b003acce391ceb4cee38","title":"Отель Элеон","original_title":"","year":0,"duration":1468,"type":"serial","season":3,"episode":2,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/67/3f/673f0e4afb03c424443548e46c06cb43.jpg","page_url":"https://rutube.ru/video/c0e0f50bb581b003acce391ceb4cee38/","embed_url":"https://rutube.ru/play/embed/c0e0f50bb581b003acce391ceb4cee38","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"3966da6d630154ab5cf51e2edb7ac87b","title":"Отель Элеон","original_title":"","year":0,"duration":1472,"type":"serial","season":3,"episode":4,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/da/97/da97663935177d0bd42cb904b7c236e6.jpg","page_url":"https://rutube.ru/video/3966da6d630154ab5cf51e2edb7ac87b/","embed_url":"https://rutube.ru/play/embed/3966da6d630154ab5cf51e2edb7ac87b","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"2fbba39e6baeadcecc9404023f36c18f","title":"Отель Элеон","original_title":"","year":0,"duration":1466,"type":"serial","season":3,"episode":6,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/98/b8/98b8405433699b53167717bf88a16c97.jpg","page_url":"https://rutube.ru/video/2fbba39e6baeadcecc9404023f36c18f/","embed_url":"https://rutube.ru/play/embed/2fbba39e6baeadcecc9404023f36c18f","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"b90730605bb106f9362afbb1a404ff59","title":"Отель Элеон","original_title":"","year":0,"duration":1472,"type":"serial","season":3,"episode":10,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/bf/0f/bf0f91fe60921f72a8cea035716bec83.jpg","page_url":"https://rutube.ru/video/b90730605bb106f9362afbb1a404ff59/","embed_url":"https://rutube.ru/play/embed/b90730605bb106f9362afbb1a404ff59","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"5ba6d24423205f5b5a8541fb55b8feb7","title":"Отель Элеон","original_title":"","year":0,"duration":1477,"type":"serial","season":3,"episode":11,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/25/c9/25c9a4fb92c1346c56db27f17e90be26.jpg","page_url":"https://rutube.ru/video/5ba6d24423205f5b5a8541fb55b8feb7/","embed_url":"https://rutube.ru/play/embed/5ba6d24423205f5b5a8541fb55b8feb7","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"5c5b39e99f1d2147d5803b7df7250fcf","title":"Отель Элеон","original_title":"","year":0,"duration":1474,"type":"serial","season":3,"episode":13,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/c0/3f/c03f0a644d3ca60504cd78124b90f2a5.jpg","page_url":"https://rutube.ru/video/5c5b39e99f1d2147d5803b7df7250fcf/","embed_url":"https://rutube.ru/play/embed/5c5b39e99f1d2147d5803b7df7250fcf","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"ff0a6560ecb7f97e7dc4be311c55a59b","title":"Отель Элеон","original_title":"","year":0,"duration":1474,"type":"serial","season":3,"episode":14,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/b9/a3/b9a358d4ed28fdba0fa4b02c3cdf3133.jpg","page_url":"https://rutube.ru/video/ff0a6560ecb7f97e7dc4be311c55a59b/","embed_url":"https://rutube.ru/play/embed/ff0a6560ecb7f97e7dc4be311c55a59b","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"d18868cf1f9f3ebb482590efaff97961","title":"Отель Элеон","original_title":"","year":0,"duration":1455,"type":"serial","season":3,"episode":17,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/e5/b2/e5b23c4085738dd1639f394a16ede869.jpg","page_url":"https://rutube.ru/video/d18868cf1f9f3ebb482590efaff97961/","embed_url":"https://rutube.ru/play/embed/d18868cf1f9f3ebb482590efaff97961","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"dd013df7b149de8905b18fdb63984f3c","title":"Отель Элеон","original_title":"","year":0,"duration":1433,"type":"serial","season":3,"episode":18,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/f1/45/f1451b15a003cc97fe105dccb8eab795.jpg","page_url":"https://rutube.ru/video/dd013df7b149de8905b18fdb63984f3c/","embed_url":"https://rutube.ru/play/embed/dd013df7b149de8905b18fdb63984f3c","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"99c5023256df9397488dd198a166f609","title":"Отель Элеон","original_title":"","year":0,"duration":1477,"type":"serial","season":3,"episode":19,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/6f/4e/6f4eb93470a802f9716d901a6aaebeed.jpg","page_url":"https://rutube.ru/video/99c5023256df9397488dd198a166f609/","embed_url":"https://rutube.ru/play/embed/99c5023256df9397488dd198a166f609","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"0749e6fe7fd54bbf3471c5644ecdcb22","title":"Отель Элеон","original_title":"","year":0,"duration":1463,"type":"serial","season":3,"episode":20,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/d3/86/d38608c8ac9416609608e086e1bcd940.jpg","page_url":"https://rutube.ru/video/0749e6fe7fd54bbf3471c5644ecdcb22/","embed_url":"https://rutube.ru/play/embed/0749e6fe7fd54bbf3471c5644ecdcb22","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"85aef2860239d964f50cdb5bf7e3d70a","title":"Отель Элеон","original_title":"","year":0,"duration":1636,"type":"serial","season":3,"episode":21,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/ac/25/ac2526b9ccdca0be79a0e65f442f8995.jpg","page_url":"https://rutube.ru/video/85aef2860239d964f50cdb5bf7e3d70a/","embed_url":"https://rutube.ru/play/embed/85aef2860239d964f50cdb5bf7e3d70a","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"5680ca66ddea4e66728201736ec46e99","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1445,"type":"serial","season":5,"episode":5,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-04-13/63/0b/630b360a63d51b19c56cbe69166876b6.jpg","page_url":"https://rutube.ru/video/5680ca66ddea4e66728201736ec46e99/","embed_url":"https://rutube.ru/play/embed/5680ca66ddea4e66728201736ec46e99","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"aaadf8b9cd68ed94ac28364a6a33e2a9","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1384,"type":"serial","season":5,"episode":9,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-04-17/1b/51/1b511e9207521c957d220216ba6cdbe2.jpg","page_url":"https://rutube.ru/video/aaadf8b9cd68ed94ac28364a6a33e2a9/","embed_url":"https://rutube.ru/play/embed/aaadf8b9cd68ed94ac28364a6a33e2a9","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"1f038f3e4e4772c5b37e4fbbd2a94316","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1423,"type":"serial","season":6,"episode":1,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-10-23/e8/c4/e8c44cf424ebcd22baeac586e47f1685.jpg","page_url":"https://rutube.ru/video/1f038f3e4e4772c5b37e4fbbd2a94316/","embed_url":"https://rutube.ru/play/embed/1f038f3e4e4772c5b37e4fbbd2a94316","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"0500888b68fd033a582e9982e03edc95","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1501,"type":"serial","season":6,"episode":10,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-10-23/fd/2e/fd2e79ed510ad754cbe8efee1993da27.jpg","page_url":"https://rutube.ru/video/0500888b68fd033a582e9982e03edc95/","embed_url":"https://rutube.ru/play/embed/0500888b68fd033a582e9982e03edc95","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"fd68f000a7ea713cd1a5d0aa7a0e0ef4","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1452,"type":"serial","season":6,"episode":11,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-10-26/de/ca/decacca4b30e25b98892d8907276b9f5.jpg","page_url":"https://rutube.ru/video/fd68f000a7ea713cd1a5d0aa7a0e0ef4/","embed_url":"https://rutube.ru/play/embed/fd68f000a7ea713cd1a5d0aa7a0e0ef4","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"f4ec9ba56828b1e6a1ddc1b84095db11","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1377,"type":"serial","season":6,"episode":15,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-10-26/13/28/132814c00ee0ffef1a9ac499890f3ed2.jpg","page_url":"https://rutube.ru/video/f4ec9ba56828b1e6a1ddc1b84095db11/","embed_url":"https://rutube.ru/play/embed/f4ec9ba56828b1e6a1ddc1b84095db11","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"7b4a385995eb9185b675ee7705fea53b","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1458,"type":"serial","season":6,"episode":17,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-10-26/f5/75/f5756374ceaa81980be4bfcb24756979.jpg","page_url":"https://rutube.ru/video/7b4a385995eb9185b675ee7705fea53b/","embed_url":"https://rutube.ru/play/embed/7b4a385995eb9185b675ee7705fea53b","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"85c2a4b07b0581d6d712150cf375f9fa","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1493,"type":"serial","season":6,"episode":18,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-10-26/67/8c/678c8418b7cc88bc53d6ee25370cbfbf.jpg","page_url":"https://rutube.ru/video/85c2a4b07b0581d6d712150cf375f9fa/","embed_url":"https://rutube.ru/play/embed/85c2a4b07b0581d6d712150cf375f9fa","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"c618ebf873d3f57bf25c91ab5f2e4683","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1444,"type":"serial","season":6,"episode":19,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-10-26/12/98/12982993c7b59d393e6cb52e3092d207.jpg","page_url":"https://rutube.ru/video/c618ebf873d3f57bf25c91ab5f2e4683/","embed_url":"https://rutube.ru/play/embed/c618ebf873d3f57bf25c91ab5f2e4683","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"7123f29f24ddc1915181b923e852fc14","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1538,"type":"serial","season":6,"episode":20,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-10-26/a7/45/a74584eafc8ba51c044b2c23bafd1548.jpg","page_url":"https://rutube.ru/video/7123f29f24ddc1915181b923e852fc14/","embed_url":"https://rutube.ru/play/embed/7123f29f24ddc1915181b923e852fc14","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"a61d70fb794a2225b9086b2437a2cf9b","title":"Папины дочки. Новые, 5 сезон, 1","original_title":"","year":0,"duration":2743,"type":"serial","season":5,"episode":1,"compilation":true,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-04-13/af/ca/afca087cb1cabe61f1cede5a717ca587.jpg","page_url":"https://rutube.ru/video/a61d70fb794a2225b9086b2437a2cf9b/","embed_url":"https://rutube.ru/play/embed/a61d70fb794a2225b9086b2437a2cf9b","origin":"Папины дочки","series_title":"Папины дочки. Новые, 5 сезон, 1"},{"id":"af05dd2a0d7bb41d62d5f664bdd742d7","title":"Черный список. На кухне: Нижний Новгород. Трапезная Ерема","original_title":"","year":0,"duration":2829,"type":"serial","season":5,"episode":2,"compilation":false,"official":true,"author":"Пятница","poster":"https://pic.rtbcdn.ru/video/2026-12-07/a0/e0/a0e05387a560fd31cbe6a8fe2d0a318d.jpg","page_url":"https://rutube.ru/video/af05dd2a0d7bb41d62d5f664bdd742d7/","embed_url":"https://rutube.ru/play/embed/af05dd2a0d7bb41d62d5f664bdd742d7","origin":"Кухня","series_title":"Черный список. На кухне: Нижний Новгород. Трапезная Ерема"}]};
-    });
-
     __define("src/online/providers/direct", function (module, exports, require) {
 /**
  * DirectUrlProvider - a single user supplied HTTPS link.
@@ -10805,6 +11220,587 @@ module.exports = {
   closeRutube: rutubeEmbed.close,
   embedOpen: embed.isOpen,
   rutubeOpen: rutubeEmbed.isOpen
+}
+    });
+
+    __define("src/online/core/rutube-title", function (module, exports, require) {
+/**
+ * TVSMART Online - RUTUBE title parser.
+ *
+ * RUTUBE titles are written by uploaders, not by an API schema, so the shapes
+ * are messy but repetitive. Verified real examples (2026-12-13):
+ *
+ *   "Бриллиантовая рука (комедия, реж. Леонид Гайдай, 1968 г.)"
+ *   "Бриллиантовая рука (4К, комедия, реж. Леонид Гайдай, 1968 г.)"
+ *   "Операция «Ы» и другие приключения Шурика (комедия, реж. ..., 1965 г.)"
+ *   "Москва слезам не верит, 1 серия (драма, реж. ..., 1979 г.)"
+ *   "Отель Элеон, 1 сезон, 2 серия | START"
+ *   "Во все тяжкие – 1 сезон 1 серия / Breaking Bad"
+ *   "Во все тяжкие 1 сезон 1 серия \"Пилот\""
+ *   "Кухня | Сезон 1 | Серия 1 - 5"
+ *   "Интерстеллар | Interstellar (2014, 4K)"
+ *
+ * Strategy: detect the season/episode marker first and remove exactly the
+ * matched fragment; then strip the parenthetical genre block, split a
+ * slash/pipe-separated original title, drop a trailing episode name in quotes,
+ * and finally strip wrapping quotes. Nothing is guessed: a missing piece stays
+ * empty.
+ *
+ * A "1 - 5" range is a compilation of several episodes in one record. Per the
+ * spec it is flagged, never split into separate episodes without timecodes.
+ *
+ * ES5 on purpose: this file is bundled into online.js for old TV browsers and
+ * is also required by the Node index builder.
+ */
+'use strict'
+
+function cleanTitle(raw) {
+  return String(raw === null || typeof raw === 'undefined' ? '' : raw)
+    .replace(/[\u00ab\u00bb\u201c\u201d]/g, '"')
+    .replace(/\s+/g, ' ')
+    .replace(/^\s+|\s+$/g, '')
+}
+
+/**
+ * Strip wrapping quotes and leftover separators from a parsed title.
+ */
+function polish(value) {
+  var text = cleanTitle(value)
+
+  // Wrapping quotes: "Фильм", «Фильм»
+  text = text.replace(/^"+\s*/, '').replace(/\s*"+$/, '')
+
+  // Leftover separators at the edges: ", ", " - ", "–"
+  text = text.replace(/^[\s,;:\-\u2013\u2014|\/]+/, '').replace(/[\s,;:\-\u2013\u2014|\/]+$/, '')
+
+  return cleanTitle(text)
+}
+
+var SEASON_PATTERNS = [
+  { re: /S(\d{1,2})\s*[._-]?\s*E(\d{1,3})/i, season: 1, episode: 2 },
+  { re: /(\d{1,2})\s*[xх]\s*(\d{1,3})/, season: 1, episode: 2 },
+  { re: /(\d{1,2})\s*сезон[а-я]*[\s,|]*(\d{1,3})\s*сери[яи]/i, season: 1, episode: 2 },
+  { re: /сезон\s*(\d{1,2})[\s,|]*сери[яи]\s*(\d{1,3})/i, season: 1, episode: 2 }
+]
+
+function parseRutubeTitle(raw) {
+  var text = cleanTitle(raw)
+  var out = {
+    title: '',
+    original_title: '',
+    year: 0,
+    season: 0,
+    episode: 0,
+    is_compilation: false
+  }
+
+  if (!text) return out
+
+  /* 1. Season / episode from the whole title. */
+
+  var matched = ''
+
+  for (var s = 0; s < SEASON_PATTERNS.length; s++) {
+    var pattern = SEASON_PATTERNS[s]
+    var found = text.match(pattern.re)
+
+    if (!found) continue
+
+    out.season = Number(found[pattern.season]) || 0
+    out.episode = Number(found[pattern.episode]) || 0
+    matched = found[0]
+    break
+  }
+
+  if (!matched) {
+    var onlyEpisode = text.match(/(\d{1,3})\s*(?:сери[яи]|эпизод|episode)/i)
+
+    if (onlyEpisode) {
+      out.episode = Number(onlyEpisode[1]) || 0
+      matched = onlyEpisode[0]
+    }
+  }
+
+  if (/(\d{1,3})\s*[-\u2013\u2014]\s*(\d{1,3})\s*сери[яи]/i.test(text) ||
+      /сери[яи]\s*(\d{1,3})\s*[-\u2013\u2014]\s*(\d{1,3})/i.test(text)) {
+    out.is_compilation = true
+  }
+
+  /* 2. Remove exactly the season/episode marker (and its leading comma). */
+
+  if (matched) {
+    var index = text.indexOf(matched)
+
+    if (index > -1) {
+      text = (text.slice(0, index) + ' ' + text.slice(index + matched.length))
+        .replace(/[\s,;]+\s*$/, '')
+    }
+  }
+
+  /* 3. Split off the parenthetical block(s) and read a year from them. */
+
+  var paren = text.match(/\(([^)]*)\)/)
+
+  if (paren) {
+    text = text.slice(0, text.indexOf('('))
+
+    var yearInParen = paren[1].match(/(1[89]\d{2}|20\d{2})/)
+
+    if (yearInParen) out.year = Number(yearInParen[1])
+  }
+
+  /* 4. Original title: "Русское / Original" or "Русское | Original". */
+
+  var originalCandidate = ''
+  var separator = text.match(/\s+[\/|]\s+/)
+
+  if (separator) {
+    var at = text.indexOf(separator[0])
+    var left = cleanTitle(text.slice(0, at))
+    var right = cleanTitle(text.slice(at + separator[0].length))
+
+    text = left
+
+    if (right && /[a-z]/i.test(right) && !/[\u0400-\u04ff]/.test(right)) originalCandidate = polish(right)
+  }
+  else if (text.indexOf('|') > -1) {
+    var parts = text.split('|')
+    var cleaned = []
+
+    for (var p = 0; p < parts.length; p++) {
+      var value = cleanTitle(parts[p])
+
+      if (value) cleaned.push(value)
+    }
+
+    text = cleaned[0] || ''
+
+    for (var i = 1; i < cleaned.length; i++) {
+      var part = cleaned[i]
+
+      if (/^(start|hd|fullhd|4k|uhd|оригинал|original)$/i.test(part)) continue
+      if (/сезон|сери[яи]/i.test(part)) continue
+
+      if (!originalCandidate && /[a-z]/i.test(part) && !/[\u0400-\u04ff]/.test(part)) {
+        originalCandidate = polish(part)
+      }
+    }
+  }
+
+  /* 5. Drop a trailing quoted episode name: ... 1 серия "Пилот". */
+
+  text = text.replace(/\s+"[^"]*"\s*$/, ' ')
+
+  /* 6. Year fallback outside the parentheses. */
+
+  if (!out.year) {
+    var bareYear = text.match(/(?:^|[\s|,])((?:1[89]|20)\d{2})(?=$|[\s|,)])/)
+
+    if (bareYear) {
+      out.year = Number(bareYear[1])
+      text = text.replace(bareYear[0], ' ')
+    }
+  }
+
+  out.title = polish(text)
+  out.original_title = originalCandidate
+
+  return out
+}
+
+/**
+ * Group key for a serial: its clean title without episode numbers.
+ */
+function seriesTitle(raw) {
+  return parseRutubeTitle(raw).title || cleanTitle(raw)
+}
+
+module.exports = {
+  cleanTitle: cleanTitle,
+  polish: polish,
+  parse: parseRutubeTitle,
+  seriesTitle: seriesTitle
+}
+    });
+
+    __define("src/online/core/rutube-search", function (module, exports, require) {
+/**
+ * TVSMART Online - RUTUBE live search primitives.
+ *
+ * WHY THIS MODULE EXISTS
+ * ----------------------
+ * RUTUBE publishes a real public search API (`/api/search/video/`) that returns
+ * full-length films with real `duration`, `author`, `is_official` and stable
+ * 32-hex ids. That API is the only dynamic discovery interface RUTUBE offers,
+ * and this module is the single place that builds the request, filters the
+ * answer and ranks it. The provider and the index builder share it so they
+ * never disagree about what a RUTUBE result means.
+ *
+ * TRANSPORT
+ * ---------
+ * `rutube.ru/api/...` sends no `Access-Control-Allow-Origin` for a foreign
+ * origin, so a browser page cannot read it with fetch/XHR. TVSMART therefore
+ * asks Lampa.Reguest.native: on Android the request is made by the TV shell's
+ * native HTTP client and CORS does not apply. Node tools call the same official
+ * URL directly. No server, proxy or relay belongs to this project.
+ *
+ * A failed request is returned honestly with `code: 'cors'` or `network`, so
+ * the UI can offer the official search page instead of an empty list.
+ *
+ * NOTHING HERE IS A CATALOG. It is a per-query request; results are not stored
+ * as a static data file and are never limited to rutube-index.json.
+ *
+ * ES5 on purpose: bundled into online.js for old TV browsers and also required
+ * by the Node build tools.
+ */
+'use strict'
+
+var rutubeTitle = require("src/online/core/rutube-title")
+
+var API_ORIGIN = 'https://rutube.ru'
+var API_PATH = '/api/search/video/'
+
+// A full-length film. 50 minutes is the same gate the index builder uses, so a
+// 52-minute film is kept while trailers and clips are thrown away.
+var MIN_MOVIE_SECONDS = 50 * 60
+
+// Words that mark an upload as a trailer/clip/episode rather than the film.
+// They are checked on the normalised title, never on the author.
+var NOISE = /(^|[\s(])(трейлер|trailer|тизер|teaser|обзор|реакция|нарезка|лучшие моменты|фрагмент|отрывок|интервью|премьера|анонс|shorts|клип|серия|сезон|сериал|сериях|серий)([\s).,!|/]|$)/i
+
+/* ------------------------------------------------------------------ */
+/* Request                                                            */
+/* ------------------------------------------------------------------ */
+
+/**
+ * The official search URL for one query.
+ *
+ * @param {string} query free text (title, optionally with year)
+ * @param {object} options {limit, page}
+ * @returns {string}
+ */
+function apiUrl(query, options) {
+  options = options || {}
+
+  var limit = Math.max(1, Math.min(50, Number(options.limit) || 50))
+  var page = Math.max(1, Number(options.page) || 1)
+
+  return API_ORIGIN + API_PATH +
+    '?query=' + encodeURIComponent(String(query || '')) +
+    '&limit=' + limit +
+    '&page=' + page +
+    '&content_type=video' +
+    '&format=json'
+}
+
+/**
+ * Turn the official URL into a request the current environment can read.
+ *
+ * A `base` may be:
+ *   - empty                      -> the official URL (works only without CORS,
+ *                                   e.g. Node or a non-enforcing WebView);
+ *   - contains "{url}"           -> placeholder for the encoded official URL;
+ *   - contains "{query}"         -> path-mirroring proxy, placeholders
+ *                                   {query}/{page}/{limit} are filled in;
+ *   - ends with "=" or "?url="   -> the official URL is appended encoded
+ *                                   (allorigins / worker style);
+ *   - anything else              -> "?url=<encoded>" is appended.
+ *
+ * The TVSMART runtime does not use `base`: the provider always requests the
+ * official URL through Lampa.Reguest.native. Kept for the Node index builder.
+ *
+ * @param {string} fullUrl official API URL
+ * @param {object} options {base, query, page, limit}
+ * @returns {string}
+ */
+function transportUrl(fullUrl, options) {
+  options = options || {}
+
+  var base = String(options.base || '').replace(/^\s+|\s+$/g, '')
+
+  if (!base) return fullUrl
+
+  var encoded = encodeURIComponent(fullUrl)
+
+  if (base.indexOf('{url}') > -1) return base.replace(/\{url\}/g, encoded)
+
+  if (base.indexOf('{query}') > -1) {
+    return base
+      .replace(/\{query\}/g, encodeURIComponent(String(options.query || '')))
+      .replace(/\{page\}/g, String(Number(options.page) || 1))
+      .replace(/\{limit\}/g, String(Number(options.limit) || 50))
+  }
+
+  if (/[?&]url=$/.test(base) || /=$/.test(base)) return base + encoded
+
+  return base + (base.indexOf('?') > -1 ? '&' : '?') + 'url=' + encoded
+}
+
+/**
+ * Read the JSON out of a relay answer. Public relays wrap the payload
+ * differently (`{contents: "<json>"}`, `{data: {...}}`, or raw JSON), so all
+ * three shapes are accepted and anything else is rejected instead of guessed.
+ *
+ * @param {*} body parsed JSON or a raw string
+ * @returns {object|null} the RUTUBE payload
+ */
+function unwrap(body) {
+  var value = body
+
+  if (typeof value === 'string') {
+    try { value = JSON.parse(value) }
+    catch (e) { return null }
+  }
+
+  if (!value || typeof value !== 'object') return null
+
+  if (typeof value.results !== 'undefined') return value
+
+  if (typeof value.contents === 'string') return unwrap(value.contents)
+  if (value.contents && typeof value.contents === 'object') return unwrap(value.contents)
+
+  if (value.data && typeof value.data === 'object') return unwrap(value.data)
+
+  return null
+}
+
+/* ------------------------------------------------------------------ */
+/* Filtering                                                          */
+/* ------------------------------------------------------------------ */
+
+function isBlocked(video) {
+  if (!video || !video.id) return true
+  if (video.is_deleted === true) return true
+  if (video.is_hidden === true) return true
+  if (video.is_paid === true) return true
+  if (video.is_locked === true) return true
+  if (video.is_adult === true) return true
+  if (video.is_audio === true) return true
+  if (video.is_livestream === true) return true
+  if (video.is_on_air === true) return true
+
+  return false
+}
+
+function isNoise(title) {
+  return NOISE.test(rutubeTitle.cleanTitle(title))
+}
+
+/* ------------------------------------------------------------------ */
+/* Ranking                                                            */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Normalise a title for comparison: lowercase, ё -> е, punctuation to spaces.
+ * Duplicates core/util.normalizeTitle without requiring it, so the Node tools
+ * can use this module on its own.
+ */
+function normalize(value) {
+  return String(value || '')
+    .toLowerCase()
+    .replace(/\u0451/g, 'е')
+    .replace(/[^a-zа-я0-9]+/g, ' ')
+    .replace(/^\s+|\s+$/g, '')
+}
+
+/**
+ * How well does one search result answer the card?
+ *
+ * The score is deliberately simple and explainable: an exact title beats a
+ * prefix, a prefix beats a substring, a matching year adds, a conflicting year
+ * removes enough to push the record below any exact match. Duration only
+ * breaks ties between records that already share a title.
+ *
+ * @param {object} record normalised record
+ * @param {object} query  {title, year}
+ * @returns {{score:number, reasons:Array<string>}}
+ */
+function scoreOf(record, query) {
+  var reasons = []
+  var wanted = normalize(query && (query.title || query.name || query.original_title))
+  var names = [normalize(record.title)]
+
+  if (record.original_title) names.push(normalize(record.original_title))
+
+  var score = 0
+  var best = ''
+
+  for (var i = 0; i < names.length; i++) {
+    var name = names[i]
+
+    if (!name) continue
+
+    if (wanted && name === wanted) {
+      score = Math.max(score, 82)
+      best = 'exact'
+      continue
+    }
+
+    if (wanted && name.indexOf(wanted) === 0) {
+      score = Math.max(score, 64)
+      if (!best) best = 'prefix'
+      continue
+    }
+
+    if (wanted && name.indexOf(wanted) > -1) {
+      score = Math.max(score, 52)
+      if (!best) best = 'contains'
+    }
+  }
+
+  if (best === 'exact') reasons.push('название совпало точно')
+  else if (best === 'prefix') reasons.push('название начинается с искомого')
+  else if (best === 'contains') reasons.push('название содержит искомое')
+  else {
+    reasons.push('название отличается от карточки')
+    score -= 30
+  }
+
+  var wantedYear = parseInt(query && query.year, 10) || 0
+  var recordYear = parseInt(record.year, 10) || 0
+
+  if (wantedYear && recordYear) {
+    if (wantedYear === recordYear) {
+      score += 12
+      reasons.push('год совпал (' + recordYear + ')')
+    }
+    else if (Math.abs(wantedYear - recordYear) === 1) {
+      score += 3
+      reasons.push('год отличается на 1 (' + recordYear + ')')
+    }
+    else {
+      score -= 40
+      reasons.push('год не совпал (' + recordYear + ' вместо ' + wantedYear + ')')
+    }
+  }
+
+  if (record.official === true) {
+    score += 5
+    reasons.push('официальная запись')
+  }
+
+  // A real feature is roughly 75–210 minutes. A record that barely passes the
+  // 50-minute gate is usually a clip, an ASMR loop or a cut-down upload, so it
+  // must not outrank the actual film on an identical title.
+  if (record.duration < 75 * 60) {
+    score -= 14
+    reasons.push('короче полнометражного фильма (' + Math.round(record.duration / 60) + ' мин)')
+  }
+  else if (record.duration > 210 * 60) {
+    score -= 4
+    reasons.push('длинная запись, возможно сборник')
+  }
+  else {
+    score += 4
+  }
+
+  return { score: Math.max(0, Math.min(100, score)), reasons: reasons }
+}
+
+/* ------------------------------------------------------------------ */
+/* Mapping                                                            */
+/* ------------------------------------------------------------------ */
+
+/**
+ * One `/api/search/video/` item -> an index-shaped movie record.
+ * `null` means "do not offer": the same rules as the index builder.
+ *
+ * @param {object} video
+ * @param {string} origin
+ * @returns {object|null}
+ */
+function toRecord(video, origin) {
+  if (isBlocked(video)) return null
+
+  var duration = Number(video.duration) || 0
+
+  if (duration < MIN_MOVIE_SECONDS) return null
+
+  var rawTitle = rutubeTitle.cleanTitle(video.title)
+
+  if (!rawTitle || isNoise(rawTitle)) return null
+
+  var parsed = rutubeTitle.parse(rawTitle)
+  var title = parsed.title || rawTitle
+  var author = video.author && video.author.name ? rutubeTitle.cleanTitle(video.author.name) : ''
+
+  return {
+    id: String(video.id),
+    title: title,
+    original_title: parsed.original_title || '',
+    year: parsed.year || 0,
+    duration: Math.round(duration),
+    type: 'movie',
+    season: 0,
+    episode: 0,
+    compilation: parsed.is_compilation === true,
+    official: video.is_official === true,
+    author: author,
+    poster: video.thumbnail_url || '',
+    page_url: 'https://rutube.ru/video/' + video.id + '/',
+    embed_url: 'https://rutube.ru/play/embed/' + video.id,
+    origin: origin || 'live'
+  }
+}
+
+/**
+ * Public payload -> ranked, de-duplicated movie records.
+ * No cap: every publishable result is returned (the API page size is the only
+ * bound), so the list is never restricted to rutube-index.json.
+ *
+ * @param {object} payload RUTUBE search answer
+ * @param {object} query   {title, year}
+ * @returns {Array<object>}
+ */
+function records(payload, query) {
+  var list = payload && payload.results
+  var out = []
+  var seen = {}
+
+  if (!list || !list.length) return out
+
+  for (var i = 0; i < list.length; i++) {
+    var record = toRecord(list[i], 'live')
+
+    if (!record) continue
+    if (seen[record.id]) continue
+
+    seen[record.id] = true
+
+    var verdict = scoreOf(record, query)
+
+    record.match = {
+      score: verdict.score,
+      method: 'rutube-live',
+      reasons: verdict.reasons
+    }
+
+    out.push(record)
+  }
+
+  out.sort(function (a, b) {
+    if (b.match.score !== a.match.score) return b.match.score - a.match.score
+    if (a.official !== b.official) return a.official ? -1 : 1
+
+    return Math.abs(110 * 60 - a.duration) - Math.abs(110 * 60 - b.duration)
+  })
+
+  return out
+}
+
+module.exports = {
+  API_ORIGIN: API_ORIGIN,
+  API_PATH: API_PATH,
+  MIN_MOVIE_SECONDS: MIN_MOVIE_SECONDS,
+  apiUrl: apiUrl,
+  transportUrl: transportUrl,
+  unwrap: unwrap,
+  isBlocked: isBlocked,
+  isNoise: isNoise,
+  normalize: normalize,
+  scoreOf: scoreOf,
+  toRecord: toRecord,
+  records: records
 }
     });
 
@@ -12108,206 +13104,6 @@ module.exports = {
   filesOf: filesOf,
   expiresAt: expiresAt,
   playable: playable
-}
-    });
-
-    __define("src/online/core/rutube-title", function (module, exports, require) {
-/**
- * TVSMART Online - RUTUBE title parser.
- *
- * RUTUBE titles are written by uploaders, not by an API schema, so the shapes
- * are messy but repetitive. Verified real examples (2026-12-13):
- *
- *   "Бриллиантовая рука (комедия, реж. Леонид Гайдай, 1968 г.)"
- *   "Бриллиантовая рука (4К, комедия, реж. Леонид Гайдай, 1968 г.)"
- *   "Операция «Ы» и другие приключения Шурика (комедия, реж. ..., 1965 г.)"
- *   "Москва слезам не верит, 1 серия (драма, реж. ..., 1979 г.)"
- *   "Отель Элеон, 1 сезон, 2 серия | START"
- *   "Во все тяжкие – 1 сезон 1 серия / Breaking Bad"
- *   "Во все тяжкие 1 сезон 1 серия \"Пилот\""
- *   "Кухня | Сезон 1 | Серия 1 - 5"
- *   "Интерстеллар | Interstellar (2014, 4K)"
- *
- * Strategy: detect the season/episode marker first and remove exactly the
- * matched fragment; then strip the parenthetical genre block, split a
- * slash/pipe-separated original title, drop a trailing episode name in quotes,
- * and finally strip wrapping quotes. Nothing is guessed: a missing piece stays
- * empty.
- *
- * A "1 - 5" range is a compilation of several episodes in one record. Per the
- * spec it is flagged, never split into separate episodes without timecodes.
- *
- * ES5 on purpose: this file is bundled into online.js for old TV browsers and
- * is also required by the Node index builder.
- */
-'use strict'
-
-function cleanTitle(raw) {
-  return String(raw === null || typeof raw === 'undefined' ? '' : raw)
-    .replace(/[\u00ab\u00bb\u201c\u201d]/g, '"')
-    .replace(/\s+/g, ' ')
-    .replace(/^\s+|\s+$/g, '')
-}
-
-/**
- * Strip wrapping quotes and leftover separators from a parsed title.
- */
-function polish(value) {
-  var text = cleanTitle(value)
-
-  // Wrapping quotes: "Фильм", «Фильм»
-  text = text.replace(/^"+\s*/, '').replace(/\s*"+$/, '')
-
-  // Leftover separators at the edges: ", ", " - ", "–"
-  text = text.replace(/^[\s,;:\-\u2013\u2014|\/]+/, '').replace(/[\s,;:\-\u2013\u2014|\/]+$/, '')
-
-  return cleanTitle(text)
-}
-
-var SEASON_PATTERNS = [
-  { re: /S(\d{1,2})\s*[._-]?\s*E(\d{1,3})/i, season: 1, episode: 2 },
-  { re: /(\d{1,2})\s*[xх]\s*(\d{1,3})/, season: 1, episode: 2 },
-  { re: /(\d{1,2})\s*сезон[а-я]*[\s,|]*(\d{1,3})\s*сери[яи]/i, season: 1, episode: 2 },
-  { re: /сезон\s*(\d{1,2})[\s,|]*сери[яи]\s*(\d{1,3})/i, season: 1, episode: 2 }
-]
-
-function parseRutubeTitle(raw) {
-  var text = cleanTitle(raw)
-  var out = {
-    title: '',
-    original_title: '',
-    year: 0,
-    season: 0,
-    episode: 0,
-    is_compilation: false
-  }
-
-  if (!text) return out
-
-  /* 1. Season / episode from the whole title. */
-
-  var matched = ''
-
-  for (var s = 0; s < SEASON_PATTERNS.length; s++) {
-    var pattern = SEASON_PATTERNS[s]
-    var found = text.match(pattern.re)
-
-    if (!found) continue
-
-    out.season = Number(found[pattern.season]) || 0
-    out.episode = Number(found[pattern.episode]) || 0
-    matched = found[0]
-    break
-  }
-
-  if (!matched) {
-    var onlyEpisode = text.match(/(\d{1,3})\s*(?:сери[яи]|эпизод|episode)/i)
-
-    if (onlyEpisode) {
-      out.episode = Number(onlyEpisode[1]) || 0
-      matched = onlyEpisode[0]
-    }
-  }
-
-  if (/(\d{1,3})\s*[-\u2013\u2014]\s*(\d{1,3})\s*сери[яи]/i.test(text) ||
-      /сери[яи]\s*(\d{1,3})\s*[-\u2013\u2014]\s*(\d{1,3})/i.test(text)) {
-    out.is_compilation = true
-  }
-
-  /* 2. Remove exactly the season/episode marker (and its leading comma). */
-
-  if (matched) {
-    var index = text.indexOf(matched)
-
-    if (index > -1) {
-      text = (text.slice(0, index) + ' ' + text.slice(index + matched.length))
-        .replace(/[\s,;]+\s*$/, '')
-    }
-  }
-
-  /* 3. Split off the parenthetical block(s) and read a year from them. */
-
-  var paren = text.match(/\(([^)]*)\)/)
-
-  if (paren) {
-    text = text.slice(0, text.indexOf('('))
-
-    var yearInParen = paren[1].match(/(1[89]\d{2}|20\d{2})/)
-
-    if (yearInParen) out.year = Number(yearInParen[1])
-  }
-
-  /* 4. Original title: "Русское / Original" or "Русское | Original". */
-
-  var originalCandidate = ''
-  var separator = text.match(/\s+[\/|]\s+/)
-
-  if (separator) {
-    var at = text.indexOf(separator[0])
-    var left = cleanTitle(text.slice(0, at))
-    var right = cleanTitle(text.slice(at + separator[0].length))
-
-    text = left
-
-    if (right && /[a-z]/i.test(right) && !/[\u0400-\u04ff]/.test(right)) originalCandidate = polish(right)
-  }
-  else if (text.indexOf('|') > -1) {
-    var parts = text.split('|')
-    var cleaned = []
-
-    for (var p = 0; p < parts.length; p++) {
-      var value = cleanTitle(parts[p])
-
-      if (value) cleaned.push(value)
-    }
-
-    text = cleaned[0] || ''
-
-    for (var i = 1; i < cleaned.length; i++) {
-      var part = cleaned[i]
-
-      if (/^(start|hd|fullhd|4k|uhd|оригинал|original)$/i.test(part)) continue
-      if (/сезон|сери[яи]/i.test(part)) continue
-
-      if (!originalCandidate && /[a-z]/i.test(part) && !/[\u0400-\u04ff]/.test(part)) {
-        originalCandidate = polish(part)
-      }
-    }
-  }
-
-  /* 5. Drop a trailing quoted episode name: ... 1 серия "Пилот". */
-
-  text = text.replace(/\s+"[^"]*"\s*$/, ' ')
-
-  /* 6. Year fallback outside the parentheses. */
-
-  if (!out.year) {
-    var bareYear = text.match(/(?:^|[\s|,])((?:1[89]|20)\d{2})(?=$|[\s|,)])/)
-
-    if (bareYear) {
-      out.year = Number(bareYear[1])
-      text = text.replace(bareYear[0], ' ')
-    }
-  }
-
-  out.title = polish(text)
-  out.original_title = originalCandidate
-
-  return out
-}
-
-/**
- * Group key for a serial: its clean title without episode numbers.
- */
-function seriesTitle(raw) {
-  return parseRutubeTitle(raw).title || cleanTitle(raw)
-}
-
-module.exports = {
-  cleanTitle: cleanTitle,
-  polish: polish,
-  parse: parseRutubeTitle,
-  seriesTitle: seriesTitle
 }
     });
 

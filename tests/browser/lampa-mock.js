@@ -117,6 +117,7 @@
   window.__components_get = {}
   window.__components = {}
   window.__params = {}
+  window.__nativeRequests = []
   window.__video = { currentTime: 0, duration: 0, videoWidth: 1920, videoHeight: 1080 }
 
   var Noty = {
@@ -163,6 +164,28 @@
     }
   }
 
+  // Lampa.Reguest.native: on Android Lampa uses its native HTTP client, here
+  // fetch() stands in for it so the plugin's transport code is really executed.
+  var Reguest = function () {
+    this.timeout = function () {}
+    this.clear = function () {}
+    this.errorDecode = function (xhr) {
+      return xhr && xhr.message ? xhr.message : 'сетевая ошибка'
+    }
+    this.native = function (url, complete, error) {
+      window.__nativeRequests.push(url)
+
+      fetch(url).then(function (response) {
+        if (!response.ok) throw new Error('HTTP ' + response.status)
+        return response.text()
+      }).then(function (text) {
+        complete(text)
+      }).catch(function (e) {
+        error({ status: 0, message: String(e && e.message ? e.message : e) }, 'network')
+      })
+    }
+  }
+
   var SettingsApi = {
     addComponent: function (data) {
       window.__components[data.component] = data
@@ -184,6 +207,7 @@
     Player: Player,
     PlayerVideo: PlayerVideo,
     SettingsApi: SettingsApi,
+    Reguest: Reguest,
     Platform: {
       get: function () { return 'browser' },
       version: function () { return 'test' },

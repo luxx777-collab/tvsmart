@@ -133,8 +133,7 @@ async function json(url) {
 }
 
 function searchUrl(query, page, perPage) {
-  return 'https://rutube.ru/api/search/video/?query=' + encodeURIComponent(query) +
-    '&limit=' + perPage + '&page=' + page
+  return rutubeSearch.apiUrl(query, { limit: perPage, page: page })
 }
 
 function videoUrl(id) {
@@ -144,6 +143,11 @@ function videoUrl(id) {
 // Title/year/season parsing lives in the shared module so the browser provider
 // and this Node builder never disagree about what a RUTUBE title means.
 const rutubeTitle = require(path.join(ROOT, 'src', 'online', 'core', 'rutube-title.js'))
+
+// The request shape, the filters and the record mapping are shared with the
+// runtime provider (core/rutube-search.js), so a live search and a rebuilt
+// index describe a RUTUBE result in exactly the same way.
+const rutubeSearch = require(path.join(ROOT, 'src', 'online', 'core', 'rutube-search.js'))
 
 function yearOf(text) {
   return rutubeTitle.parse(text).year || 0

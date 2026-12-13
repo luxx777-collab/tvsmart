@@ -446,6 +446,71 @@ async function load(page, base, plugin, params) {
     assert.ok(/Тестовый сериал \(2019\) сезон 2 серия 7/.test(seriesQuery), seriesQuery)
     ok('VK Video query uses the chosen season and episode: ' + seriesQuery)
 
+    // --- dynamic RUTUBE search ----------------------------------------
+    assert.ok(titles.indexOf('Искать в RUTUBE') > -1, 'missing card menu item: Искать в RUTUBE')
+
+    // No relay and no own server: the plugin must ask the official API through
+    // Lampa.Reguest.native. The network layer is faked so provider code runs.
+    await page.route('https://rutube.ru/api/search/video/**', route => {
+      route.fulfill({
+        status: 200,
+        headers: { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*' },
+        body: JSON.stringify({
+          results: [{
+            id: '3803df2d3bf704500ae5680370b55680',
+            title: 'Тестовый фильм (2024) / Test Movie',
+            duration: 9960,
+            is_official: true,
+            author: { name: 'Кино' },
+            thumbnail_url: 'https://pic.rtbcdn.ru/x.jpg',
+            is_hidden: false,
+            is_deleted: false
+          }]
+        })
+      })
+    })
+
+    await page.evaluate(() => {
+      window.__select = null
+      window.__nativeRequests = []
+    })
+
+    await page.evaluate(() => $('[data-tvsmart-online-button]').first().trigger('hover:enter'))
+    await page.evaluate(() => window.__choose('Искать в RUTUBE'))
+    await page.waitForFunction('window.__select && window.__select.title && /RUTUBE/.test(window.__select.title) && /найдено 1/.test(window.__select.title)', null, { timeout: 30000 })
+
+    const rutubeTitles = await page.evaluate(() => window.__titles())
+
+    assert.ok(rutubeTitles.some(title => /Тестовый фильм \(2024\)/.test(title)), rutubeTitles.join(' | '))
+    assert.ok(rutubeTitles.indexOf('Открыть поиск на rutube.ru') > -1, 'missing official search page escape hatch')
+    const nativeUrls = await page.evaluate(() => window.__nativeRequests || [])
+
+    assert.ok(nativeUrls.some(url => /^https:\/\/rutube\.ru\/api\/search\/video\//.test(url)), nativeUrls.join(' | '))
+    ok('RUTUBE live search uses Lampa.Reguest.native on the official API and lists the film')
+
+    // Selecting a result must open the official embed layer. The embed URL is
+    // mocked so the assertion checks the plugin's own behaviour, not RUTUBE's
+    // network. Real playback is proven separately by tests/playback-check.js.
+    await page.route('https://rutube.ru/play/embed/**', route => {
+      route.fulfill({ status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8' }, body: '<!doctype html><title>RUTUBE embed mock</title>' })
+    })
+
+    await page.evaluate(() => window.__choose('Тестовый фильм (2024)'))
+    await page.waitForFunction('!!document.querySelector(".tvsmart-rutube__frame")', null, { timeout: 15000 })
+
+    const rutubeLiveSrc = await page.evaluate(() => {
+      const frame = document.querySelector('.tvsmart-rutube__frame')
+      return frame ? frame.getAttribute('src') : ''
+    })
+
+    assert.ok(/^https:\/\/rutube\.ru\/play\/embed\/3803df2d3bf704500ae5680370b55680/.test(rutubeLiveSrc), rutubeLiveSrc)
+    ok('chosen live RUTUBE film opens the official embed player')
+
+    await page.evaluate(() => {
+      const button = document.querySelector('.tvsmart-rutube__close')
+      if (button) button.click()
+    })
+
     // Return to the first card so the rest of the flow keeps its menu.
     await page.evaluate(() => $('[data-tvsmart-online-button]').first().trigger('hover:enter'))
 

@@ -368,6 +368,111 @@ test('rutube-title: season/episode markers are read, a range is a compilation', 
 })
 
 /* ------------------------------------------------------------------ */
+/* Live search primitives                                             */
+/* ------------------------------------------------------------------ */
+
+const rutubeSearch = require('../src/online/core/rutube-search')
+
+test('rutube-search: the official URL carries the query and a bounded page size', () => {
+  const url = rutubeSearch.apiUrl('Дюна 2 2024', { limit: 50 })
+  const parsed = new URL(url)
+
+  assert.strictEqual(parsed.origin + parsed.pathname, 'https://rutube.ru/api/search/video/')
+  assert.strictEqual(parsed.searchParams.get('query'), 'Дюна 2 2024')
+  assert.strictEqual(parsed.searchParams.get('limit'), '50')
+  assert.strictEqual(parsed.searchParams.get('page'), '1')
+})
+
+test('rutube-search: a relay with {url} receives the encoded official URL', () => {
+  const full = rutubeSearch.apiUrl('Барби', { limit: 5 })
+  const relayed = rutubeSearch.transportUrl(full, { base: 'https://r.example/?url={url}' })
+
+  assert.ok(relayed.indexOf('https://r.example/?url=') === 0)
+  assert.strictEqual(decodeURIComponent(relayed.split('?url=')[1]), full)
+})
+
+test('rutube-search: a mirror relay gets query/page/limit placeholders', () => {
+  const relayed = rutubeSearch.transportUrl('https://rutube.ru/api/search/video/?query=x', {
+    base: 'https://r.example/api/search/video/?query={query}&page={page}&limit={limit}',
+    query: 'Дюна 2',
+    page: 2,
+    limit: 30
+  })
+
+  assert.strictEqual(relayed, 'https://r.example/api/search/video/?query=' +
+    encodeURIComponent('Дюна 2') + '&page=2&limit=30')
+})
+
+test('rutube-search: an empty base keeps the official URL', () => {
+  const full = rutubeSearch.apiUrl('Барби')
+  assert.strictEqual(rutubeSearch.transportUrl(full, { base: '' }), full)
+})
+
+test('rutube-search: relay wrappers in every documented shape are unwrapped', () => {
+  const payload = { count: 1, results: [{ id: 'x' }] }
+
+  assert.deepStrictEqual(rutubeSearch.unwrap(payload), payload)
+  assert.deepStrictEqual(rutubeSearch.unwrap(JSON.stringify(payload)), payload)
+  assert.deepStrictEqual(rutubeSearch.unwrap({ contents: JSON.stringify(payload) }), payload)
+  assert.deepStrictEqual(rutubeSearch.unwrap({ data: payload }), payload)
+  assert.strictEqual(rutubeSearch.unwrap({ error: 'nope' }), null)
+})
+
+test('rutube-search: clips, live, paid, hidden and adult records are dropped', () => {
+  const blocked = [
+    { id: 'a', duration: 6000, is_paid: true },
+    { id: 'b', duration: 6000, is_hidden: true },
+    { id: 'c', duration: 6000, is_adult: true },
+    { id: 'd', duration: 6000, is_livestream: true },
+    { id: 'e', duration: 120 }
+  ]
+
+  for (const video of blocked) assert.strictEqual(rutubeSearch.toRecord(video, 't'), null, JSON.stringify(video))
+})
+
+test('rutube-search: a trailer title is not offered as a film', () => {
+  assert.strictEqual(rutubeSearch.toRecord({ id: 'a', title: 'Дюна 2 — трейлер', duration: 9000 }, 't'), null)
+})
+
+test('rutube-search: a 52-minute film is kept, a 40-minute clip is not', () => {
+  const film = rutubeSearch.toRecord({ id: 'a'.repeat(32), title: 'Фильм (2020)', duration: 52 * 60 }, 't')
+  const clip = rutubeSearch.toRecord({ id: 'b'.repeat(32), title: 'Фильм (2020)', duration: 40 * 60 }, 't')
+
+  assert.ok(film)
+  assert.strictEqual(film.type, 'movie')
+  assert.strictEqual(film.embed_url, 'https://rutube.ru/play/embed/' + 'a'.repeat(32))
+  assert.strictEqual(clip, null)
+})
+
+test('rutube-search: ranking prefers the exact title with the matching year', () => {
+  const payload = {
+    results: [
+      { id: '1'.repeat(32), title: 'Интерстеллар: другое кино (2014)', duration: 10144 },
+      { id: '2'.repeat(32), title: 'Интерстеллар (2014)', duration: 10144 },
+      { id: '3'.repeat(32), title: 'Интерстеллар (2014)', duration: 3600 }
+    ]
+  }
+
+  const list = rutubeSearch.records(payload, { title: 'Интерстеллар', year: '2014' })
+
+  assert.strictEqual(list.length, 3)
+  assert.strictEqual(list[0].id, '2'.repeat(32), 'exact full-length film must win')
+  assert.ok(list[0].match.score >= list[1].match.score)
+})
+
+test('rutube-search: no result is dropped because of an index file', () => {
+  const results = []
+
+  for (let i = 0; i < 40; i++) {
+    results.push({ id: String(i).padStart(32, '0'), title: 'Фильм ' + i + ' (2021)', duration: 6000 })
+  }
+
+  const list = rutubeSearch.records({ results }, { title: 'Фильм', year: '2021' })
+
+  assert.strictEqual(list.length, 40, 'every publishable result must survive')
+})
+
+/* ------------------------------------------------------------------ */
 /* Player message contract                                            */
 /* ------------------------------------------------------------------ */
 

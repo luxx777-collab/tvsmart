@@ -19,7 +19,9 @@ var lampaInput = require('./core/lampa-input')
 var player = require('./player')
 var providers = require('./providers/index')
 
-var VERSION = '1.2.0'
+var rutube = require('./providers/rutube')
+
+var VERSION = '1.3.0'
 
 var entry = {
   menu: null,
@@ -610,6 +612,177 @@ function launchVkVideoSearch(card) {
   return true
 }
 
+function rutubeQuery(card) {
+  var parts = [cardTitle(card)]
+  var year = cardYear(card)
+
+  if (year) parts.push(year)
+
+  var remembered = seriesRemembered(card)
+
+  if (remembered && remembered.season) {
+    parts.push('сезон ' + remembered.season)
+
+    if (remembered.episode) parts.push('серия ' + remembered.episode)
+  }
+
+  return parts.join(' ')
+}
+
+function rutubeSearchPageUrl(query) {
+  return 'https://rutube.ru/search/?query=' + encodeURIComponent(query)
+}
+
+function openExternalPage(url, title) {
+  try {
+    if (window.Lampa && window.Lampa.Platform && util.isFunction(window.Lampa.Platform.open)) {
+      window.Lampa.Platform.open(url)
+      return true
+    }
+  }
+  catch (e) { /* fall through */ }
+
+  try {
+    var opened = window.open(url, '_blank')
+
+    if (opened) return true
+  }
+  catch (e) { /* ignore */ }
+
+  notify('Откройте вручную: ' + url)
+  return false
+}
+
+/**
+ * Open one live RUTUBE result through the official embed player.
+ * The stream is built by the provider, so the iframe URL is always
+ * rutube.ru/play/embed/<id> and never a file.
+ */
+function openRutubeLive(item, card, token) {
+  if (!item) return true
+
+  if (!player.isCurrent(token)) return true
+
+  var target = util.assign({}, item)
+
+  if (card) target.card = card
+
+  rutube.getStreams(target).then(function (streams) {
+    if (!player.isCurrent(token)) return true
+
+    if (!streams.length) {
+      notify('RUTUBE: поток не получен', 'error')
+      return
+    }
+
+    player.open(target, streams[0], { streams: streams, resume: true, token: token })
+  })
+
+  return true
+}
+
+function showRutubeResults(found, query, card, token) {
+  var items = []
+  var shown = Math.min(found.length, 20)
+
+  for (var i = 0; i < shown; i++) {
+    var item = found[i]
+    var subtitle = []
+
+    if (item.author) subtitle.push(item.author)
+    if (item.duration) subtitle.push(util.humanDuration(item.duration))
+    if (item.official) subtitle.push('официальная запись')
+    if (item.match) subtitle.push('совпадение ' + item.match.score)
+
+    items.push({
+      title: item.title + (item.year ? ' (' + item.year + ')' : ''),
+      subtitle: subtitle.join(' · '),
+      item: item
+    })
+  }
+
+  // The official search page is always offered: it is the only result path
+  // that works without any relay when the API is blocked by CORS.
+  items.push({
+    title: 'Открыть поиск на rutube.ru',
+    subtitle: 'Официальная страница поиска в браузере или на телевизоре',
+    item: null,
+    external: true
+  })
+
+  showSelect('RUTUBE · ' + cardTitle(card) + ' · найдено ' + found.length, items, function (choice) {
+    if (!choice.item) {
+      openExternalPage(rutubeSearchPageUrl(query), cardTitle(card))
+      return true
+    }
+
+    return openRutubeLive(choice.item, card, token)
+  }, function () {
+    player.cancelAll()
+  })
+}
+
+/**
+ * Dynamic RUTUBE search for a Lampa card.
+ *
+ * It asks the official API (see core/rutube-search.js) with the card title and
+ * year, then shows every publishable film. No static catalog and no cap: the
+ * list is whatever RUTUBE returns now.
+ *
+ * If the browser blocks the request (CORS), the user is told so and offered
+ * the official search page plus the relay setting, instead of an empty list.
+ */
+function launchRutubeSearch(card) {
+  var query = rutubeQuery(card)
+  var token = player.nextGeneration()
+
+  notify('RUTUBE: поиск «' + query + '»…')
+
+  rutube.liveSearch({ title: cardTitle(card), year: cardYear(card) }).then(function (live) {
+    if (!player.isCurrent(token)) return
+
+    var found = live.items || []
+
+    if (!found.length) {
+      var rows = [
+        ['Запрос', query],
+        ['Результат', live.ok ? 'RUTUBE не вернул полнометражных фильмов' : 'Поиск не выполнен'],
+        ['Причина', live.error || 'нет совпадений']
+      ]
+
+      if (live.code === 'cors' || live.code === 'network') {
+        rows.push([null, 'Почему'])
+        rows.push(['Транспорт', 'Lampa.Reguest.native доступен не на всех платформах'])
+        rows.push(['CORS', 'API rutube.ru не отдаёт Access-Control-Allow-Origin для страницы Lampa'])
+        rows.push(['Или', 'Откройте официальную страницу поиска кнопкой ниже'])
+      }
+
+      showInfo('RUTUBE · ' + cardTitle(card), rows, [{
+        name: 'Открыть поиск на rutube.ru',
+        onSelect: function () {
+          closeModal()
+          openExternalPage(rutubeSearchPageUrl(query), cardTitle(card))
+        }
+      }])
+
+      return
+    }
+
+    if (live.ok === false) {
+      store.diagPush('rutube', 'поиск вернул только индекс: ' + live.error)
+    }
+
+    showRutubeResults(found, query, card, token)
+  }).catch(function (error) {
+    if (!player.isCurrent(token)) return
+
+    store.diagPush('error', 'RUTUBE поиск: ' + (error && error.message ? error.message : error))
+    notify('RUTUBE: поиск не удался', 'error')
+  })
+
+  return true
+}
+
 function openCardMenu(card) {
   if (!store.isEnabled()) {
     notify('TVSMART отключён: Настройки → TVSMART', 'error')
@@ -688,6 +861,12 @@ function openCardMenu(card) {
   })
 
   items.push({
+    title: 'Искать в RUTUBE',
+    subtitle: 'Динамический поиск по названию и году через официальный API RUTUBE',
+    action: 'rutube-search'
+  })
+
+  items.push({
     title: 'Информация о фильме',
     subtitle: 'Название, год, совпадение, лицензия',
     action: 'info'
@@ -740,6 +919,7 @@ function openCardMenu(card) {
     if (item.action === 'info') return resolveCard(card).then(function (result) { showMatchInfo(card, result) })
     if (item.action === 'online-mod') return launchOnlineMod(card)
     if (item.action === 'vk-video') return launchVkVideoSearch(card)
+    if (item.action === 'rutube-search') return launchRutubeSearch(card)
     if (item.action === 'clarify') return chooseClarification(card)
     if (item.action === 'clarify-reset') return resetClarification(card)
     if (item.action === 'refresh') return resolveCard(card, true).then(function (result) {
@@ -2370,6 +2550,9 @@ function diagnosticRows() {
   rows.push(['Записей в каталоге', String(rutube.count)])
   rows.push(['Обновлён', rutube.updated || 'Нет данных'])
   rows.push(['Режим', 'rutube_embed (официальный плеер)'])
+  rows.push(['Живой поиск', providers.rutubeLiveConfigured()
+    ? 'Lampa.Reguest.native (официальный API, без сервера)'
+    : 'только на платформах с Lampa.Reguest'])
   rows.push(['Реклама', 'показывается поставщиком; не доход TVSMART'])
 
   rows.push([null, 'Провайдеры'])

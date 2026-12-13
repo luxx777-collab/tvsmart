@@ -793,6 +793,7 @@ module.exports = {
   vkGroups: vkGroups,
   rutubeList: function () { return rutube.list() },
   rutubeState: function () { return rutube.catalogState() },
+  rutubeLiveConfigured: function () { return rutube.liveConfigured() },
   cacheStats: cache.stats,
   direct: direct,
   catalog: catalog,

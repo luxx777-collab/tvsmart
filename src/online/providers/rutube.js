@@ -28,6 +28,7 @@ var util = require('../core/util')
 var http = require('../core/http')
 var rutubeUrl = require('../core/rutube-url')
 var rutubeTitle = require('../core/rutube-title')
+var rutubeSearch = require('../core/rutube-search')
 var store = require('../core/store')
 var matcher = require('../core/matcher')
 var common = require('./common')
@@ -172,6 +173,16 @@ function toItem(record) {
   item.seasonNumber = Number(record.season) || 0
   item.episodeNumber = Number(record.episode) || 0
   item.duration = Number(record.duration) || 0
+
+  // A live-search record already carries an explainable verdict; keep it so
+  // the card menu can show why a result ranked where it did.
+  if (record.match) {
+    item.match = {
+      score: Number(record.match.score) || 0,
+      method: record.match.method || 'rutube-live',
+      reasons: record.match.reasons || []
+    }
+  }
 
   return item
 }
@@ -321,59 +332,187 @@ function seriesConfident(query, item, verdict) {
  * Search the index. Films are matched strictly (confident only) so a card is
  * never resolved to a look-alike. Series additionally match on the series
  * title, because each episode's own title contains "1 сезон, 2 серия".
+ *
+ * When `options.live` is set (the «Искать в RUTUBE» card action), the official
+ * search API is asked first and its films are added on top of the index. The
+ * index stays as a fallback so a blocked live request never hides a known film.
  */
-function search(query) {
+function search(query, options) {
   if (!util.isObject(query)) return Promise.resolve([])
 
+  options = options || {}
+
+  if (options.live === true) return liveAndIndex(query, options)
+
+  return indexSearch(query)
+}
+
+function indexSearch(query) {
   return load().then(function (all) {
-    var films = []
+    return matchIndex(query, all)
+  })
+}
 
-    for (var i = 0; i < all.length; i++) {
-      if (all[i].type === 'movie') {
-        var item = toItem(all[i])
+function matchIndex(query, all) {
+  var films = []
 
-        if (item) films.push(item)
+  for (var i = 0; i < all.length; i++) {
+    if (all[i].type === 'movie') {
+      var item = toItem(all[i])
+
+      if (item) films.push(item)
+    }
+  }
+
+  var found = []
+  var results = matcher.matchAll(query, films)
+
+  for (var r = 0; r < results.length; r++) {
+    if (!results[r].match.confident) continue
+
+    results[r].item.match = {
+      score: results[r].match.score,
+      method: results[r].match.method,
+      reasons: results[r].match.reasons
+    }
+
+    found.push(results[r].item)
+  }
+
+  var series = seriesItems(all)
+
+  for (var s = 0; s < series.length; s++) {
+    var verdict = seriesConfident(query, series[s], matcher.match(query, series[s]))
+
+    if (!verdict || !verdict.confident) continue
+
+    series[s].match = {
+      score: verdict.score,
+      method: verdict.method,
+      reasons: verdict.reasons
+    }
+
+    found.push(series[s])
+  }
+
+  // A film outranks a series only by score; on a tie the film is simpler to
+  // play, but both stay in the list for the user.
+  found.sort(function (a, b) {
+    return (b.match ? b.match.score : 0) - (a.match ? a.match.score : 0)
+  })
+
+  return found
+}
+
+/* ------------------------------------------------------------------ */
+/* Live search (official RUTUBE API)                                  */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Can the current host run the dynamic search? Inside Lampa the request goes
+ * through Lampa.Reguest.native (native HTTP on Android, no browser CORS). Node
+ * tools call the same official API directly. Both are honest transports; no
+ * own server, proxy or relay is involved.
+ */
+function liveConfigured() {
+  if (typeof window === 'undefined') return true
+  return !!(window.Lampa && typeof window.Lampa.Reguest === 'function')
+}
+
+/**
+ * Ask the official search API for the card title (+ year).
+ *
+ * @param {object} query {title, year, ...}
+ * @param {object} options {limit, base}
+ * @returns {Promise<{ok:boolean, items:Array, error:string, code:string, url:string}>}
+ */
+function liveSearch(query, options) {
+  options = options || {}
+
+  var title = String(query && (query.title || query.name || query.original_title) || '').replace(/^\s+|\s+$/g, '')
+  var year = String(query && query.year || '').slice(0, 4)
+  var text = year ? title + ' ' + year : title
+
+  if (!title) {
+    return Promise.resolve({ ok: false, items: [], error: 'Пустой запрос', code: 'empty', url: '' })
+  }
+
+  var limit = Math.max(1, Math.min(50, Number(options.limit) || 50))
+  var url = rutubeSearch.apiUrl(text, { limit: limit, page: 1 })
+
+  // In Lampa always use the native request path. Outside the app (Node build
+  // tools and tests) the same URL is fetched directly; there is no server of
+  // our own and no relay setting in either case.
+  var native = options.transport === 'native' ||
+    (options.transport !== 'http' && typeof window !== 'undefined' &&
+      !!window.Lampa && typeof window.Lampa.Reguest === 'function')
+  var send = native
+    ? http.nativeJson(url, { timeout: 12000 })
+    : http.json(url, { timeout: 12000, retries: 0 })
+
+  return send.then(function (result) {
+    var payload = rutubeSearch.unwrap(result && result.data)
+    var records = payload ? rutubeSearch.records(payload, query) : []
+
+    if (!payload) {
+      return {
+        ok: false,
+        items: [],
+        error: 'Ответ не похож на выдачу RUTUBE',
+        code: 'schema',
+        url: url
       }
     }
 
-    var found = []
-    var results = matcher.matchAll(query, films)
+    store.diagPush('rutube', 'живой поиск: «' + text + '» → ' + records.length + ' фильмов')
 
-    for (var r = 0; r < results.length; r++) {
-      if (!results[r].match.confident) continue
+    return { ok: true, items: records.map(toItem).filter(Boolean), records: records, error: '', code: 'ok', url: url }
+  }).catch(function (error) {
+    var code = error && error.code ? error.code : 'error'
+    var message = error && error.message ? error.message : String(error)
 
-      results[r].item.match = {
-        score: results[r].match.score,
-        method: results[r].match.method,
-        reasons: results[r].match.reasons
+    store.diagPush('rutube', 'живой поиск не удался (' + code + '): ' + message)
+
+    return { ok: false, items: [], error: message, code: code, url: url }
+  })
+}
+
+/**
+ * Live records first, then any confident index matches not already present.
+ * A blocked live request is reported in diagnostics, never as "nothing found".
+ */
+function liveAndIndex(query, options) {
+  return liveSearch(query, options).then(function (live) {
+    return indexSearch(query).then(function (known) {
+      var out = []
+      var seen = {}
+
+      for (var i = 0; i < live.items.length; i++) {
+        var item = live.items[i]
+
+        seen[String(item.externalVideoId)] = true
+        item.live = true
+        out.push(item)
       }
 
-      found.push(results[r].item)
-    }
+      for (var j = 0; j < known.length; j++) {
+        var id = String(known[j].externalVideoId || '')
 
-    var series = seriesItems(all)
+        if (id && seen[id]) continue
 
-    for (var s = 0; s < series.length; s++) {
-      var verdict = seriesConfident(query, series[s], matcher.match(query, series[s]))
-
-      if (!verdict || !verdict.confident) continue
-
-      series[s].match = {
-        score: verdict.score,
-        method: verdict.method,
-        reasons: verdict.reasons
+        out.push(known[j])
       }
 
-      found.push(series[s])
-    }
+      out.live = {
+        ok: live.ok,
+        error: live.error,
+        code: live.code,
+        url: live.url,
+        count: live.items.length
+      }
 
-    // A film outranks a series only by score; on a tie the film is simpler to
-    // play, but both stay in the list for the user.
-    found.sort(function (a, b) {
-      return (b.match ? b.match.score : 0) - (a.match ? a.match.score : 0)
+      return out
     })
-
-    return found
   })
 }
 
@@ -692,6 +831,9 @@ module.exports = {
   init: init,
   list: list,
   search: search,
+  indexSearch: indexSearch,
+  liveSearch: liveSearch,
+  liveConfigured: liveConfigured,
   getSeasons: getSeasons,
   getEpisodes: getEpisodes,
   getVoices: getVoices,
