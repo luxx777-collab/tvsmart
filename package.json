@@ -1,13 +1,13 @@
 {
   "name": "tvsmart",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
-  "description": "TVSMART - plugins for Lampa (test + online)",
+  "description": "TVSMART - plugins for Lampa (test + online + clips)",
   "license": "MIT",
   "scripts": {
     "build": "node tools/build.js",
     "test": "npm run build && npm run test:unit && npm run test:es5 && npm run test:media",
-    "test:unit": "node --test tests/unit.test.js",
+    "test:unit": "node --test tests/unit.test.js tests/clips.test.js",
     "test:es5": "node tests/es5-check.js",
     "test:media": "node tests/media-check.js",
     "test:browser": "node tests/browser/run.js",

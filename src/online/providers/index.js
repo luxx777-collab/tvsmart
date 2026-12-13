@@ -67,6 +67,11 @@ function withTimeout(promise, ms, label) {
   return common.timeout(promise, ms, label)
 }
 
+function requestTimeout(fallback) {
+  try { return store.timeoutMs(fallback) }
+  catch (e) { return fallback || 12000 }
+}
+
 /**
  * Run tasks with a concurrency limit. Never rejects: every result is described.
  */
@@ -183,7 +188,7 @@ function searchAll(query, options) {
       var started = util.now()
 
       tasks.push(function () {
-        return withTimeout(provider.search(query, options), options.timeout || 10000, provider.name).then(function (items) {
+        return withTimeout(provider.search(query, options), options.timeout || requestTimeout(10000), provider.name).then(function (items) {
           record.ok = true
           record.ms = Math.round(util.now() - started)
           record.found = util.isArray(items) ? items.length : 0
@@ -245,7 +250,7 @@ function streamsForItem(item, options) {
 
   var started = util.now()
 
-  return withTimeout(provider.getStreams(item, options), options.timeout || 12000, provider.name).then(function (streams) {
+  return withTimeout(provider.getStreams(item, options), options.timeout || requestTimeout(12000), provider.name).then(function (streams) {
     var list = common.dedupe(util.isArray(streams) ? streams : [])
 
     return {

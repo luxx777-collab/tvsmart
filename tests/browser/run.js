@@ -24,6 +24,7 @@ const ROOT = path.resolve(__dirname, '../..')
 const ARTIFACTS = path.join(__dirname, 'artifacts')
 
 const catalogJson = fs.readFileSync(path.join(ROOT, 'data', 'catalog.json'), 'utf8')
+const clipsJson = fs.readFileSync(path.join(ROOT, 'data', 'clips-demo.json'), 'utf8')
 
 let passed = 0
 let failed = 0
@@ -57,6 +58,14 @@ async function suite(browser, base, name, run) {
       status: 200,
       headers: { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*' },
       body: catalogJson
+    })
+  })
+
+  await page.route('https://luxx777-collab.github.io/tvsmart/data/clips-demo.json', route => {
+    route.fulfill({
+      status: 200,
+      headers: { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*' },
+      body: clipsJson
     })
   })
 
@@ -385,6 +394,164 @@ async function load(page, base, plugin) {
 
     assert.strictEqual(direct, 'https://media.w3.org/2010/05/bunny/movie.mp4')
     ok('direct URL is saved and accepted when HTTPS')
+  })
+
+  await suite(browser, base, 'clips.js', async page => {
+    await load(page, base, 'clips.js')
+
+    await page.waitForFunction('window.tvsmart_clips_ready === true')
+    ok('global guard window.tvsmart_clips_ready')
+
+    const components = await page.evaluate(() => Object.keys(window.__components))
+
+    assert.ok(components.indexOf('tvsmart_clips') > -1)
+    ok('settings component registered')
+
+    const params = await page.evaluate(() => (window.__params.tvsmart_clips || []).map(item => item.param.name))
+
+    for (const name of ['tvsmart_clips_enabled', 'tvsmart_clips_page_size', 'tvsmart_clips_diagnostics']) {
+      assert.ok(params.indexOf(name) > -1, 'missing setting ' + name)
+    }
+
+    ok('settings params are registered')
+
+    const plugin = await page.evaluate(() => {
+      const item = Lampa.Manifest.plugins[0]
+
+      return {
+        name: item.name,
+        type: item.type,
+        menu: typeof item.onContextMenu === 'function',
+        launch: typeof item.onContextLauch === 'function'
+      }
+    })
+
+    assert.strictEqual(plugin.name, 'TVSMART Clips')
+    assert.strictEqual(plugin.type, 'video')
+    assert.ok(plugin.menu)
+    assert.ok(plugin.launch)
+    ok('registered in context menu')
+
+    await page.waitForTimeout(1600)
+
+    assert.strictEqual(await page.evaluate(() => $('[data-tvsmart-clips]').length), 1)
+    ok('main menu entry is added exactly once')
+
+    await page.evaluate(() => $('[data-tvsmart-clips]').trigger('hover:enter'))
+
+    let titles = await page.evaluate(() => window.__titles())
+
+    for (const expected of ['Поиск', 'Категории', 'Своя HTTPS-ссылка', 'Сведения и диагностика', 'Закрыть']) {
+      assert.ok(titles.indexOf(expected) > -1, 'missing catalog item: ' + expected)
+    }
+
+    ok('catalog root contains search, categories, direct link, diagnostics')
+
+    assert.ok(titles.indexOf('Sintel') > -1)
+    assert.ok(titles.indexOf('Elephants Dream') > -1)
+    ok('catalog shows real neutral clips')
+
+    await page.evaluate(() => window.__choose('Sintel'))
+
+    titles = await page.evaluate(() => window.__titles())
+
+    assert.deepStrictEqual(titles.slice(0, 3), ['Смотреть', 'Сведения', 'Назад'])
+    ok('clip screen offers watch, info, back')
+
+    await page.evaluate(() => window.__choose('Смотреть'))
+
+    const plays = await page.evaluate(() => window.__plays)
+
+    assert.strictEqual(plays.length, 1)
+    assert.ok(plays[0].url.indexOf('archive.org/download/Sintel/') > -1, plays[0].url)
+    ok('MP4 launches through Lampa.Player.play with the real URL')
+
+    await page.evaluate(() => {
+      window.__video.currentTime = 6
+      window.__video.duration = 888
+      Lampa.PlayerVideo.listener.send('timeupdate', { current: 6, duration: 888 })
+      Lampa.Player.listener.send('destroy', {})
+    })
+
+    const proof = await page.evaluate(() => {
+      const raw = window.localStorage.getItem('lampa_tvsmart_clips_proof')
+
+      return raw ? JSON.parse(raw) : null
+    })
+
+    assert.ok(proof && proof.position === 6, 'proof position')
+    assert.ok(proof.firstFrameMs > 0, 'first frame measured')
+    assert.strictEqual(proof.fiveSeconds, true)
+    ok('playback proof records first frame and 5+ seconds')
+
+    await page.evaluate(() => $('[data-tvsmart-clips]').trigger('hover:enter'))
+    await page.evaluate(() => window.__choose('Сведения и диагностика'))
+
+    const diagnostics = await page.evaluate(() => window.__modalText())
+
+    for (const expected of ['Плеер Lampa', 'Каталог', 'Записей', 'Просмотрено 5+ секунд', 'Первых кадров']) {
+      assert.ok(diagnostics.indexOf(expected) > -1, 'missing diagnostics: ' + expected)
+    }
+
+    ok('diagnostics show player, catalog and playback counters')
+
+    await page.evaluate(() => window.__modal.buttons.filter(button => button.name === 'Закрыть')[0].onSelect())
+
+    await page.evaluate(() => $('[data-tvsmart-clips]').trigger('hover:enter'))
+    await page.evaluate(() => window.__choose('Поиск'))
+    await page.evaluate(() => window.__input.onSearch('elephants'))
+
+    titles = await page.evaluate(() => window.__titles())
+
+    assert.ok(titles.indexOf('Elephants Dream') > -1)
+    assert.strictEqual(titles.indexOf('Sintel'), -1)
+    ok('local search filters the catalog')
+
+    await page.evaluate(() => $('[data-tvsmart-clips]').trigger('hover:enter'))
+    await page.evaluate(() => window.__choose('Категории'))
+    await page.evaluate(() => window.__choose('Фантастика'))
+
+    titles = await page.evaluate(() => window.__titles())
+
+    assert.ok(titles.indexOf('Elephants Dream') > -1)
+    assert.strictEqual(titles.indexOf('Sintel'), -1)
+    ok('category filter works')
+
+    await page.evaluate(() => $('[data-tvsmart-clips]').trigger('hover:enter'))
+    await page.evaluate(() => window.__choose('Своя HTTPS-ссылка'))
+    await page.evaluate(() => window.__input.onSearch('http://example.org/video.mp4'))
+
+    titles = await page.evaluate(() => window.__titles())
+
+    assert.ok(titles.indexOf('Своя HTTPS-ссылка') > -1, 'HTTP must be refused and catalog stays')
+    ok('non-HTTPS direct link is refused')
+
+    await page.evaluate(() => window.__input.onSearch('https://example.org/video.mp4'))
+
+    titles = await page.evaluate(() => window.__titles())
+
+    assert.deepStrictEqual(titles.slice(0, 3), ['Смотреть', 'Сведения', 'Назад'])
+    ok('HTTPS direct link opens the clip screen')
+
+    await page.evaluate(() => window.__choose('Смотреть'))
+
+    const directPlays = await page.evaluate(() => window.__plays)
+
+    assert.strictEqual(directPlays[directPlays.length - 1].url, 'https://example.org/video.mp4')
+    ok('direct link plays the exact URL')
+
+    await page.evaluate(() => $('[data-tvsmart-clips]').trigger('hover:enter'))
+    await page.evaluate(() => window.__choose('Закрыть'))
+
+    assert.strictEqual(await page.evaluate(() => window.__selects.length > 0), true)
+    ok('Back/Close returns without errors')
+
+    await page.reload({ waitUntil: 'load' })
+    await page.waitForFunction('window.tvsmart_clips_ready === true')
+    await page.waitForTimeout(1600)
+
+    assert.strictEqual(await page.evaluate(() => $('[data-tvsmart-clips]').length), 1)
+    ok('no duplicate menu entry after reload')
   })
 
   await browser.close()

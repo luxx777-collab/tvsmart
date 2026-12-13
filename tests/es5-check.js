@@ -15,7 +15,8 @@ const ROOT = path.resolve(__dirname, '..')
 
 const FILES = [
   { file: 'test.js', guard: 'window.tvsmart_test_ready', prefix: 'tvsmart_test_' },
-  { file: 'online.js', guard: 'window.tvsmart_online_ready', prefix: 'tvsmart_online_' }
+  { file: 'online.js', guard: 'window.tvsmart_online_ready', prefix: 'tvsmart_online_' },
+  { file: 'clips.js', guard: 'window.tvsmart_clips_ready', prefix: 'tvsmart_clips_' }
 ]
 
 const FORBIDDEN = [

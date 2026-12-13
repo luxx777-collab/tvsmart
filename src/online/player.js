@@ -49,6 +49,7 @@ function saveHistory(final) {
   var current = session.current || 0
   var duration = session.duration || 0
 
+  if (!store.saveProgressEnabled()) return
   if (current < 10) return
   if (duration > 0 && current > duration - 8) return
 
@@ -182,6 +183,8 @@ function buildQuality(streams) {
 }
 
 function resumeOf(item) {
+  if (!store.saveProgressEnabled()) return null
+
   var entry = store.historyGet(item.provider, item.id)
 
   if (!entry) return null
@@ -219,6 +222,8 @@ function play(item, stream, options) {
   var entry = resumeOf(item)
   var resume = options.resume === false ? 0 : (entry ? entry.position : 0)
   var card = options.card || item.card || null
+
+  if (options.resume !== false && resume === 0 && store.autoContinueEnabled() && entry) resume = entry.position
 
   var data = {
     url: stream.url,

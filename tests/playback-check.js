@@ -26,6 +26,7 @@ const SECONDS = Number(process.argv[2] || 6)
 const ARTIFACTS = path.join(__dirname, 'artifacts')
 
 const catalog = require(path.join(ROOT, 'data', 'catalog.json'))
+const clipsData = require(path.join(ROOT, 'data', 'clips-demo.json'))
 const demo = require(path.join(ROOT, 'src', 'online', 'providers', 'demo.js'))
 
 const targets = []
@@ -41,6 +42,10 @@ for (const item of demo._items()) {
 
 for (const item of catalog.items) {
   for (const stream of item.streams) add('catalog: ' + item.title, stream.url, stream.type)
+}
+
+for (const item of clipsData.items) {
+  add('clips: ' + item.title, item.playback.url, item.playback.format)
 }
 
 function pageHtml() {

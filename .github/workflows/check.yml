@@ -42,8 +42,8 @@ jobs:
 
       - name: Ensure bundles are committed
         run: |
-          if [ -n "$(git status --porcelain -- test.js online.js version.json)" ]; then
+          if [ -n "$(git status --porcelain -- test.js online.js clips.js version.json)" ]; then
             echo "Bundles or version.json changed during build. Run npm run build and commit the result."
-            git --no-pager diff -- test.js online.js version.json
+            git --no-pager diff -- test.js online.js clips.js version.json
             exit 1
           fi

@@ -120,8 +120,17 @@ var SETTINGS = {
   voice: 'tvsmart_online_voice',
   provider: 'tvsmart_online_provider',
   direct: 'tvsmart_online_direct',
-  lampac: 'tvsmart_online_lampac'
+  lampac: 'tvsmart_online_lampac',
+  autoSelect: 'tvsmart_online_auto_select',
+  lastSuccess: 'tvsmart_online_last_success',
+  saveProgress: 'tvsmart_online_save_progress',
+  autoContinue: 'tvsmart_online_auto_continue',
+  dataSaver: 'tvsmart_online_data_saver',
+  timeout: 'tvsmart_online_timeout',
+  diagnostics: 'tvsmart_online_diagnostics'
 }
+
+var DATA_KEYS = ['diag', 'last_error', 'timing', 'attempts', 'history', 'stats', 'catalog_meta']
 
 function isEnabled() {
   return flag(SETTINGS.enabled, true)
@@ -155,6 +164,56 @@ function lampacUrl() {
   return String(field(SETTINGS.lampac) || '').replace(/^\s+|\s+$/g, '').replace(/\/+$/, '')
 }
 
+function autoSelectEnabled() {
+  return flag(SETTINGS.autoSelect, true)
+}
+
+function lastSuccessEnabled() {
+  return flag(SETTINGS.lastSuccess, true)
+}
+
+function saveProgressEnabled() {
+  return flag(SETTINGS.saveProgress, true)
+}
+
+function autoContinueEnabled() {
+  return flag(SETTINGS.autoContinue, false)
+}
+
+function dataSaverEnabled() {
+  return flag(SETTINGS.dataSaver, false)
+}
+
+function diagnosticsEnabled() {
+  return flag(SETTINGS.diagnostics, true)
+}
+
+/**
+ * Request timeout from settings (seconds). Clamped to a sane 4..60 s range so
+ * a typo in settings cannot freeze the UI or kill fast requests.
+ */
+function timeoutMs(fallback) {
+  var seconds = parseInt(String(field(SETTINGS.timeout) || ''), 10)
+
+  if (!seconds || isNaN(seconds)) seconds = Math.round((fallback || 12000) / 1000)
+
+  return Math.max(4, Math.min(60, seconds)) * 1000
+}
+
+/**
+ * Remove every TVSMART key (settings stay intact unless settingsToo is true).
+ * Never touches Lampa's own storage: only our tvsmart_online_ prefix.
+ */
+function resetAll(settingsToo) {
+  for (var i = 0; i < DATA_KEYS.length; i++) rawRemove(DATA_KEYS[i])
+
+  if (settingsToo) {
+    for (var key in SETTINGS) {
+      if (Object.prototype.hasOwnProperty.call(SETTINGS, key)) rawRemove(String(SETTINGS[key]).replace(PREFIX, ''))
+    }
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* Diagnostics                                                        */
 /* ------------------------------------------------------------------ */
@@ -166,6 +225,10 @@ function diag() {
 }
 
 function diagPush(type, message) {
+  if (type === 'error') rawSet('last_error', { t: new Date().toISOString(), m: String(message).slice(0, 600) })
+
+  if (!diagnosticsEnabled()) return
+
   var list = diag()
 
   list.push({
@@ -177,8 +240,6 @@ function diagPush(type, message) {
   while (list.length > MAX_DIAG) list.shift()
 
   rawSet('diag', list)
-
-  if (type === 'error') rawSet('last_error', { t: new Date().toISOString(), m: String(message).slice(0, 600) })
 }
 
 function lastError() {
@@ -400,6 +461,14 @@ module.exports = {
   preferredProvider: preferredProvider,
   directUrl: directUrl,
   lampacUrl: lampacUrl,
+  autoSelectEnabled: autoSelectEnabled,
+  lastSuccessEnabled: lastSuccessEnabled,
+  saveProgressEnabled: saveProgressEnabled,
+  autoContinueEnabled: autoContinueEnabled,
+  dataSaverEnabled: dataSaverEnabled,
+  diagnosticsEnabled: diagnosticsEnabled,
+  timeoutMs: timeoutMs,
+  resetAll: resetAll,
   diag: diag,
   diagPush: diagPush,
   lastError: lastError,

@@ -38,6 +38,10 @@ for (const item of catalog.items) {
   for (const stream of item.streams) add('catalog', stream.url)
 }
 
+// Clips demo catalog (v2)
+const clipsData = require(path.join(ROOT, 'data', 'clips-demo.json'))
+for (const item of clipsData.items) add('clips', item.playback.url)
+
 function get(url, headers, redirects = 0) {
   return new Promise((resolve, reject) => {
     const request = https.get(url, { headers, timeout: 20000 }, response => {

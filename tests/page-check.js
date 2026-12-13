@@ -18,11 +18,16 @@ const { start } = require('../tools/serve')
     title: document.title,
     test: document.getElementById('url-test').textContent,
     online: document.getElementById('url-online').textContent,
+    clips: document.getElementById('url-clips').textContent,
     badge: document.querySelector('.badge').textContent,
     installLinks: Array.from(document.querySelectorAll('a[href]')).filter(a => /\.js$/.test(a.getAttribute('href'))).length,
     h1: document.querySelector('h1').textContent,
     overflow: document.documentElement.scrollWidth - window.innerWidth
   }))
+
+  if (!/^https:\/\/luxx777-collab\.github\.io\/tvsmart\/clips\.js$/.test(info.clips)) {
+    throw new Error('clips install URL is wrong: ' + info.clips)
+  }
 
   console.log(info)
 

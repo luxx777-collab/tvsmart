@@ -143,12 +143,15 @@ function historyForItem(item) {
 
 function rankContext(item, card) {
   var history = card ? historyForCard(card) : historyForItem(item)
+  var quality = store.preferredQuality()
+
+  if (store.dataSaverEnabled() && (quality === 'best' || quality === 'auto')) quality = '480p'
 
   return {
-    quality: store.preferredQuality(),
+    quality: quality,
     voice: store.preferredVoice(),
-    lastStreamId: history && history.streamId,
-    lastUrl: history && history.url,
+    lastStreamId: store.lastSuccessEnabled() && history ? history.streamId : '',
+    lastUrl: store.lastSuccessEnabled() && history ? history.url : '',
     lastVoice: history && history.voice,
     stats: store.statsAll()
   }
@@ -215,6 +218,11 @@ function playBest(result, card, options) {
   if (!streams.length) {
     showNoSources(card, result)
     return false
+  }
+
+  if (!store.autoSelectEnabled() && streams.length > 1) {
+    showVariants(result.streams, card, 'TVSMART · выберите источник')
+    return true
   }
 
   return playStream(result, streams[0], card, options)
@@ -857,6 +865,26 @@ function openQuickSettings() {
       action: 'enabled'
     },
     {
+      title: 'Автоматический выбор источника',
+      subtitle: boolText(store.autoSelectEnabled()),
+      action: 'auto'
+    },
+    {
+      title: 'Сохранять прогресс',
+      subtitle: boolText(store.saveProgressEnabled()),
+      action: 'progress'
+    },
+    {
+      title: 'Продолжать автоматически',
+      subtitle: boolText(store.autoContinueEnabled()),
+      action: 'autocontinue'
+    },
+    {
+      title: 'Экономия трафика',
+      subtitle: boolText(store.dataSaverEnabled()),
+      action: 'saver'
+    },
+    {
       title: 'Кнопка на карточке фильма',
       subtitle: boolText(store.cardButtonEnabled()),
       action: 'card'
@@ -902,6 +930,21 @@ function openQuickSettings() {
 
   showSelect('TVSMART · настройки', items, function (item) {
     if (item.action === 'enabled') store.setField(store.SETTINGS.enabled, !store.isEnabled())
+    if (item.action === 'auto') {
+      store.setField(store.SETTINGS.autoSelect, !store.autoSelectEnabled())
+      providers.clearCache()
+      resolved = {}
+    }
+    if (item.action === 'progress') {
+      store.setField(store.SETTINGS.saveProgress, !store.saveProgressEnabled())
+      if (!store.saveProgressEnabled()) store.historyClear()
+    }
+    if (item.action === 'autocontinue') store.setField(store.SETTINGS.autoContinue, !store.autoContinueEnabled())
+    if (item.action === 'saver') {
+      store.setField(store.SETTINGS.dataSaver, !store.dataSaverEnabled())
+      providers.clearCache()
+      resolved = {}
+    }
     if (item.action === 'card') store.setField(store.SETTINGS.cardButton, !store.cardButtonEnabled())
     if (item.action === 'menu') store.setField(store.SETTINGS.menuItem, !store.menuItemEnabled())
     if (item.action === 'quality') {
@@ -1172,6 +1215,94 @@ function addSettings() {
       component: 'tvsmart',
       param: { name: store.SETTINGS.lampac, type: 'input', values: '', default: '', placeholder: 'http://192.168.1.10:8090' },
       field: { name: 'Lampac: адрес сервера', description: 'Провайдер отключён до подтверждения контракта API' }
+    })
+
+    window.Lampa.SettingsApi.addParam({
+      component: 'tvsmart',
+      param: { name: store.SETTINGS.autoSelect, type: 'trigger', default: true },
+      field: { name: 'Автоматический выбор источника', description: 'Рейтинг TVSMART выбирает лучший поток' },
+      onChange: function () {
+        providers.clearCache()
+        resolved = {}
+      }
+    })
+
+    window.Lampa.SettingsApi.addParam({
+      component: 'tvsmart',
+      param: { name: store.SETTINGS.lastSuccess, type: 'trigger', default: true },
+      field: { name: 'Запускать последнюю успешную версию', description: 'Учитывать прошлый выбор в рейтинге (вес 5%)' },
+      onChange: function () {
+        providers.clearCache()
+        resolved = {}
+      }
+    })
+
+    window.Lampa.SettingsApi.addParam({
+      component: 'tvsmart',
+      param: { name: store.SETTINGS.saveProgress, type: 'trigger', default: true },
+      field: { name: 'Сохранять прогресс просмотра', description: 'Своя история TVSMART для продолжения' },
+      onChange: function () {
+        if (!store.saveProgressEnabled()) store.historyClear()
+      }
+    })
+
+    window.Lampa.SettingsApi.addParam({
+      component: 'tvsmart',
+      param: { name: store.SETTINGS.autoContinue, type: 'trigger', default: false },
+      field: { name: 'Продолжать автоматически', description: 'Открывать с последней позиции без вопроса' }
+    })
+
+    window.Lampa.SettingsApi.addParam({
+      component: 'tvsmart',
+      param: { name: store.SETTINGS.dataSaver, type: 'trigger', default: false },
+      field: { name: 'Экономия трафика', description: 'Предпочитать 480p и ниже при равном рейтинге' },
+      onChange: function () {
+        providers.clearCache()
+        resolved = {}
+      }
+    })
+
+    window.Lampa.SettingsApi.addParam({
+      component: 'tvsmart',
+      param: { name: store.SETTINGS.timeout, type: 'input', values: '', default: '12', placeholder: '12' },
+      field: { name: 'Таймаут запроса, секунды', description: 'От 4 до 60 секунд; по умолчанию 12' },
+      onChange: function () {
+        providers.clearCache()
+        resolved = {}
+      }
+    })
+
+    window.Lampa.SettingsApi.addParam({
+      component: 'tvsmart',
+      param: { name: store.SETTINGS.diagnostics, type: 'trigger', default: true },
+      field: { name: 'Вести диагностику', description: 'Локальный журнал без временных ссылок' }
+    })
+
+    window.Lampa.SettingsApi.addParam({
+      component: 'tvsmart',
+      param: { name: 'tvsmart_online_reset', type: 'button', default: '' },
+      field: { name: 'Сбросить настройки и данные TVSMART' },
+      onChange: function () {
+        store.resetAll(true)
+        providers.clearCache()
+        resolved = {}
+
+        notify('Настройки TVSMART сброшены')
+        updateEntryPoints()
+      }
+    })
+
+    window.Lampa.SettingsApi.addParam({
+      component: 'tvsmart',
+      param: { name: 'tvsmart_online_clear_cache', type: 'button', default: '' },
+      field: { name: 'Очистить кэш TVSMART' },
+      onChange: function () {
+        providers.clearCache()
+        http.clearCache()
+        resolved = {}
+
+        notify('Кэш TVSMART очищен')
+      }
     })
 
     window.Lampa.SettingsApi.addParam({

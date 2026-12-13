@@ -260,12 +260,15 @@ function historyForItem(item) {
 
 function rankContext(item, card) {
   var history = card ? historyForCard(card) : historyForItem(item)
+  var quality = store.preferredQuality()
+
+  if (store.dataSaverEnabled() && (quality === 'best' || quality === 'auto')) quality = '480p'
 
   return {
-    quality: store.preferredQuality(),
+    quality: quality,
     voice: store.preferredVoice(),
-    lastStreamId: history && history.streamId,
-    lastUrl: history && history.url,
+    lastStreamId: store.lastSuccessEnabled() && history ? history.streamId : '',
+    lastUrl: store.lastSuccessEnabled() && history ? history.url : '',
     lastVoice: history && history.voice,
     stats: store.statsAll()
   }
@@ -332,6 +335,11 @@ function playBest(result, card, options) {
   if (!streams.length) {
     showNoSources(card, result)
     return false
+  }
+
+  if (!store.autoSelectEnabled() && streams.length > 1) {
+    showVariants(result.streams, card, 'TVSMART · выберите источник')
+    return true
   }
 
   return playStream(result, streams[0], card, options)
@@ -974,6 +982,26 @@ function openQuickSettings() {
       action: 'enabled'
     },
     {
+      title: 'Автоматический выбор источника',
+      subtitle: boolText(store.autoSelectEnabled()),
+      action: 'auto'
+    },
+    {
+      title: 'Сохранять прогресс',
+      subtitle: boolText(store.saveProgressEnabled()),
+      action: 'progress'
+    },
+    {
+      title: 'Продолжать автоматически',
+      subtitle: boolText(store.autoContinueEnabled()),
+      action: 'autocontinue'
+    },
+    {
+      title: 'Экономия трафика',
+      subtitle: boolText(store.dataSaverEnabled()),
+      action: 'saver'
+    },
+    {
       title: 'Кнопка на карточке фильма',
       subtitle: boolText(store.cardButtonEnabled()),
       action: 'card'
@@ -1019,6 +1047,21 @@ function openQuickSettings() {
 
   showSelect('TVSMART · настройки', items, function (item) {
     if (item.action === 'enabled') store.setField(store.SETTINGS.enabled, !store.isEnabled())
+    if (item.action === 'auto') {
+      store.setField(store.SETTINGS.autoSelect, !store.autoSelectEnabled())
+      providers.clearCache()
+      resolved = {}
+    }
+    if (item.action === 'progress') {
+      store.setField(store.SETTINGS.saveProgress, !store.saveProgressEnabled())
+      if (!store.saveProgressEnabled()) store.historyClear()
+    }
+    if (item.action === 'autocontinue') store.setField(store.SETTINGS.autoContinue, !store.autoContinueEnabled())
+    if (item.action === 'saver') {
+      store.setField(store.SETTINGS.dataSaver, !store.dataSaverEnabled())
+      providers.clearCache()
+      resolved = {}
+    }
     if (item.action === 'card') store.setField(store.SETTINGS.cardButton, !store.cardButtonEnabled())
     if (item.action === 'menu') store.setField(store.SETTINGS.menuItem, !store.menuItemEnabled())
     if (item.action === 'quality') {
@@ -1289,6 +1332,94 @@ function addSettings() {
       component: 'tvsmart',
       param: { name: store.SETTINGS.lampac, type: 'input', values: '', default: '', placeholder: 'http://192.168.1.10:8090' },
       field: { name: 'Lampac: адрес сервера', description: 'Провайдер отключён до подтверждения контракта API' }
+    })
+
+    window.Lampa.SettingsApi.addParam({
+      component: 'tvsmart',
+      param: { name: store.SETTINGS.autoSelect, type: 'trigger', default: true },
+      field: { name: 'Автоматический выбор источника', description: 'Рейтинг TVSMART выбирает лучший поток' },
+      onChange: function () {
+        providers.clearCache()
+        resolved = {}
+      }
+    })
+
+    window.Lampa.SettingsApi.addParam({
+      component: 'tvsmart',
+      param: { name: store.SETTINGS.lastSuccess, type: 'trigger', default: true },
+      field: { name: 'Запускать последнюю успешную версию', description: 'Учитывать прошлый выбор в рейтинге (вес 5%)' },
+      onChange: function () {
+        providers.clearCache()
+        resolved = {}
+      }
+    })
+
+    window.Lampa.SettingsApi.addParam({
+      component: 'tvsmart',
+      param: { name: store.SETTINGS.saveProgress, type: 'trigger', default: true },
+      field: { name: 'Сохранять прогресс просмотра', description: 'Своя история TVSMART для продолжения' },
+      onChange: function () {
+        if (!store.saveProgressEnabled()) store.historyClear()
+      }
+    })
+
+    window.Lampa.SettingsApi.addParam({
+      component: 'tvsmart',
+      param: { name: store.SETTINGS.autoContinue, type: 'trigger', default: false },
+      field: { name: 'Продолжать автоматически', description: 'Открывать с последней позиции без вопроса' }
+    })
+
+    window.Lampa.SettingsApi.addParam({
+      component: 'tvsmart',
+      param: { name: store.SETTINGS.dataSaver, type: 'trigger', default: false },
+      field: { name: 'Экономия трафика', description: 'Предпочитать 480p и ниже при равном рейтинге' },
+      onChange: function () {
+        providers.clearCache()
+        resolved = {}
+      }
+    })
+
+    window.Lampa.SettingsApi.addParam({
+      component: 'tvsmart',
+      param: { name: store.SETTINGS.timeout, type: 'input', values: '', default: '12', placeholder: '12' },
+      field: { name: 'Таймаут запроса, секунды', description: 'От 4 до 60 секунд; по умолчанию 12' },
+      onChange: function () {
+        providers.clearCache()
+        resolved = {}
+      }
+    })
+
+    window.Lampa.SettingsApi.addParam({
+      component: 'tvsmart',
+      param: { name: store.SETTINGS.diagnostics, type: 'trigger', default: true },
+      field: { name: 'Вести диагностику', description: 'Локальный журнал без временных ссылок' }
+    })
+
+    window.Lampa.SettingsApi.addParam({
+      component: 'tvsmart',
+      param: { name: 'tvsmart_online_reset', type: 'button', default: '' },
+      field: { name: 'Сбросить настройки и данные TVSMART' },
+      onChange: function () {
+        store.resetAll(true)
+        providers.clearCache()
+        resolved = {}
+
+        notify('Настройки TVSMART сброшены')
+        updateEntryPoints()
+      }
+    })
+
+    window.Lampa.SettingsApi.addParam({
+      component: 'tvsmart',
+      param: { name: 'tvsmart_online_clear_cache', type: 'button', default: '' },
+      field: { name: 'Очистить кэш TVSMART' },
+      onChange: function () {
+        providers.clearCache()
+        http.clearCache()
+        resolved = {}
+
+        notify('Кэш TVSMART очищен')
+      }
     })
 
     window.Lampa.SettingsApi.addParam({
@@ -1641,8 +1772,17 @@ var SETTINGS = {
   voice: 'tvsmart_online_voice',
   provider: 'tvsmart_online_provider',
   direct: 'tvsmart_online_direct',
-  lampac: 'tvsmart_online_lampac'
+  lampac: 'tvsmart_online_lampac',
+  autoSelect: 'tvsmart_online_auto_select',
+  lastSuccess: 'tvsmart_online_last_success',
+  saveProgress: 'tvsmart_online_save_progress',
+  autoContinue: 'tvsmart_online_auto_continue',
+  dataSaver: 'tvsmart_online_data_saver',
+  timeout: 'tvsmart_online_timeout',
+  diagnostics: 'tvsmart_online_diagnostics'
 }
+
+var DATA_KEYS = ['diag', 'last_error', 'timing', 'attempts', 'history', 'stats', 'catalog_meta']
 
 function isEnabled() {
   return flag(SETTINGS.enabled, true)
@@ -1676,6 +1816,56 @@ function lampacUrl() {
   return String(field(SETTINGS.lampac) || '').replace(/^\s+|\s+$/g, '').replace(/\/+$/, '')
 }
 
+function autoSelectEnabled() {
+  return flag(SETTINGS.autoSelect, true)
+}
+
+function lastSuccessEnabled() {
+  return flag(SETTINGS.lastSuccess, true)
+}
+
+function saveProgressEnabled() {
+  return flag(SETTINGS.saveProgress, true)
+}
+
+function autoContinueEnabled() {
+  return flag(SETTINGS.autoContinue, false)
+}
+
+function dataSaverEnabled() {
+  return flag(SETTINGS.dataSaver, false)
+}
+
+function diagnosticsEnabled() {
+  return flag(SETTINGS.diagnostics, true)
+}
+
+/**
+ * Request timeout from settings (seconds). Clamped to a sane 4..60 s range so
+ * a typo in settings cannot freeze the UI or kill fast requests.
+ */
+function timeoutMs(fallback) {
+  var seconds = parseInt(String(field(SETTINGS.timeout) || ''), 10)
+
+  if (!seconds || isNaN(seconds)) seconds = Math.round((fallback || 12000) / 1000)
+
+  return Math.max(4, Math.min(60, seconds)) * 1000
+}
+
+/**
+ * Remove every TVSMART key (settings stay intact unless settingsToo is true).
+ * Never touches Lampa's own storage: only our tvsmart_online_ prefix.
+ */
+function resetAll(settingsToo) {
+  for (var i = 0; i < DATA_KEYS.length; i++) rawRemove(DATA_KEYS[i])
+
+  if (settingsToo) {
+    for (var key in SETTINGS) {
+      if (Object.prototype.hasOwnProperty.call(SETTINGS, key)) rawRemove(String(SETTINGS[key]).replace(PREFIX, ''))
+    }
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /* Diagnostics                                                        */
 /* ------------------------------------------------------------------ */
@@ -1687,6 +1877,10 @@ function diag() {
 }
 
 function diagPush(type, message) {
+  if (type === 'error') rawSet('last_error', { t: new Date().toISOString(), m: String(message).slice(0, 600) })
+
+  if (!diagnosticsEnabled()) return
+
   var list = diag()
 
   list.push({
@@ -1698,8 +1892,6 @@ function diagPush(type, message) {
   while (list.length > MAX_DIAG) list.shift()
 
   rawSet('diag', list)
-
-  if (type === 'error') rawSet('last_error', { t: new Date().toISOString(), m: String(message).slice(0, 600) })
 }
 
 function lastError() {
@@ -1921,6 +2113,14 @@ module.exports = {
   preferredProvider: preferredProvider,
   directUrl: directUrl,
   lampacUrl: lampacUrl,
+  autoSelectEnabled: autoSelectEnabled,
+  lastSuccessEnabled: lastSuccessEnabled,
+  saveProgressEnabled: saveProgressEnabled,
+  autoContinueEnabled: autoContinueEnabled,
+  dataSaverEnabled: dataSaverEnabled,
+  diagnosticsEnabled: diagnosticsEnabled,
+  timeoutMs: timeoutMs,
+  resetAll: resetAll,
   diag: diag,
   diagPush: diagPush,
   lastError: lastError,
@@ -2015,6 +2215,11 @@ function active() {
 
 function withTimeout(promise, ms, label) {
   return common.timeout(promise, ms, label)
+}
+
+function requestTimeout(fallback) {
+  try { return store.timeoutMs(fallback) }
+  catch (e) { return fallback || 12000 }
 }
 
 /**
@@ -2133,7 +2338,7 @@ function searchAll(query, options) {
       var started = util.now()
 
       tasks.push(function () {
-        return withTimeout(provider.search(query, options), options.timeout || 10000, provider.name).then(function (items) {
+        return withTimeout(provider.search(query, options), options.timeout || requestTimeout(10000), provider.name).then(function (items) {
           record.ok = true
           record.ms = Math.round(util.now() - started)
           record.found = util.isArray(items) ? items.length : 0
@@ -2195,7 +2400,7 @@ function streamsForItem(item, options) {
 
   var started = util.now()
 
-  return withTimeout(provider.getStreams(item, options), options.timeout || 12000, provider.name).then(function (streams) {
+  return withTimeout(provider.getStreams(item, options), options.timeout || requestTimeout(12000), provider.name).then(function (streams) {
     var list = common.dedupe(util.isArray(streams) ? streams : [])
 
     return {
@@ -3294,6 +3499,7 @@ function saveHistory(final) {
   var current = session.current || 0
   var duration = session.duration || 0
 
+  if (!store.saveProgressEnabled()) return
   if (current < 10) return
   if (duration > 0 && current > duration - 8) return
 
@@ -3427,6 +3633,8 @@ function buildQuality(streams) {
 }
 
 function resumeOf(item) {
+  if (!store.saveProgressEnabled()) return null
+
   var entry = store.historyGet(item.provider, item.id)
 
   if (!entry) return null
@@ -3464,6 +3672,8 @@ function play(item, stream, options) {
   var entry = resumeOf(item)
   var resume = options.resume === false ? 0 : (entry ? entry.position : 0)
   var card = options.card || item.card || null
+
+  if (options.resume !== false && resume === 0 && store.autoContinueEnabled() && entry) resume = entry.position
 
   var data = {
     url: stream.url,

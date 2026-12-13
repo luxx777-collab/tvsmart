@@ -77,18 +77,20 @@
       <a href="#features">Возможности</a>
       <a href="#status">Статус</a>
       <a href="#sources">Источники</a>
+      <a href="#faq">Вопросы</a>
       <a href="#docs">Документация</a>
     </nav>
   </header>
 
-  <div class="badge">Версия 1.0.0 · только открытые и проверенные источники</div>
+  <div class="badge">Версия 1.1.0 · только открытые и проверенные источники</div>
 
-  <h1>Два плагина: проверка Lampa и открытый каталог</h1>
+  <h1>Три плагина: проверка Lampa, открытый каталог и нейтральные клипы</h1>
   <p class="lead">
     <strong>TVSMART Test</strong> проверяет, что Lampa на вашем телевизоре умеет подключать внешние плагины,
     запускает реальное видео MP4 и HLS и показывает честную диагностику.
     <strong>TVSMART Online</strong> добавляет кнопку на карточку фильма, выбор источника, открытый каталог
     фильмов Creative Commons и продолжение просмотра.
+    <strong>TVSMART Clips</strong> — отдельный лёгкий каталог клипов с поиском, страницами и проверкой прав.
   </p>
 
   <h2 id="install">Установка</h2>
@@ -120,6 +122,21 @@
         <li>Откройте любую полную карточку фильма — в блоке кнопок появится <strong>TVSMART</strong>.</li>
         <li>Пункт также доступен в контекстном меню карточки и в <strong>Настройки → TVSMART</strong>.</li>
         <li>Открытый каталог работает без регистрации и без ключей API.</li>
+      </ol>
+    </section>
+
+    <section class="card">
+      <h2>TVSMART Clips</h2>
+      <p>Отдельный каталог нейтральных клипов: поиск, категории, страницы, MP4 и HLS.</p>
+      <div class="url">
+        <code id="url-clips">https://luxx777-collab.github.io/tvsmart/clips.js</code>
+        <button type="button" data-copy="url-clips">Копировать</button>
+      </div>
+      <ol class="steps">
+        <li>Добавьте адрес в <strong>Настройки → Расширения</strong> и перезапустите Lampa.</li>
+        <li>В главном меню появится пункт <strong>TVSMART Clips</strong>.</li>
+        <li>Откройте каталог, выберите ролик, нажмите <strong>Смотреть</strong>.</li>
+        <li>Clips не зависит от Test и Online и работает отдельно.</li>
       </ol>
     </section>
   </div>
@@ -154,6 +171,19 @@
         <li>Прямая HTTPS-ссылка на MP4, M3U8 или MPD</li>
         <li>Своя история просмотра и продолжение с реальной позиции</li>
         <li>Диагностика провайдеров, кеша и времени до первого кадра</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h3>TVSMART Clips</h3>
+      <ul class="checks">
+        <li>Отдельный пункт меню и собственный каталог нейтральных роликов</li>
+        <li>Постраничная сетка (6–24 записей), локальный поиск, категории</li>
+        <li>Экран ролика: Смотреть · Сведения · Назад</li>
+        <li>Своя HTTPS-ссылка на MP4 или HLS</li>
+        <li>Проверка прав до загрузки: неизвестные права, restricted и HTTP отклоняются</li>
+        <li>Доказательство просмотра: первый кадр, позиция, «5+ секунд»</li>
+        <li>Хранилище только <code>tvsmart_clips_</code>, без рекламы и аналитики</li>
       </ul>
     </section>
   </div>
@@ -207,6 +237,21 @@
         <td><span class="tag tag-no">Не подключён</span></td>
         <td>Есть только шаблон адаптера без секретов и без фиктивных данных</td>
       </tr>
+      <tr>
+        <td>TVSMART Clips: каталог, поиск, категории, правовая политика</td>
+        <td><span class="tag tag-ok">Подтверждено</span></td>
+        <td>13 модульных и 18 браузерных проверок на модели API Lampa</td>
+      </tr>
+      <tr>
+        <td>TVSMART Clips: реальное воспроизведение</td>
+        <td><span class="tag tag-ok">Подтверждено</span></td>
+        <td>MDN Flower 5.1 с, archive.org Sintel 6 с, Chrome 158</td>
+      </tr>
+      <tr>
+        <td>Раздел Private (18+)</td>
+        <td><span class="tag tag-no">Не реализован</span></td>
+        <td>Осознанно: только изоляция и документ, без контента и возрастных данных</td>
+      </tr>
     </tbody>
   </table>
 
@@ -224,6 +269,7 @@
       <tr><td>Caminandes 2: Gran Dillama</td><td>MP4</td><td>1920×1080</td><td>CC BY 3.0</td></tr>
       <tr><td>Caminandes 3: Llamigos</td><td>MP4</td><td>1920×1080</td><td>CC BY 3.0</td></tr>
       <tr><td>Cosmos Laundromat: First Cycle</td><td>MP4</td><td>1920×804</td><td>CC BY 4.0</td></tr>
+      <tr><td>Flower (MDN)</td><td>MP4</td><td>960×540</td><td>тестовый материал MDN</td></tr>
     </tbody>
   </table>
   <p class="muted" style="margin-top:12px">
@@ -236,6 +282,7 @@
     <section class="card">
       <h3>Для пользователя</h3>
       <p><a href="https://github.com/luxx777-collab/tvsmart/blob/main/docs/INSTALL.md">Установка</a><br>
+      <a href="https://github.com/luxx777-collab/tvsmart/blob/main/docs/CLIPS.md">TVSMART Clips</a><br>
       <a href="https://github.com/luxx777-collab/tvsmart/blob/main/docs/TROUBLESHOOTING.md">Если что-то не работает</a><br>
       <a href="https://github.com/luxx777-collab/tvsmart/blob/main/docs/TESTING.md">Как проверялось</a></p>
     </section>
@@ -248,15 +295,50 @@
     </section>
   </div>
 
+  <h2 id="faq">Частые вопросы</h2>
+  <div class="grid">
+    <section class="card">
+      <h3>Это пиратские источники?</h3>
+      <p>Нет. Test, Online и Clips используют открытые ролики Blender Foundation, публичные
+      тестовые потоки MDN и Mux, а также собственный HTTPS-адрес пользователя. Скрытых
+      балансеров и чужих серверов нет.</p>
+      <h3>Почему для обычного фильма «нет источников»?</h3>
+      <p>У TVSMART v1 нет договоров с правообладателями. Для мейнстрима плагин честно сообщает,
+      что источников нет, и предлагает открытый каталог или свою ссылку.</p>
+    </section>
+    <section class="card">
+      <h3>Clips заменяет Online?</h3>
+      <p>Нет, это отдельный плагин. Его можно установить один, вместе с Test и Online или вообще
+      без них. Общие у них только бренд и стиль.</p>
+      <h3>Где хранятся настройки?</h3>
+      <p>Только в Lampa Storage с префиксами <code>tvsmart_</code>. Плагины не читают и не чистят
+      чужие ключи.</p>
+      <h3>Есть ли раздел для взрослых?</h3>
+      <p>Нет. Такой раздел не реализован: без проверяемой стороны, договора и механизма отзыва
+      нельзя обещать законность и приватность.</p>
+    </section>
+  </div>
+
+  <h2 id="limits">Известные ограничения</h2>
+  <ul class="checks">
+    <li>Реальный телевизор Tizen / webOS / Android TV не проверялся — устройств нет.</li>
+    <li>Живой сервер Lampa не разворачивался: API сверено с исходниками 3.5.3.</li>
+    <li>HLS стартует с нижнего уровня адаптации; это поведение hls.js, а не ошибка.</li>
+    <li>archive.org не отдаёт CORS-заголовок; воспроизведение работает, XHR-проверка помечает «не проверено (CORS)».</li>
+    <li>Lampac и партнёрский балансер выключены до подтверждения контракта API.</li>
+  </ul>
+
   <div class="note" style="margin-top:22px">
-    <strong>Без обмана.</strong> В v1 нет пиратских источников, фиктивных рейтингов, отзывов, счётчиков
-    пользователей и навязанных подписок. Если источник неизвестен, плагин пишет «Нет данных» или «Требует подключения».
+    <strong>Нашли ошибку?</strong> Откройте
+    <a href="https://github.com/luxx777-collab/tvsmart/issues">GitHub Issues</a> и опишите модель
+    телевизора, версию Lampa, что нажали и что увидели. Не прикладывайте ссылки с токенами.
   </div>
 
   <footer>
     <span>TVSMART · MIT для кода плагинов · видео сохраняет лицензии авторов</span>
     <span>
       <a href="https://github.com/luxx777-collab/tvsmart">GitHub</a> ·
+      <a href="https://github.com/luxx777-collab/tvsmart/issues">Issues</a> ·
       <a href="https://github.com/luxx777-collab/tvsmart/blob/main/CHANGELOG.md">Changelog</a> ·
       <a href="https://github.com/luxx777-collab/tvsmart/blob/main/version.json">version.json</a>
     </span>
@@ -304,9 +386,9 @@
     fetch('version.json').then(function (response) {
       return response.json()
     }).then(function (data) {
-      if (data && data.online) {
+      if (data && data.version) {
         var badge = document.querySelector('.badge')
-        if (badge) badge.textContent = 'Версия ' + data.online + ' · только открытые и проверенные источники'
+        if (badge) badge.textContent = 'Версия ' + data.version + ' · только открытые и проверенные источники'
       }
     }).catch(function () {})
   })()

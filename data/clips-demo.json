@@ -1,0 +1,91 @@
+{
+  "schemaVersion": 1,
+  "updated": "2026-12-13",
+  "note": "Нейтральные демонстрационные клипы. Все URL — HTTPS, проверены ranged-GET и воспроизведением в Chrome. Статус прав: test-only — коммерческое распространение не разрешено.",
+  "items": [
+    {
+      "providerId": "builtin",
+      "id": "mdn-flower",
+      "title": "Flower — технический тест",
+      "kind": "clip",
+      "category": "Тест",
+      "restricted": false,
+      "durationSec": 6,
+      "poster": null,
+      "sourcePage": "https://developer.mozilla.org/en-US/docs/Web/HTML/Reference/Elements/video",
+      "rights": { "status": "test-only", "commercial": false, "validUntil": null },
+      "playback": { "mode": "direct", "format": "mp4", "url": "https://developer.mozilla.org/shared-assets/videos/flower.mp4" },
+      "ads": { "owner": "none", "placements": [] }
+    },
+    {
+      "providerId": "builtin",
+      "id": "mux-hls",
+      "title": "Big Buck Bunny — HLS-тест",
+      "kind": "clip",
+      "category": "Тест",
+      "restricted": false,
+      "durationSec": 635,
+      "poster": null,
+      "sourcePage": "https://test-streams.mux.dev/",
+      "rights": { "status": "test-only", "commercial": false, "validUntil": null },
+      "playback": { "mode": "direct", "format": "hls", "url": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8" },
+      "ads": { "owner": "none", "placements": [] }
+    },
+    {
+      "providerId": "builtin",
+      "id": "caminandes-1",
+      "title": "Caminandes: Llama Drama",
+      "kind": "clip",
+      "category": "Анимация",
+      "restricted": false,
+      "durationSec": 90,
+      "poster": "https://archive.org/services/img/Caminandes1LlamaDrama",
+      "sourcePage": "https://archive.org/details/Caminandes1LlamaDrama",
+      "rights": { "status": "test-only", "commercial": false, "validUntil": null },
+      "playback": { "mode": "direct", "format": "mp4", "url": "https://archive.org/download/Caminandes1LlamaDrama/01_llama_drama_1080p.mp4" },
+      "ads": { "owner": "none", "placements": [] }
+    },
+    {
+      "providerId": "builtin",
+      "id": "elephants-dream",
+      "title": "Elephants Dream",
+      "kind": "clip",
+      "category": "Фантастика",
+      "restricted": false,
+      "durationSec": 654,
+      "poster": "https://archive.org/services/img/ElephantsDream",
+      "sourcePage": "https://archive.org/details/ElephantsDream",
+      "rights": { "status": "test-only", "commercial": false, "validUntil": null },
+      "playback": { "mode": "direct", "format": "mp4", "url": "https://archive.org/download/ElephantsDream/ed_1024_512kb.mp4" },
+      "ads": { "owner": "none", "placements": [] }
+    },
+    {
+      "providerId": "builtin",
+      "id": "big-buck-bunny",
+      "title": "Big Buck Bunny",
+      "kind": "clip",
+      "category": "Анимация",
+      "restricted": false,
+      "durationSec": 597,
+      "poster": "https://archive.org/services/img/BigBuckBunny_124",
+      "sourcePage": "https://archive.org/details/BigBuckBunny_124",
+      "rights": { "status": "test-only", "commercial": false, "validUntil": null },
+      "playback": { "mode": "direct", "format": "mp4", "url": "https://archive.org/download/BigBuckBunny_124/Content/big_buck_bunny_720p_surround.mp4" },
+      "ads": { "owner": "none", "placements": [] }
+    },
+    {
+      "providerId": "builtin",
+      "id": "sintel",
+      "title": "Sintel",
+      "kind": "clip",
+      "category": "Фэнтези",
+      "restricted": false,
+      "durationSec": 888,
+      "poster": "https://archive.org/services/img/Sintel",
+      "sourcePage": "https://archive.org/details/Sintel",
+      "rights": { "status": "test-only", "commercial": false, "validUntil": null },
+      "playback": { "mode": "direct", "format": "mp4", "url": "https://archive.org/download/Sintel/sintel-2048-stereo_512kb.mp4" },
+      "ads": { "owner": "none", "placements": [] }
+    }
+  ]
+}

@@ -35,6 +35,13 @@ const BUILDS = [
     title: 'TVSMART Online',
     version: version.online,
     flag: 'tvsmart_online_ready'
+  },
+  {
+    output: 'clips.js',
+    entry: 'src/clips/main.js',
+    title: 'TVSMART Clips',
+    version: version.clips || version.version,
+    flag: 'tvsmart_clips_ready'
   }
 ]
 
