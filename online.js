@@ -511,6 +511,60 @@ function launchOnlineMod(card) {
   return true
 }
 
+/**
+ * VK Video Plugin registers its own component "vkvideo_search" in
+ * Lampa.Component. The query is built locally, so the search never depends on
+ * vk-index.json or on any TVSMART provider.
+ */
+function cardYear(card) {
+  return String((card && (card.year || card.release_date || card.first_air_date)) || '').slice(0, 4)
+}
+
+function vkVideoQuery(card) {
+  var parts = [cardTitle(card)]
+  var year = cardYear(card)
+
+  if (year) parts.push('(' + year + ')')
+
+  var remembered = seriesRemembered(card)
+
+  if (remembered && remembered.season) {
+    parts.push('сезон ' + remembered.season)
+
+    if (remembered.episode) parts.push('серия ' + remembered.episode)
+  }
+
+  return parts.join(' ')
+}
+
+function launchVkVideoSearch(card) {
+  var lampa = window.Lampa
+  var component = lampa && lampa.Component
+
+  if (!component || !util.isFunction(component.get) || !component.get('vkvideo_search')) {
+    notify('VK Video Plugin не установлен: подключите vkvideo.js', 'error')
+    return true
+  }
+
+  var query = vkVideoQuery(card)
+
+  try {
+    lampa.Activity.push({
+      component: 'vkvideo_search',
+      title: 'VK Видео',
+      query: query,
+      url: '',
+      page: 1
+    })
+  }
+  catch (e) {
+    store.diagPush('error', 'VK Видео: ' + (e && e.message ? e.message : e))
+    notify('Не удалось открыть поиск VK Видео: ' + (e && e.message ? e.message : e), 'error')
+  }
+
+  return true
+}
+
 function openCardMenu(card) {
   if (!store.isEnabled()) {
     notify('TVSMART отключён: Настройки → TVSMART', 'error')
@@ -583,6 +637,12 @@ function openCardMenu(card) {
   })
 
   items.push({
+    title: 'Искать в VK Видео',
+    subtitle: 'Название, год и выбранная серия через установленный VK Video Plugin',
+    action: 'vk-video'
+  })
+
+  items.push({
     title: 'Информация о фильме',
     subtitle: 'Название, год, совпадение, лицензия',
     action: 'info'
@@ -634,6 +694,7 @@ function openCardMenu(card) {
     if (item.action === 'variants') return resolveCard(card).then(function (result) { showVariants(result.streams, card, 'TVSMART · варианты') })
     if (item.action === 'info') return resolveCard(card).then(function (result) { showMatchInfo(card, result) })
     if (item.action === 'online-mod') return launchOnlineMod(card)
+    if (item.action === 'vk-video') return launchVkVideoSearch(card)
     if (item.action === 'clarify') return chooseClarification(card)
     if (item.action === 'clarify-reset') return resetClarification(card)
     if (item.action === 'refresh') return resolveCard(card, true).then(function (result) {

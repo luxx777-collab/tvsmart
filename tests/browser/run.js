@@ -340,6 +340,74 @@ async function load(page, base, plugin, params) {
     assert.strictEqual(launched.title, card.title)
     ok('Online MOD receives the original card')
 
+    // --- installed VK Video Plugin is launched with its own search -----
+    assert.ok(titles.indexOf('Искать в VK Видео') > -1, 'missing card menu item: Искать в VK Видео')
+
+    await page.evaluate(() => window.__choose('Искать в VK Видео'))
+
+    notyTexts = await page.evaluate(() => window.__noty.map(item => item.text))
+
+    assert.ok(notyTexts.some(text => /VK Video Plugin не установлен/.test(text)), 'missing VK plugin notice')
+    ok('VK Video search without the plugin shows a notice')
+
+    const vkSearch = await page.evaluate(card => {
+      window.__activity.length = 0
+      window.__components_get.vkvideo_search = function () {}
+
+      window.__choose('Искать в VK Видео')
+
+      const activity = window.__activity[0]
+
+      delete window.__components_get.vkvideo_search
+
+      return activity || null
+    }, card)
+
+    assert.ok(vkSearch, 'Lampa.Activity.push was not called')
+    assert.strictEqual(vkSearch.component, 'vkvideo_search')
+    assert.strictEqual(vkSearch.url, '')
+    assert.strictEqual(vkSearch.page, 1)
+    assert.ok(/Сита поёт блюз \(2008\)/.test(vkSearch.query), vkSearch.query)
+    ok('VK Video search receives title and year (' + vkSearch.query + ')')
+
+    const seriesQuery = await page.evaluate(() => {
+      const series = {
+        id: 321,
+        name: 'Тестовый сериал',
+        original_name: 'Test Series',
+        first_air_date: '2019-05-01',
+        source: 'tmdb'
+      }
+
+      Lampa.Storage.set('tvsmart_online_series:321|тестовый сериал', JSON.stringify({ season: 2, episode: 7 }))
+
+      const body = $('<div class="full-start-new tvsmart-test-series"><div class="full-start-new__buttons"></div></div>')
+
+      $('body').append(body)
+      Lampa.Listener.send('full', { type: 'complite', body, data: { movie: series } })
+
+      $('.tvsmart-test-series [data-tvsmart-online-button]').trigger('hover:enter')
+
+      window.__activity.length = 0
+      window.__components_get.vkvideo_search = function () {}
+
+      window.__choose('Искать в VK Видео')
+
+      const activity = window.__activity[0]
+
+      delete window.__components_get.vkvideo_search
+
+      $('.tvsmart-test-series').remove()
+
+      return activity ? activity.query : ''
+    })
+
+    assert.ok(/Тестовый сериал \(2019\) сезон 2 серия 7/.test(seriesQuery), seriesQuery)
+    ok('VK Video query uses the chosen season and episode: ' + seriesQuery)
+
+    // Return to the first card so the rest of the flow keeps its menu.
+    await page.evaluate(() => $('[data-tvsmart-online-button]').first().trigger('hover:enter'))
+
     await page.evaluate(() => window.__choose('Смотреть'))
     await page.waitForFunction('window.__plays.length >= 1', null, { timeout: 30000 })
 

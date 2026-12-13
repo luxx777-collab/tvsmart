@@ -112,6 +112,8 @@
   window.__selects = []
   window.__modals = []
   window.__plays = []
+  window.__activity = []
+  window.__components_get = {}
   window.__components = {}
   window.__params = {}
   window.__video = { currentTime: 0, duration: 0, videoWidth: 1920, videoHeight: 1080 }
@@ -187,7 +189,11 @@
       screen: function () { return true }
     },
     Activity: {
-      active: function () { return null }
+      active: function () { return null },
+      push: function (data) { window.__activity.push(data) }
+    },
+    Component: {
+      get: function (name) { return window.__components_get ? window.__components_get[name] : null }
     },
     Timeline: {
       link: function () { return {} },
