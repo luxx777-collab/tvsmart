@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "note": "Страницы правообладателей и открытых видеокаталогов для импорта машинно-читаемых метаданных (JSON-LD VideoObject, <video>, <source>, RSS). enabled=true включает только чтение опубликованных метаданных. Записи не попадают в каталог автоматически: требуется ручная проверка прав и условий. См. docs/IMPORTERS.md.",
+  "updated": "2026-12-13",
+  "sources": [
+    {
+      "id": "mosfilm-site",
+      "name": "Мосфильм — официальный сайт",
+      "url": "https://www.mosfilm.ru/",
+      "enabled": false,
+      "kind": "studio",
+      "note": "Сайт киностудии. Права на онлайн-показ не подтверждены для TVSMART; автоматический разбор отключён."
+    },
+    {
+      "id": "sitasingstheblues",
+      "name": "Sita Sings the Blues — страница автора",
+      "url": "https://www.sitasingstheblues.com/watch.html",
+      "enabled": false,
+      "kind": "author",
+      "note": "Страница автора с официальными ссылками на просмотр. В каталог уже включён подтверждённый файл archive.org; дублирующий разбор не нужен."
+    },
+    {
+      "id": "archive-details",
+      "name": "Internet Archive — карточка фильма (пример)",
+      "url": "https://archive.org/details/Sita_Sings_the_Blues",
+      "enabled": false,
+      "kind": "archive",
+      "note": "Метаданные archive.org уже читаются напрямую через официальный API в tools/import-archive.js; HTML-разбор не требуется."
+    }
+  ]
+}

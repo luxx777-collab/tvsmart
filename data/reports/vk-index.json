@@ -1,0 +1,102 @@
+{
+  "at": "2026-12-13T17:11:09.720Z",
+  "groups": [
+    {
+      "screen_name": "mosfilm_official",
+      "resolved": {
+        "type": "group",
+        "object_id": 20286388
+      },
+      "videos": 84,
+      "accepted": 75,
+      "error": ""
+    },
+    {
+      "screen_name": "lenfilm",
+      "resolved": {
+        "type": "user",
+        "object_id": 6962533
+      },
+      "videos": 0,
+      "accepted": 0,
+      "error": "VK video.get: This profile is private"
+    },
+    {
+      "screen_name": "souzmultfilm",
+      "resolved": {
+        "type": "user",
+        "object_id": 1289986
+      },
+      "videos": 0,
+      "accepted": 0,
+      "error": "VK video.get: Access denied: only for vk users"
+    },
+    {
+      "screen_name": "gorkyfilm",
+      "resolved": {
+        "type": "group",
+        "object_id": 27785812
+      },
+      "videos": 0,
+      "accepted": 0,
+      "error": ""
+    }
+  ],
+  "rejected": [
+    {
+      "group": "mosfilm_official",
+      "id": 456241093,
+      "reason": "short/non-film"
+    },
+    {
+      "group": "mosfilm_official",
+      "id": 456241092,
+      "reason": "short/non-film"
+    },
+    {
+      "group": "mosfilm_official",
+      "id": 456241014,
+      "reason": "short/non-film"
+    },
+    {
+      "group": "mosfilm_official",
+      "id": 456241008,
+      "reason": "short/non-film"
+    },
+    {
+      "group": "mosfilm_official",
+      "id": 456240969,
+      "reason": "short/non-film"
+    },
+    {
+      "group": "mosfilm_official",
+      "id": 456240963,
+      "reason": "short/non-film"
+    },
+    {
+      "group": "mosfilm_official",
+      "id": 456240919,
+      "reason": "short/non-film"
+    },
+    {
+      "group": "mosfilm_official",
+      "id": 456240917,
+      "reason": "short/non-film"
+    },
+    {
+      "group": "mosfilm_official",
+      "id": 456240915,
+      "reason": "short/non-film"
+    },
+    {
+      "group": "lenfilm",
+      "offset": 0,
+      "reason": "VK video.get: This profile is private"
+    },
+    {
+      "group": "souzmultfilm",
+      "offset": 0,
+      "reason": "VK video.get: Access denied: only for vk users"
+    }
+  ]
+}

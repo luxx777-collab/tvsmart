@@ -17,6 +17,7 @@
 'use strict'
 
 var util = require('../core/util')
+var streamId = require('../core/stream-id')
 
 function timeout(promise, ms, label) {
   return new Promise(function (resolve, reject) {
@@ -79,7 +80,31 @@ function normalizeStream(provider, item, data) {
   stream.ads = data.ads === true
   stream.subtitles = util.isArray(data.subtitles) ? data.subtitles : []
   stream.headers = util.isObject(data.headers) ? data.headers : {}
-  stream.id = data.id || (provider.id + '-' + item.id + '-' + (stream.type) + '-' + (stream.quality || 'auto') + '-' + (stream.voice || ''))
+  stream.embedUrl = data.embedUrl || data.embed_url || ''
+  stream.pageUrl = data.pageUrl || data.page_url || item.sourceUrl || ''
+  stream.playbackMode = data.playbackMode || data.playback_mode || ''
+  stream.expiresAt = Number(data.expiresAt || data.expires_at) || 0
+
+  // Stable provider coordinates. These survive when the temporary playable URL
+  // is gone, and they are what keeps two different videos of the same provider
+  // apart in dedupe and in history (a missing URL is not an identity).
+  stream.externalVideoId = data.externalVideoId || data.external_video_id || data.externalId || data.external_id ||
+    item.externalVideoId || item.external_video_id || item.external_id || ''
+  stream.voiceId = data.voiceId || data.voice_id || ''
+  stream.editionId = data.editionId || data.edition_id || item.editionId || item.edition_id || 'original'
+  stream.season = Number(data.season || item.season) || 0
+  stream.episode = Number(data.episode || item.episode) || 0
+
+  if (!stream.id) {
+    stream.id = streamId.id({
+      provider: provider.id,
+      movieId: item.id,
+      streamId: stream.externalVideoId || stream.url || stream.embedUrl || stream.type,
+      quality: stream.quality,
+      audioTrack: stream.voiceId || stream.voice,
+      url: stream.url || stream.embedUrl
+    })
+  }
 
   return stream
 }
@@ -112,11 +137,20 @@ function dedupe(streams) {
 
   for (var i = 0; i < (streams || []).length; i++) {
     var stream = streams[i]
-    var key = [stream.provider, stream.url, stream.voice].join('|')
+    var key = streamId.dedupeKey(stream)
 
-    if (seen[key]) continue
+    if (seen[key] !== undefined) {
+      // Same stream: prefer the entry that actually carries a playable address
+      // (a resolved one) over a bare candidate that was returned first.
+      var index = seen[key]
+      var kept = list[index]
 
-    seen[key] = true
+      if ((!kept.url && !kept.embedUrl) && (stream.url || stream.embedUrl)) list[index] = stream
+
+      continue
+    }
+
+    seen[key] = list.length
     list.push(stream)
   }
 

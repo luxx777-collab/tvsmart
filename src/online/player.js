@@ -1,26 +1,31 @@
 /**
- * TVSMART Online - playback.
+ * TVSMART Online - playback session and history.
  *
- * Playback is delegated to Lampa's own player (Lampa.Player.play), so the user
- * keeps the familiar controls, subtitles and quality panel. This module only:
- *  - builds the play payload (url, quality map, resume position, card);
- *  - measures time to first frame (honest diagnostics);
- *  - stores continue-watching progress in its own storage;
- *  - updates per-stream success statistics used by ranking.
+ * Playback itself is dispatcher-driven (see playback/native.js): a stream may
+ * be a native MP4/HLS, an official embed or an external page. This module owns
+ * what is common to all of them:
+ *
+ *  - the single `open()` entry point used by the whole UI;
+ *  - a generation guard so a late provider response cannot open a player after
+ *    the user already left the card (Ошибка 6);
+ *  - time-to-first-frame measurement and per-stream statistics;
+ *  - continue-watching progress in our own storage (plus Lampa's timeline).
  */
 'use strict'
 
 var util = require('./core/util')
 var store = require('./core/store')
-var manifest = require('./core/manifest')
+var capabilities = require('./core/capabilities')
+var fallback = require('./core/fallback')
+var runner = require('./playback/native')
 
 var hooked = false
 var session = null
 var lastError = ''
+var generation = 0
 
 function playerReady() {
-  return !!(typeof window !== 'undefined' && window.Lampa && window.Lampa.Player &&
-    util.isFunction(window.Lampa.Player.play))
+  return runner.playerReady()
 }
 
 function video() {
@@ -43,6 +48,56 @@ function notify(message, style) {
   catch (e) { /* ignore */ }
 }
 
+/**
+ * Generation guard used by the UI: every card interaction takes a token, and
+ * a response that comes back after the user pressed Back is discarded.
+ */
+function nextGeneration() {
+  generation++
+
+  return generation
+}
+
+function isCurrent(token) {
+  return !token || token === generation
+}
+
+/**
+ * Invalidate every in-flight card interaction.
+ *
+ * Emits `onCancel` so a search pipeline can stop issuing provider requests
+ * instead of finishing a search nobody will see (Этап 9, Этап 10 Ошибка 5.10).
+ *
+ * @param {function} listener optional extra callback
+ */
+function cancelAll(listener) {
+  generation++
+
+  if (util.isFunction(listener)) {
+    try { listener(generation) }
+    catch (e) { /* ignore */ }
+  }
+
+  if (util.isFunction(cancelListener)) {
+    try { cancelListener(generation) }
+    catch (e) { /* ignore */ }
+  }
+
+  return generation
+}
+
+var cancelListener = null
+
+/**
+ * Register the single cancellation listener used by the search UI.
+ * @param {function} listener receives the new generation number
+ */
+function onCancel(listener) {
+  cancelListener = util.isFunction(listener) ? listener : null
+
+  return cancelListener
+}
+
 function saveHistory(final) {
   if (!session) return
 
@@ -59,10 +114,14 @@ function saveHistory(final) {
     itemId: session.item.id,
     cardId: session.item.card && session.item.card.id ? session.item.card.id : '',
     title: session.item.title,
-    url: session.stream.url,
     streamId: session.stream.id,
+    externalVideoId: session.stream.externalVideoId,
+    editionId: session.stream.editionId,
+    season: session.stream.season,
+    episode: session.stream.episode,
     quality: session.stream.quality,
     voice: session.stream.voice,
+    voiceId: session.stream.voiceId,
     poster: session.item.poster,
     position: current,
     duration: duration
@@ -80,7 +139,7 @@ function finalize(reason) {
 
   var elapsed = Math.round(util.now() - current.startedAt)
 
-  if (!current.firstFrame) {
+  if (current.mode === 'native' && !current.firstFrame) {
     store.statsFailure(current.stream, elapsed)
     store.diagPush('error', 'воспроизведение не началось: ' + current.item.title + ' (' + reason + ')')
   }
@@ -125,7 +184,7 @@ function hook() {
             provider: session.item.provider,
             itemId: session.item.id,
             quality: session.stream.quality,
-            url: session.stream.url
+            host: util.hostOf(session.stream.url)
           })
 
           store.statsSuccess(session.stream, ms)
@@ -178,20 +237,16 @@ function hook() {
   }
 }
 
-function buildQuality(streams) {
-  return manifest.qualityMap(streams || [])
+function buildQuality(streams, chosen) {
+  return runner.buildQuality(streams, chosen)
 }
 
 function resumeOf(item) {
-  if (!store.saveProgressEnabled()) return null
+  return runner.resumeOf(item)
+}
 
-  var entry = store.historyGet(item.provider, item.id)
-
-  if (!entry) return null
-  if (!entry.position || entry.position < 10) return null
-  if (entry.duration && entry.position > entry.duration - 10) return null
-
-  return entry
+function nativePayload(item, stream, options) {
+  return runner.nativePayload(item, stream, options)
 }
 
 function resumeLabel(entry) {
@@ -202,88 +257,166 @@ function resumeLabel(entry) {
   return 'Продолжить с ' + util.hms(entry.position) + (left ? ' · осталось ~' + util.humanDuration(left) : '')
 }
 
-function play(item, stream, options) {
+/**
+ * The single entry point for playback from anywhere in the UI.
+ *
+ * @param {object} item
+ * @param {object} stream
+ * @param {object} options {streams, card, resume, token, force, onClose}
+ * @returns {Promise<{ok, mode, reason}>}
+ */
+function open(item, stream, options) {
   options = options || {}
 
   hook()
 
-  if (!playerReady()) {
-    notify('Плеер Lampa недоступен', 'error')
-    return false
+  if (!item || !stream) {
+    notify('Нет потока для воспроизведения', 'error')
+
+    return Promise.resolve({ ok: false, mode: '', reason: 'Нет потока' })
   }
 
-  if (!item || !stream || !stream.url) {
-    notify('Нет потока для воспроизведения', 'error')
-    return false
+  // A response that arrives after the user left the card is dropped here.
+  if (options.token && !isCurrent(options.token)) {
+    store.diagPush('playback', 'устаревший запрос проигнорирован: ' + (item.title || ''))
+
+    return Promise.resolve({ ok: false, mode: '', reason: 'Запрос отменён: пользователь вышел из карточки' })
   }
 
   finalize('new playback')
 
-  var entry = resumeOf(item)
-  var resume = options.resume === false ? 0 : (entry ? entry.position : 0)
-  var card = options.card || item.card || null
+  // Refuse honestly before opening a player that would fail: an unsupported
+  // codec is not something a retry or another source can fix in itself, and
+  // the user deserves the reason instead of a black screen.
+  var capability = capabilities.stream(stream)
 
-  if (options.resume !== false && resume === 0 && store.autoContinueEnabled() && entry) resume = entry.position
+  if (!capability.ok) {
+    store.diagPush('playback', 'поток отклонён: ' + capability.reason + ' · ' + (item.title || ''))
 
-  var data = {
-    url: stream.url,
-    title: item.title || 'TVSMART',
-    quality: buildQuality(options.streams || [stream])
+    return Promise.resolve({ ok: false, mode: '', reason: capability.reason, unsupported: true })
   }
 
-  if (!data.quality) delete data.quality
+  var resumeEntry = options.resume === false ? null : resumeOf(item)
+  var resume = resumeEntry ? resumeEntry.position : 0
+  var mode = ''
 
-  if (card && card.id) {
-    data.card = card
+  return runner.open(item, stream, {
+    streams: options.streams || [stream],
+    card: options.card || item.card || null,
+    resume: options.resume !== false,
+    force: options.force === true,
+    token: options.token,
+    onClose: options.onClose
+  }).then(function (result) {
+    mode = result.mode || ''
 
-    try {
-      if (window.Lampa.Timeline && window.Lampa.Timeline.link) {
-        data.timeline = window.Lampa.Timeline.link(card, item.season, item.episode) || {}
+    if (!result.ok) {
+      if (result.reason) notify(result.reason, 'error')
+
+      return result
+    }
+
+    var resolved = result.stream || stream
+
+    if (resume > 0) store.diagPush('play', item.title + ': продолжение с ' + util.hms(resume))
+
+    // Only native playback can be measured through Lampa's video element.
+    // The notification itself is already emitted by native.js, so it is not
+    // duplicated here.
+    if (mode === 'native_mp4' || mode === 'native_hls' || mode === 'native_dash') {
+      session = {
+        item: item,
+        stream: resolved,
+        card: options.card || item.card || null,
+        mode: 'native',
+        startedAt: util.now(),
+        gotFrame: false,
+        firstFrame: false,
+        current: 0,
+        duration: Number(item.runtime) || 0,
+        width: 0,
+        height: 0,
+        lastSave: 0
       }
     }
-    catch (e) { /* ignore */ }
+
+    return result
+  })
+}
+
+/**
+ * Playback with bounded fallback.
+ *
+ * Same contract as open(), plus:
+ *  - on a failure that is worth another source, the next stream of the same
+ *    film is tried automatically, up to MAX_ATTEMPTS;
+ *  - auth, blocked-embed and codec failures are never retried blindly;
+ *  - the user's own Back (token invalidated) always stops the chain.
+ *
+ * @param {object} item
+ * @param {Array} streams ranked streams, best first
+ * @param {object} options {card, resume, token, onClose, maxAttempts}
+ * @returns {Promise<{ok, mode, reason, attempts}>}
+ */
+function openWithFallback(item, streams, options) {
+  options = options || {}
+
+  var list = (streams || []).slice()
+  var maxAttempts = Math.max(1, Math.min(3, Number(options.maxAttempts) || 3))
+  var attempts = []
+  var index = 0
+
+  function step() {
+    if (options.token && !isCurrent(options.token)) {
+      return Promise.resolve({ ok: false, mode: '', reason: 'Запрос отменён: пользователь вышел из карточки', attempts: attempts, cancelled: true })
+    }
+
+    if (index >= list.length || index >= maxAttempts) {
+      return Promise.resolve({
+        ok: false,
+        mode: '',
+        reason: attempts.length ? attempts[attempts.length - 1].reason : 'Нет доступных источников',
+        attempts: attempts
+      })
+    }
+
+    var stream = list[index++]
+
+    return open(item, stream, util.assign({}, options, { streams: list })).then(function (result) {
+      attempts.push({
+        provider: stream.provider,
+        quality: stream.quality,
+        ok: result.ok,
+        reason: result.reason || ''
+      })
+
+      if (result.ok) return util.assign({}, result, { attempts: attempts })
+
+      // An unsupported codec or a cancelled request must not silently switch to
+      // another source; the user asked for this one or left the card.
+      if (result.unsupported || result.cancelled) return util.assign({}, result, { attempts: attempts })
+
+      var verdict = fallback.classify(result.reason)
+
+      if (!verdict.retry && !verdict.resolveAgain) {
+        return util.assign({}, result, { attempts: attempts, classified: verdict })
+      }
+
+      return step()
+    })
   }
 
-  if (!data.timeline) data.timeline = {}
+  return step()
+}
 
-  if (resume > 0) data.timeline.time = resume
+/**
+ * Backwards compatible wrapper: the old code called player.play(item, stream).
+ * It now goes through the dispatcher, so embeds and external pages work too.
+ */
+function play(item, stream, options) {
+  open(item, stream, options)
 
-  if (util.isArray(stream.subtitles) && stream.subtitles.length) data.subtitles = stream.subtitles
-
-  session = {
-    item: item,
-    stream: stream,
-    card: card,
-    startedAt: util.now(),
-    gotFrame: false,
-    firstFrame: false,
-    current: 0,
-    duration: Number(item.runtime) || 0,
-    width: 0,
-    height: 0,
-    lastSave: 0
-  }
-
-  if (resume > 0) store.diagPush('play', item.title + ': продолжение с ' + util.hms(resume))
-
-  try {
-    window.Lampa.Player.play(data)
-
-    notify('Запуск: ' + (item.title || 'видео') + ' · ' + (stream.quality || 'auto'), 'success')
-
-    return true
-  }
-  catch (e) {
-    lastError = e && e.message ? e.message : String(e)
-
-    store.statsFailure(stream, 0)
-    store.diagPush('error', 'ошибка запуска плеера: ' + lastError)
-    notify('Не удалось открыть плеер: ' + lastError, 'error')
-
-    session = null
-
-    return false
-  }
+  return true
 }
 
 function state() {
@@ -300,16 +433,24 @@ function state() {
       height: session.height,
       firstFrame: session.firstFrame
     } : null,
+    embed: runner.embedOpen(),
+    rutube: runner.rutubeOpen(),
     lastError: lastError
   }
 }
 
 module.exports = {
   hook: hook,
+  open: open,
   play: play,
   resumeOf: resumeOf,
   resumeLabel: resumeLabel,
   state: state,
   playerReady: playerReady,
-  buildQuality: buildQuality
+  buildQuality: buildQuality,
+  nativePayload: nativePayload,
+  nextGeneration: nextGeneration,
+  isCurrent: isCurrent,
+  cancelAll: cancelAll,
+  onCancel: onCancel
 }

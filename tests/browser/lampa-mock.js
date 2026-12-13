@@ -58,6 +58,19 @@
 
   var plugins = []
 
+  // Read the requested keyboard API from the fixture URL before Lampa exists.
+  // Default is the verified current API (Lampa.Input.edit).
+  window.__inputMode = (function () {
+    try {
+      var params = new URLSearchParams(window.location.search)
+
+      return params.get('input') || 'edit'
+    }
+    catch (e) {
+      return 'edit'
+    }
+  })()
+
   var manifest = {
     app_version: '3.5.3-test',
     app_digital: 1,
@@ -180,12 +193,42 @@
       link: function () { return {} },
       view: function () { return {} }
     },
-    Input: function (options) {
-      window.__input = options
-    },
+    // Two keyboard APIs coexist in the wild. The default mock exposes BOTH
+    // shapes only when a test asks for it, so each variant is exercised
+    // separately instead of hiding a missing adapter behind a forgiving mock.
+    //
+    //   inputMode=callable  Lampa.Input(options)
+    //   inputMode=edit      Lampa.Input.edit(params, cb)   (verified Lampa)
+    //   inputMode=none      neither - the plugin must report it clearly
+    Input: makeInput(window.__inputMode),
     Utils: {
       hash: function (value) { return String(value).length }
     }
+  }
+
+  function makeInput(mode) {
+    if (mode === 'callable') {
+      return function (options) {
+        window.__input = options
+      }
+    }
+
+    if (mode === 'edit') {
+      return {
+        edit: function (params, callback) {
+          window.__inputParams = params
+          window.__inputCallback = callback
+          window.__input = {
+            params: params,
+            input: params && params.value,
+            onSearch: function (value) { callback(value) }
+          }
+        }
+      }
+    }
+
+    // 'none': Lampa.Input exists but is neither callable nor has edit().
+    return {}
   }
 
   window.__choose = function (title) {
@@ -208,6 +251,17 @@
     if (options.onSelect) return options.onSelect(found, {})
 
     return null
+  }
+
+  window.__enterInput = function (value) {
+    if (window.__inputMode === 'edit') {
+      if (!window.__inputCallback) throw new Error('Input.edit was not opened')
+      return window.__inputCallback(value)
+    }
+
+    if (!window.__input || !window.__input.onSearch) throw new Error('Lampa.Input was not opened')
+
+    return window.__input.onSearch(value)
   }
 
   window.__titles = function () {

@@ -94,6 +94,9 @@ function previousScore(stream, context) {
   if (!context) return 0
 
   if (context.lastStreamId && stream.id && stream.id === context.lastStreamId) return 1
+
+  // Older history (1.1.0) knew the played URL; new history deliberately does
+  // not store temporary links, so this branch is only a compatibility match.
   if (context.lastUrl && stream.url && stream.url === context.lastUrl) return 1
 
   return 0

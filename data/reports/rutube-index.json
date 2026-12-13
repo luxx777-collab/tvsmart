@@ -1,0 +1,1520 @@
+{
+  "at": "2026-12-13T17:07:22.988Z",
+  "queries": [
+    "Бриллиантовая рука",
+    "Иван Васильевич меняет профессию",
+    "Операция Ы",
+    "Москва слезам не верит",
+    "Любовь и голуби",
+    "Кавказская пленница",
+    "Служебный роман",
+    "Джентльмены удачи",
+    "Интерстеллар",
+    "Начало",
+    "Кухня",
+    "Воронины",
+    "Папины дочки",
+    "Сваты",
+    "Интерны",
+    "Отель Элеон",
+    "Во все тяжкие"
+  ],
+  "counts": {
+    "total": 302,
+    "movies": 178,
+    "episodes": 124,
+    "series": 11
+  },
+  "rejected": [
+    {
+      "seed": "Бриллиантовая рука",
+      "page": 1,
+      "reason": "search: timeout"
+    },
+    {
+      "seed": "Иван Васильевич меняет профессию",
+      "page": 1,
+      "reason": "search: timeout"
+    },
+    {
+      "seed": "Операция Ы",
+      "id": "a4d30e84fda3aa988a43cd4d362b2032",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Операция Ы",
+      "id": "0d892cff41c9b5f25e2836e2efbdc160",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Операция Ы",
+      "id": "2708866ac3c2beef0943404a2034925c",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Операция Ы",
+      "id": "630f95ed4e7ec690df1e938139a80a8c",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Операция Ы",
+      "id": "e634da040ff96f64640499b358b19a79",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Операция Ы",
+      "id": "ebe2cbb42d9e69ce9f690e0252d0b380",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Операция Ы",
+      "id": "65a4737ce7a09d07ae53d193b3805d65",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Операция Ы",
+      "id": "655f2fcf099666da2252062e941423d5",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Операция Ы",
+      "id": "1f5c658452c431c2097f0e27b136dfac",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Операция Ы",
+      "id": "12d726199f10402f8507045d2138be69",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Операция Ы",
+      "id": "51f60629b3de2c94ff5a3fa157e9230f",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Операция Ы",
+      "id": "4f5da317d747c3118dc729bb7ded3dcd",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Операция Ы",
+      "id": "1cbb2e6c0e889b5d5f9b0d2d84e64de9",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Операция Ы",
+      "id": "224cce04b26960e41dd78f904c50d2a7",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Операция Ы",
+      "id": "c6f318eede6055d62d4ea559bd8cc842",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Операция Ы",
+      "id": "38d5e315a4699966b8b86f87de0d2a36",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Операция Ы",
+      "id": "8d6a446850980fb3e6f56f6ee2110f24",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Операция Ы",
+      "id": "1a53f6083786419311584345571405f2",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Операция Ы",
+      "id": "cdcd2f1b2af2735ab0cdeb0ab09ff5f2",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Операция Ы",
+      "id": "19195d6c8c580d6ce71c0fadc6f4216b",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Операция Ы",
+      "id": "0fb5f7ec1ae8b9b30eb3f2ee0c932900",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Операция Ы",
+      "id": "b6ce1a89f9f46973d5f5a4d737d93b0e",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Операция Ы",
+      "id": "5c045fe9023e5025d2645105246776d0",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Операция Ы",
+      "id": "6139c132f24f4bafdc82445870c8146f",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Операция Ы",
+      "id": "504409e59fd2f7e42dabbf5958972a89",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Операция Ы",
+      "id": "d0f47b8ab8b6dddee68f8ee486133731",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Операция Ы",
+      "id": "83d2fe4049acccf3f704d8abd8e9f23d",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Москва слезам не верит",
+      "id": "c3f9a356e9e04ac607b4d7d295648eab",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Москва слезам не верит",
+      "id": "b33ff107dca6fea3c9e3a05253cb3d9c",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Москва слезам не верит",
+      "id": "4dc0475cffa5fb88d8c2069cdfd8e233",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Москва слезам не верит",
+      "id": "d0fc788e000e4e99a9f937f1a3bf756b",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Москва слезам не верит",
+      "id": "51048923472b99dc9b3c7f5850cf9198",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Москва слезам не верит",
+      "id": "f79787b123bb6c94ba15375a1f4e3c16",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Москва слезам не верит",
+      "id": "3c9865af5e4ad5e85596a540b9dc0d18",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Москва слезам не верит",
+      "id": "40caa7047e27500540150f31dc566ae6",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Москва слезам не верит",
+      "id": "ed234d15a16150a0117db96328d5627e",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Москва слезам не верит",
+      "id": "4ece7527193993e78c7bd58794182670",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Москва слезам не верит",
+      "id": "038648698dc9d657cdcdb35c1f51e216",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Москва слезам не верит",
+      "id": "9351256d185a248c52a8d3bda81124b0",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Москва слезам не верит",
+      "id": "1ca8124935b747a2457f1a11507e7325",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Москва слезам не верит",
+      "id": "929c114a4e2ada18eb9950b5d2793f23",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Москва слезам не верит",
+      "id": "c76a2ba665e07d3393325c2af0b61d8f",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Москва слезам не верит",
+      "id": "1d2761baff8eb66c24866c02151637e0",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Москва слезам не верит",
+      "id": "16d3ef38dafcacf8a734633be1fdec36",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Москва слезам не верит",
+      "id": "703948093d4b00a81da56574fa3c4b98",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Москва слезам не верит",
+      "id": "cf105a4fbbc4dd8e978071eca41f24f7",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Москва слезам не верит",
+      "id": "7e3e343763ba083eb0bc579df9065985",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Москва слезам не верит",
+      "id": "5ebb18caef4bb58c2a270a24a67ee547",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Москва слезам не верит",
+      "id": "5f894068fab5995e1c24dd9eca18ef2a",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Москва слезам не верит",
+      "id": "ae620bd2037b9df12f23961cdeead47d",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Москва слезам не верит",
+      "id": "f138a8b4918df602b544281a5df4c584",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Москва слезам не верит",
+      "id": "96b48cb76430baffaffa000ca9221d49",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Москва слезам не верит",
+      "id": "a8fba206a470dc8590e37e4ba090305f",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Любовь и голуби",
+      "id": "93173082fd834127e11fb7118dbbd8a5",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Любовь и голуби",
+      "id": "bdd7fb1d256494bcca0d86fcffa6d684",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Любовь и голуби",
+      "id": "a8bcca929485aa53cd9ca11682acd807",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Любовь и голуби",
+      "id": "eae0be33f66f2a153df27e4e5e05c8d2",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Любовь и голуби",
+      "id": "59f93a7f43e23afd824aa2f2034bbc68",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Любовь и голуби",
+      "id": "8f706aed6cbe20ad1ac8df6647ccad6f",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Любовь и голуби",
+      "id": "b135797990290531d99a05b212f68f4a",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Любовь и голуби",
+      "id": "160a7858a7a4cd53dab03d512ca7358d",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Любовь и голуби",
+      "id": "c7629d9d4b7ea200a66368e5187824b3",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Любовь и голуби",
+      "id": "4b4ceb8492f5e52a7563940d06583966",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Любовь и голуби",
+      "id": "509109f3b58c7a4825552ddfe2331a80",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Любовь и голуби",
+      "id": "77918ed7af54ab12cc0c040c706db107",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Любовь и голуби",
+      "id": "8c129358407b870c4650a7f9814a855c",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Любовь и голуби",
+      "id": "7c7ebed0807b05596bebc60be4b26e6a",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Любовь и голуби",
+      "id": "379205af7723e8f43707040207d9ada9",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Любовь и голуби",
+      "id": "2d8599ac9f808abe677c0f201d25e382",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Любовь и голуби",
+      "id": "e0d2db38eb2798ad5215d14470e72d11",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Любовь и голуби",
+      "id": "a7e80bc033e04cb589aeff846e333d8e",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Любовь и голуби",
+      "id": "b5acc71d2856225fb0db2917e4bf3fa8",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Любовь и голуби",
+      "id": "75d72232d1278908f79c4870682136a1",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Любовь и голуби",
+      "id": "ce3838c89f654beeac84e2ec78770dc9",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Любовь и голуби",
+      "id": "1df879124cf4784d2c08c6504ddc008c",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Любовь и голуби",
+      "id": "7ad6a97f790e56533b286a98d4c4b859",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Любовь и голуби",
+      "id": "c9d5eaef13f1f2e09acb504b07d62996",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Любовь и голуби",
+      "id": "e6a8f01565abf37f2b1287e1103a66f4",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Любовь и голуби",
+      "id": "5f1d05a14a472546b5323e97f47a3370",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Любовь и голуби",
+      "id": "fbce62201bbe583c872ead16f07b35e8",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Любовь и голуби",
+      "id": "e153e283fe9de6851d7e0e9bdfd9afeb",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "5e14301bc46369a9aa1cc776de54d0fa",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "bf457a6b491d98a9be823603ea75766d",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "ba6cecc77dcc2b05a1714d4247773e7f",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "884a2d32833b8e4cb0e90693558150b5",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "727b904943b27d0cb935e4650362a815",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "d190d46ad585d3fb6b017e56265ea35b",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "a00d42c2017f9d8fad31afd994877c8a",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "00dd71d6b528cd1c2b6bd65224f3c377",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "44c414003f12bb469f33d5cdd4ae70b3",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "c8047c43d65bad442bf99d75c595b124",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "db6a92977f4a5d1b396a870482fc9810",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "36d720787973793ed5c94d3f61bcb270",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "52d7a1f392f807c2e817aa2ab410c076",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "818830895dd1a6dc9513f9ba7e372377",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "483c27f7ba7524cdcf56410269d64245",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "9a576e8633a6d63f11eb3c5c1362468c",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "c658a9c2faf8f3554643220271bae586",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "182880b69fa08effbbfda953dccb88da",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "92f7859ad1a9fc7b1e3d8bcce8a1e971",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "f89ef60f8849a2b20733cd8e0006af16",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "e3881793c309a8885ecf093cc8a35f9d",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "8c5eb1c1c7c869070985836817e26f7e",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "881efea07dc012591a43663691b58344",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "3ed34c444238e4530e11920594e04edd",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "fd32d76d4ccbf8c8402536662ec62ae1",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "bfe750e0b7a8aa92e168700a988342bb",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "668d89228866048e69830dc187f7ff22",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "990d4a06451b7af5c838308c308d71e8",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "4b6d48cee6f52f631e38763219503919",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "e6f486e77c74133abd7fb20a7901cb14",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Кавказская пленница",
+      "id": "4762fef4d888a40b0bc55373a9fab7e4",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Служебный роман",
+      "id": "6fe144c934bcacbed6ac56a1ad7bc8fc",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Служебный роман",
+      "id": "e7705659a7d8614ac3b8b132b4da8539",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Служебный роман",
+      "id": "fd804f9c865324ec6aa8b4a212ec88b5",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Служебный роман",
+      "id": "318a9e55454821b60ba6a5290d4d75d1",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Служебный роман",
+      "id": "c1d6ef590f259608b4d30d5d8bb12353",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Служебный роман",
+      "id": "3f32030dfc001e473eaf38301e870ce1",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Служебный роман",
+      "id": "4f53749ea75324b946e0bdc094604f4a",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Служебный роман",
+      "id": "655a0db543c90f6f0889ab1812efac8a",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Служебный роман",
+      "id": "5983b9e3aad1ef65a9b0acfc102587d2",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Служебный роман",
+      "id": "bb431c9bf19590f260512d800b3a1463",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Служебный роман",
+      "id": "b77970376af9939e85d7d24c8b8a0cd2",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Служебный роман",
+      "id": "a451353f956bc3d5b8364e7db6e5f624",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Служебный роман",
+      "id": "e14746e192f98fd9205957bfb23d30e0",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Служебный роман",
+      "id": "76fa259d22ff5bb41638fb24b302ec26",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Служебный роман",
+      "id": "dd24e0d30fe9aa05a94c8c5cf7aebfe2",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Служебный роман",
+      "id": "e06fff26d29c4a738ff69173625a00a0",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Служебный роман",
+      "id": "f2bfb2c2301980fa9f4cc8d6daefea7f",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Служебный роман",
+      "id": "02071c4f599baf20c9464c1d90d333cd",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Служебный роман",
+      "id": "689fe026f5ba614e1672aa79eef95805",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Служебный роман",
+      "id": "3c452f44fc8eb76df9a7f5a0c1c3970e",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Служебный роман",
+      "id": "4221d909e995703581e691a2ebc91417",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Служебный роман",
+      "id": "4841f8b0b6fff994c5a6d0b16d5aa917",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Служебный роман",
+      "id": "eadba66f106887187813ae69d29842df",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Служебный роман",
+      "id": "50b0a6d44826e954c3b2be8ac8009279",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Служебный роман",
+      "id": "0b5233e15d0bd12723866a92faa5ab4d",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Служебный роман",
+      "id": "8e5ff88309de0765db0e68d70957788e",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Служебный роман",
+      "id": "d3794a4835a0269b75c6e38be3933c69",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Служебный роман",
+      "id": "07944842411c753304489b2a8eeb401c",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "fd2e981f54c9dd20b44b80012759307e",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "92d08b06a440fb85898ced538d0ff9c1",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "2aacfcf4d7a9c4660f0d4b9b5dc903eb",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "61783ece894755e01062258a17e144d0",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "99fe1116b7c123a8a9925ba48f95b9b6",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "9dcc8ba6b6ba8111d15bed1156f89a67",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "ed3a4a5ae9a850b1ab00be4cfd0f0f92",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "b55a2690e9321bd0cbcc72c0fa003b95",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "abc95547b509a5522f427641602a3689",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "3086b9b521ad4fb6b590c19a84139826",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "46588e2c7e1e5e31cec922fad8a01612",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "6bbf6173fdf29eaeec319eff3988f755",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "17fa49af60b84db252deb89bf7a6e20d",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "52526457d048089081b30c529ad6c94a",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "c7317947031480d43096b0d17b946579",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "4db955721ae2c2a64589067b60f263c2",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "e21227b4ce2d719406486cf72be9393b",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "4f6c00acba3295cefc707b51d2cd45a0",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "174ade094f3ae31f24c89b283bd76229",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "1c0d160f319ca00e244114f95533c868",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "ec29b1b7ba7c536e647f0253323cb07d",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "0318c014a57a3f6d19a6313b51c4479f",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "eb33af1a964fb8d077a1333a8c149408",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "49c6daeef59b7bc814d84f4981d2f6f1",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "9cbcab3ebec910990f63b594fa399ae1",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "4dff15917752a1dc3246691deda4ecb2",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "4219afaa3a472ec26594bb9ea5859747",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "594d4ca86a1b4d5861a4413258f65dff",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "ee26b38c2ee5f7d6433f94847054796c",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Джентльмены удачи",
+      "id": "02f5ce59c06e8d5a6296537a59c4f454",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерстеллар",
+      "id": "e9ee737f5d944611f669facc0c002c20",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерстеллар",
+      "id": "431d40d0b432eb2c37c8d427bce15356",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерстеллар",
+      "id": "a3079709e5fe4664974859c057231d69",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Интерстеллар",
+      "id": "ff9ab42ec1558c84d684573c4688b792",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерстеллар",
+      "id": "35d0045e39431cba9c76d9cbf49f71c2",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Интерстеллар",
+      "id": "459193a905f76100da24d3912c7c8942",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерстеллар",
+      "id": "e52313dea05ec337e78ab644fd6a41bd",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерстеллар",
+      "id": "c91567fe3c5ea6ce6ce736c18a7c9501",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерстеллар",
+      "id": "b9b2c6796ab81f5832c5c1ee282a6ecc",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерстеллар",
+      "id": "c7dd5e7283a39c52a16c65abdef35741",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерстеллар",
+      "id": "c41c01a83603aa41830bc5852f12c161",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерстеллар",
+      "id": "9ecd98596dbe855c4d8eceeb4a9dbac5",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерстеллар",
+      "id": "39c414d933f492258ccf55073265b9c2",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерстеллар",
+      "id": "0d874d8454c6b9c2f6fbbdc4f3388fbe",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерстеллар",
+      "id": "4002aea7ef8d6f5c47de53ba3002ece6",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерстеллар",
+      "id": "1b0f37f24620fe0fb07d758de260604d",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерстеллар",
+      "id": "0aec7357c7eaa212133c3e80e29355cc",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерстеллар",
+      "id": "6b5f75dd6738664f3a072213e75c248e",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерстеллар",
+      "id": "b41dad3a69127203f4bc6cf7cb68ca1d",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерстеллар",
+      "id": "945ed9a6cead7ad220c064f78bb156b9",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерстеллар",
+      "id": "eb6ee6f2de802e0697ad4d3d3786825c",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Интерстеллар",
+      "id": "4d0a403d23b41a31ac7753ca32681e2f",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерстеллар",
+      "id": "f4e261f207fcc1a15c2a4e6b375df7e8",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерстеллар",
+      "id": "77ac2b9cf9260b2cc6a49a06ce03882b",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерстеллар",
+      "id": "d1c9f3a88185e71c95a7295ebb9e9b7b",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерстеллар",
+      "id": "06059dcf67087ea06f6844c141c91e0f",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерстеллар",
+      "id": "a3a90e386278f8af10dae1db9c32130c",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерстеллар",
+      "id": "d2cf9e0fed0a518e7efa23e4c54a52ab",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Начало",
+      "id": "11423fbbfc963d02ae5fea77d3ee4145",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Начало",
+      "id": "8ae1e376ac7bdcdceafd0747568f5380",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Начало",
+      "id": "3430aa71a889364742dd83591316fd66",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Начало",
+      "id": "630c2ddb65e5448ddafa993e9bc23dc3",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Начало",
+      "id": "fe9708b4c564d502ef49d24ace317a50",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Начало",
+      "id": "71396ce2d5c77fdcc68850131503a100",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Кухня",
+      "id": "c76258abfa09ba37ed1d8d41270bf29c",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Кухня",
+      "id": "b845330d6e72b1b71be8fb94f970336f",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Кухня",
+      "id": "14f219fa9470c008070cee7ecfda665c",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Кухня",
+      "id": "27c8a30c2b536ea6821329465f3b09b1",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Кухня",
+      "id": "7eb78909c96b720252aa484585f1ffb1",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Кухня",
+      "id": "4668fdc5f676d4a32f8258efa149ac81",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Кухня",
+      "id": "8d6000145c156900e2a614d4c3ac0c51",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Кухня",
+      "id": "8ea819b9a24abff5be2f7b417ece3caa",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Кухня",
+      "id": "42746ccabb764f3c6ffc92e8184850ed",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Кухня",
+      "id": "d33ab10fb3fab509d9b8ea5127f825e1",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Кухня",
+      "id": "5d7f92978d4911901d2360476d1f55ea",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Кухня",
+      "id": "5a599f1de11e7ec699c8e24a462fe6ab",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Кухня",
+      "id": "e53f5499cca2691c40371ae3101643c0",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Кухня",
+      "id": "66629ccac5a507250cdc7d2359b53667",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Кухня",
+      "id": "fd38807027fff6b6575cfe99b5bf314c",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Кухня",
+      "id": "cb2d9eabf2211dec957ec69a9917f426",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Кухня",
+      "id": "f24838709a7352b4ccb3335a410f0610",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Воронины",
+      "id": "e2b1524fcdbc35772e2731c48a77ee32",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Воронины",
+      "id": "18637bdba61baba57425a168dc8cc05c",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Воронины",
+      "id": "309f7cd063386bdd62965b1297ae1fc3",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Воронины",
+      "id": "ebbef0a8a5e85952c56543880e9de194",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Воронины",
+      "id": "4c95718b766693d8b8e88f790323b9a1",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Воронины",
+      "id": "eb10f0f8bf3d360dd6fa81bf60793d72",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Воронины",
+      "id": "02ebe9316f2589524e1e22e0c7f9ee40",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Воронины",
+      "id": "980c493359d8a117444c0730e9445ba8",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Воронины",
+      "id": "94250534efe78d607ce41c51eb16449a",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Воронины",
+      "id": "24a8d86960339eaaee027b95c1210c70",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Воронины",
+      "id": "4ab4e0fe0f854eaa8bc75e59eb39e28b",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Воронины",
+      "id": "4452b52ba80ffd01cc3c90066dbc94c1",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Воронины",
+      "id": "efd4462a2e7fc973fd470a3030bf2f09",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Воронины",
+      "id": "520a94922a23b9701f0374497ee2261d",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Воронины",
+      "id": "e8f19277cb4504371c12e4bf20e11259",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Воронины",
+      "id": "916954f4ab73625afe34e679108d4325",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Воронины",
+      "id": "9bb3e61b693a3f52a935e3105ac405d9",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Воронины",
+      "id": "9c150412a5174c8850365f37e6f5a5c9",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Воронины",
+      "id": "74a0583f96110752e52516480186081f",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Воронины",
+      "id": "bb30bb7efe5df3eb559cf9466274542a",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Воронины",
+      "id": "318cac170c5e22f42ba2278c8cd73d0d",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Воронины",
+      "id": "d55f36a4e1eeea4942f0b6988907efcf",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Воронины",
+      "id": "57797a437357a3ccaeeb85e8a30384b5",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Воронины",
+      "id": "449973218bef9412b3241830ec09f67b",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Воронины",
+      "id": "ccefab882654237821d8dea9c04d02af",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Воронины",
+      "id": "0bb9ad65aaa516918236930b63137039",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Воронины",
+      "id": "db8b78678e67615b6589828fee73597a",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Воронины",
+      "id": "cfb9faac13d8d73ee976a7be73f65081",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Воронины",
+      "id": "da135fe6d21a91b41ddce8c467505cb0",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Воронины",
+      "id": "7469baa9b9169f8503b5e61997131fc2",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Воронины",
+      "id": "6bb67b0d546c4344efd4c06dcc4c4b2d",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Воронины",
+      "id": "bb0f651c9a92833ef76423df5011ab34",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Воронины",
+      "id": "5ca0c856bc1668cd69d975696db03e4e",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Папины дочки",
+      "id": "f1e62f98267960fbd1017cc108a91bd2",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Папины дочки",
+      "id": "3ad3942115d808ac32ed2726e16db813",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Папины дочки",
+      "id": "b895b71880d0dfa71c9ef5ab42bb757e",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Папины дочки",
+      "id": "4c34f97f92e29beca1e2ec9d90db749d",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Папины дочки",
+      "id": "b469f147176082c67c475c4f213939a4",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Папины дочки",
+      "id": "d7588ba544137f67f4df1dc4b2b4dcda",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Папины дочки",
+      "id": "52e32856d8b13b18adf3f3549b401f76",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Папины дочки",
+      "id": "d6edfdc6566c8fa49abe652e97c5fb99",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Папины дочки",
+      "id": "2dd53c8c9f117db8f905994233349046",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Папины дочки",
+      "id": "10da35f550c67f17647c95d21f7108fb",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Папины дочки",
+      "id": "46f79c0f55ecad12a2b1d5ae3257e30e",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Папины дочки",
+      "id": "c111863872e9a324269f5eb43f1b21a8",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Папины дочки",
+      "id": "71ab7a358a64e7153677e1bd4ad658c5",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Папины дочки",
+      "id": "ad5c090b381f0f0d04db3b37a5869eb5",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Папины дочки",
+      "id": "ad4de4e07a6870638771306fd848a185",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Папины дочки",
+      "id": "156a66ef2d15930ad96b9e47cf19f623",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Папины дочки",
+      "id": "29593dcd38267246da42d9ae92ae08c4",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Папины дочки",
+      "id": "17f53ac4c38a762f9c28bc284569fb63",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Папины дочки",
+      "id": "8ec0746b9736013a69b9934b6c2bf68c",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Папины дочки",
+      "id": "e0e840dd986a0ecbc1422b9ac0eeb1b6",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Папины дочки",
+      "id": "5405168ea736231ad99128729cb1d305",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Папины дочки",
+      "id": "687901e503e3512e884580b990155ea0",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Папины дочки",
+      "id": "f8ce2aa8d89a80ff2309fb9d2ea442dc",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Папины дочки",
+      "id": "7a66e047065c323248ef6bf84e54fd60",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Папины дочки",
+      "id": "b2dd13c609b8664f739bf03d420579b0",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Папины дочки",
+      "id": "eadfc16b323a58e57b62b94f388643ba",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Папины дочки",
+      "id": "404696a34bc055d0758dc9c8c07512ee",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Папины дочки",
+      "id": "9d6ae49be994109e3e939ed1475e1745",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Папины дочки",
+      "id": "d780fa43496e1b79c8568a2c013abbbc",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Сваты",
+      "id": "89961fc55c655def5df7abab7d0fa4de",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Сваты",
+      "id": "26e1128b8af6301dc8c10991f63b4fbe",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Сваты",
+      "id": "855246e6dc5016f5ae70d253592182ab",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Интерны",
+      "id": "e6aae3f3ab4beba766a477246ad6158c",
+      "reason": "not publishable (duration/flags)"
+    },
+    {
+      "seed": "Интерны",
+      "id": "c801a7087e29a097192d74c270fbc6c1",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерны",
+      "id": "d422cb6ff5ff5f60e33282176fbd16a4",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерны",
+      "id": "b1bb65ba11274c62c0eab25621733b71",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерны",
+      "id": "6ee791139cfeb6d2d7aef22df2acd942",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерны",
+      "id": "8910ff8ccd8c7a05d48e1d39fd4aba11",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Интерны",
+      "id": "24afc4b9967c131171a27879dff95bc3",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Отель Элеон",
+      "id": "a4e9c5a6b7115f582eda4d6cd70b5520",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Отель Элеон",
+      "id": "1fa055fc05852b444f2807e9e6b81209",
+      "reason": "search filters"
+    },
+    {
+      "seed": "Отель Элеон",
+      "id": "1a6a258024ef3c1d64182d5f89145163",
+      "reason": "search filters"
+    }
+  ]
+}

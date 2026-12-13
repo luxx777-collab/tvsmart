@@ -1,0 +1,36 @@
+{
+  "at": "2026-12-13T15:04:33.150Z",
+  "mode": "blocked",
+  "apiVersion": "5.199",
+  "groups": [
+    {
+      "id": "mosfilm",
+      "screen_name": "mosfilm_official",
+      "enabled": false,
+      "rights_status": "pending",
+      "blocked": "группа не разрешена к импорту"
+    },
+    {
+      "id": "lenfilm",
+      "screen_name": "lenfilm",
+      "enabled": false,
+      "rights_status": "unverified",
+      "blocked": "группа не разрешена к импорту"
+    },
+    {
+      "id": "soyuzmultfilm",
+      "screen_name": "soyuzmultfilm",
+      "enabled": false,
+      "rights_status": "unverified",
+      "blocked": "группа не разрешена к импорту"
+    },
+    {
+      "id": "gorkyfilm",
+      "screen_name": "gorkyfilm",
+      "enabled": false,
+      "rights_status": "unverified",
+      "blocked": "группа не разрешена к импорту"
+    }
+  ],
+  "note": "Токен не задан. Официальные методы VK недоступны: это документированный блокер, а не ошибка TVSMART."
+}

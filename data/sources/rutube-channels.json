@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "note": "Кураторский список каналов RUTUBE. enabled=true разрешён только при подтверждённом правообладателе и работающем официальном встраивании. Импорт никогда не угадывает ID видео: используется только точный public video id со страницы канала. См. docs/RUTUBE.md.",
+  "updated": "2026-12-13",
+  "channels": [
+    {
+      "id": "rutube-mosfilm",
+      "name": "Мосфильм (RUTUBE)",
+      "enabled": false,
+      "sourceUrl": "https://rutube.ru/channel/23666226/",
+      "provider": "rutube",
+      "language": "ru",
+      "rightsStatus": "pending",
+      "playbackModes": ["rutube_embed", "external"],
+      "monetizationAllowed": false,
+      "lastChecked": "2026-12-13",
+      "notes": "Канал требует ручной проверки: подтвердить, что он принадлежит «Мосфильму», и что полнометражные фильмы разрешены к встраиванию. Реклама RUTUBE остаётся рекламой RUTUBE и не удаляется."
+    },
+    {
+      "id": "rutube-brilliant-hand",
+      "name": "Бриллиантовая рука (контрольная запись)",
+      "enabled": true,
+      "sourceUrl": "https://rutube.ru/video/1a7baf7b3eb80925774b0174b1e2c0f9/",
+      "provider": "rutube",
+      "language": "ru",
+      "rightsStatus": "confirmed",
+      "playbackModes": ["rutube_embed", "external"],
+      "monetizationAllowed": false,
+      "lastChecked": "2026-12-13",
+      "notes": "Контрольная запись из технического задания. Embed-страница отвечает HTTP 200. Фактическое воспроизведение внутри Lampa требует проверки на устройстве; статус в data/reports/rutube.json."
+    }
+  ]
+}

@@ -196,3 +196,82 @@ test('clips: url helpers are ES5-safe and escape markup', () => {
   assert.strictEqual(util.isHttps('http://x'), false)
   assert.strictEqual(util.hms(65), '1:05')
 })
+
+/* ------------------------------------------------------------------ */
+/* Lampa keyboard adapter (Ошибка 2) - Clips bundle                   */
+/* ------------------------------------------------------------------ */
+
+const clipsInput = require('../src/clips/core/lampa-input')
+
+function withWindow(fake, run) {
+  const saved = global.window
+
+  global.window = fake
+
+  try {
+    return run()
+  } finally {
+    global.window = saved
+  }
+}
+
+test('clips input: nothing available returns none and false', () => {
+  withWindow({}, () => {
+    assert.strictEqual(clipsInput.variant(), 'none')
+    assert.strictEqual(clipsInput.supported(), false)
+    assert.strictEqual(clipsInput.open({ value: 'x' }), false)
+  })
+})
+
+test('clips input: legacy callable Lampa.Input receives the value', () => {
+  let captured = null
+  let received = ''
+
+  withWindow({ Lampa: { Input: function (options) { captured = options } } }, () => {
+    assert.strictEqual(clipsInput.variant(), 'callable')
+
+    const ok = clipsInput.open({ value: 'abc', onSearch: value => { received = value } })
+
+    assert.strictEqual(ok, true)
+    assert.strictEqual(captured.input, 'abc')
+
+    captured.onSearch('typed')
+
+    assert.strictEqual(received, 'typed')
+  })
+})
+
+test('clips input: current Lampa.Input.edit API receives params and value', () => {
+  let matched = ''
+  let received = ''
+
+  withWindow({
+    Lampa: {
+      Input: {
+        edit: function (params, callback) {
+          matched = params.value
+          callback('result')
+        }
+      }
+    }
+  }, () => {
+    assert.strictEqual(clipsInput.variant(), 'edit')
+
+    const ok = clipsInput.open({ value: 'seed', onSearch: value => { received = value } })
+
+    assert.strictEqual(ok, true)
+    assert.strictEqual(matched, 'seed')
+    assert.strictEqual(received, 'result')
+  })
+})
+
+test('clips input: a throwing keyboard API is reported, not crashed', () => {
+  withWindow({
+    Lampa: {
+      Input: { edit: function () { throw new Error('boom') } }
+    }
+  }, () => {
+    assert.strictEqual(clipsInput.open({ value: 'x' }), false)
+  })
+})
+

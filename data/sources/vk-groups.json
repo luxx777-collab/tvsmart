@@ -1,0 +1,71 @@
+{
+  "schema": 1,
+  "note": "Официальные сообщества, исследованные для VK Видео. enabled=false означает: группа не подключена к рабочему каталогу, пока права и доступность видео не подтверждены. См. docs/VK_RESEARCH.md.",
+  "updated": "2026-12-13",
+  "groups": [
+    {
+      "id": "mosfilm",
+      "name": "Мосфильм",
+      "screen_name": "mosfilm_official",
+      "group_id": -20286388,
+      "official_site": "https://www.mosfilm.ru/",
+      "verification": "Официальное сообщество киностудии «Мосфильм»: ссылка с сайта киностудии и подтверждённая галочка сообщества.",
+      "enabled": false,
+      "import_videos": true,
+      "import_wall": true,
+      "import_albums": true,
+      "min_duration": 3600,
+      "rights_status": "pending",
+      "monetization": false,
+      "notes": "При проверке публичной страницы найдена видеозапись video-20286388_456240654 длительностью 140 с — это трейлер, а не полный фильм. VK API без токена возвращает ошибку доступа, поэтому автоматический импорт не включён."
+    },
+    {
+      "id": "lenfilm",
+      "name": "Ленфильм",
+      "screen_name": "lenfilm",
+      "group_id": null,
+      "official_site": "https://www.lenfilm.ru/",
+      "verification": "Требует проверки: подтвердить, что screen_name принадлежит киностудии, а не одноимённому сообществу.",
+      "enabled": false,
+      "import_videos": false,
+      "import_wall": false,
+      "import_albums": false,
+      "min_duration": 3600,
+      "rights_status": "unverified",
+      "monetization": false,
+      "notes": "Не подтверждено. Не подключать до ручной проверки."
+    },
+    {
+      "id": "soyuzmultfilm",
+      "name": "Союзмультфильм",
+      "screen_name": "soyuzmultfilm",
+      "group_id": null,
+      "official_site": "https://souzmult.ru/",
+      "verification": "Требует проверки: официальный сайт студии, но наличие полнометражных фильмов и разрешённого прямого воспроизведения не подтверждено.",
+      "enabled": false,
+      "import_videos": false,
+      "import_wall": false,
+      "import_albums": false,
+      "min_duration": 3600,
+      "rights_status": "unverified",
+      "monetization": false,
+      "notes": "Каталог студии — преимущественно короткометражная анимация; полнометражные фильмы не подтверждены."
+    },
+    {
+      "id": "gorkyfilm",
+      "name": "Киностудия им. М. Горького",
+      "screen_name": "gorkyfilm",
+      "group_id": null,
+      "official_site": "https://gorkyfilm.ru/",
+      "verification": "Требует проверки: screen_name не подтверждён по официальному сайту.",
+      "enabled": false,
+      "import_videos": false,
+      "import_wall": false,
+      "import_albums": false,
+      "min_duration": 3600,
+      "rights_status": "unverified",
+      "monetization": false,
+      "notes": "Не подтверждено."
+    }
+  ]
+}

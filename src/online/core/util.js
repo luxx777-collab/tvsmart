@@ -124,6 +124,48 @@ function isHttps(url) {
   return /^https:\/\//i.test(String(url || ''))
 }
 
+/**
+ * URL with credentials and every query/fragment parameter removed.
+ *
+ * Signed media links (and the CDN tokens inside them) are short-lived secrets.
+ * They belong in the cache, never in history, diagnostics or error text.
+ */
+function safeUrl(url) {
+  var text = String(url || '')
+
+  if (!text) return ''
+
+  try {
+    var match = text.match(/^([a-z][a-z0-9+.-]*:\/\/[^\/?#]+)([^?#]*)/i)
+
+    if (match) return (match[1] + match[2]).slice(0, 300)
+  }
+  catch (e) { /* ignore */ }
+
+  return text.split('#')[0].split('?')[0].slice(0, 300)
+}
+
+// Only mask things that actually look like a secret assignment, so ordinary
+// words ("key", "hash") in a message are not mangled.
+var SECRET_PARAM = /(^|[\s?&;,("'])((?:access_token|token|sig|signature|expires|expire|hdnts|policy|jwt|auth|session)=)([^&\s"'<>]*)/gi
+var BEARER = /(^|[\s("'])(bearer\s+)([^\s"'<>]+)/gi
+
+/**
+ * Remove URLs, query strings and token values from free-form text before it
+ * reaches history, diagnostics or a user-visible error.
+ */
+function redact(value) {
+  var text = String(value === null || typeof value === 'undefined' ? '' : value)
+
+  if (!text) return ''
+
+  return text
+    .replace(/https?:\/\/[^\s"'<>]+/gi, function (url) { return safeUrl(url) })
+    .replace(SECRET_PARAM, function (whole, lead, name) { return lead + name + '***' })
+    .replace(BEARER, function (whole, lead, word) { return lead + word + '***' })
+    .slice(0, 600)
+}
+
 function extensionOf(url) {
   var clean = String(url || '').split('?')[0].split('#')[0]
   var match = clean.match(/\.([a-z0-9]+)$/i)
@@ -227,6 +269,8 @@ module.exports = {
   normalizeTitle: normalizeTitle,
   hostOf: hostOf,
   isHttps: isHttps,
+  safeUrl: safeUrl,
+  redact: redact,
   extensionOf: extensionOf,
   qualityRank: qualityRank,
   qualityLabel: qualityLabel,

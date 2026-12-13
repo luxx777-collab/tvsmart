@@ -1,5 +1,5 @@
 /*!
- * TVSMART Online v1.1.0
+ * TVSMART Online v1.2.0
  * TVSMART - smart extensions for Lampa
  *
  * Install page: https://luxx777-collab.github.io/tvsmart/
@@ -40,7 +40,7 @@
  */
 'use strict'
 
-var VERSION = '1.1.0'
+var VERSION = '1.2.0'
 var LOG = '[TVSMART Online]'
 
 var ui = require("src/online/ui")
@@ -128,17 +128,24 @@ var util = require("src/online/core/util")
 var store = require("src/online/core/store")
 var http = require("src/online/core/http")
 var rank = require("src/online/core/rank")
+var quality = require("src/online/core/quality")
+var matcher = require("src/online/core/matcher")
+var cache = require("src/online/core/cache")
+var clarification = require("src/online/core/clarification")
+var lampaInput = require("src/online/core/lampa-input")
 var player = require("src/online/player")
 var providers = require("src/online/providers/index")
 
-var VERSION = '1.1.0'
+var VERSION = '1.2.0'
 
 var entry = {
   menu: null,
   button: null
 }
 
-var resolved = {}
+// Every card interaction takes a generation token. A response that arrives
+// after the user has left the card is ignored instead of opening a player.
+var activeToken = 0
 
 /* ------------------------------------------------------------------ */
 /* Lampa primitives                                                    */
@@ -262,20 +269,25 @@ function rankContext(item, card) {
   var history = card ? historyForCard(card) : historyForItem(item)
   var quality = store.preferredQuality()
 
-  if (store.dataSaverEnabled() && (quality === 'best' || quality === 'auto')) quality = '480p'
+  if (store.dataSaverEnabled() && (quality === 'best' || quality === 'auto')) quality = 'saver'
 
   return {
-    quality: quality,
+    quality: quality === 'saver' ? '480p' : quality,
     voice: store.preferredVoice(),
     lastStreamId: store.lastSuccessEnabled() && history ? history.streamId : '',
-    lastUrl: store.lastSuccessEnabled() && history ? history.url : '',
     lastVoice: history && history.voice,
     stats: store.statsAll()
   }
 }
 
 function rankedStreams(streams, item, card) {
-  return rank.rank(streams || [], rankContext(item, card))
+  // A "not above 720p" preference is a hard ceiling, applied before ranking so
+  // a too-high rendition can never win on speed or history.
+  var preference = store.preferredQuality()
+
+  if (store.dataSaverEnabled() && (preference === 'best' || preference === 'auto')) preference = 'saver'
+
+  return rank.rank(quality.allowed(streams || [], preference), rankContext(item, card))
 }
 
 function itemForStream(result, stream) {
@@ -301,31 +313,49 @@ function itemForStream(result, stream) {
 }
 
 function resolveCard(card, force) {
-  var key = cardKey(card)
+  activeToken = player.nextGeneration()
 
-  if (!force && resolved[key]) return Promise.resolve(resolved[key])
+  var token = activeToken
 
-  notify('TVSMART: ищу источники…')
+  notify(force ? 'TVSMART: обновляю поиск…' : 'TVSMART: ищу источники…')
 
-  return providers.resolveCard(card).then(function (result) {
-    resolved[key] = result
-
-    return result
+  return providers.resolveCard(card, { force: force === true }).then(function (result) {
+    return util.assign({}, result, { token: token, stale: !player.isCurrent(token) })
   })
+}
+
+/**
+ * Only start playback if the user is still inside the same card interaction.
+ */
+function canPlay(result) {
+  if (!result) return false
+  if (result.stale === true) return false
+  if (result.token && !player.isCurrent(result.token)) return false
+
+  return true
 }
 
 function playStream(result, stream, card, options) {
   options = options || {}
 
+  if (!canPlay(result)) {
+    store.diagPush('playback', 'карточка закрыта, запуск отменён')
+    return false
+  }
+
   var item = itemForStream(result, stream)
 
   if (card) item.card = card
 
-  return player.play(item, stream, {
+  player.open(item, stream, {
     streams: result.streams,
     card: card,
-    resume: options.resume !== false
+    resume: options.resume !== false,
+    token: result.token,
+    force: options.force === true
   })
+
+  return true
 }
 
 function playBest(result, card, options) {
@@ -343,6 +373,101 @@ function playBest(result, card, options) {
   }
 
   return playStream(result, streams[0], card, options)
+}
+
+/**
+ * Route "Смотреть"/"Продолжить" to the series browser when the confirmed
+ * source is a series with real episodes, otherwise to normal playback.
+ *
+ * A series is only entered through a *confirmed* match (resolveCard already
+ * filters those), and the user still picks the episode, so a film is never
+ * silently replaced by an episode.
+ */
+function playOrBrowseSeries(result, card, options) {
+  if (!canPlay(result)) return false
+
+  var sources = result.sources || []
+  var series = null
+
+  for (var i = 0; i < sources.length; i++) {
+    if (isSeriesItem(sources[i])) {
+      series = sources[i]
+      break
+    }
+  }
+
+  if (!series) return playBest(result, card, options)
+
+  // Resume the remembered episode when the user pressed "Продолжить".
+  var remembered = options && options.resume ? seriesRemembered(card) : {}
+
+  if (remembered && remembered.season && remembered.episode) {
+    var episode = {
+      episode: remembered.episode,
+      externalVideoId: remembered.episodeId || '',
+      duration: 0
+    }
+
+    var provider = providers.byId(series.provider)
+
+    if (provider && util.isFunction(provider.getStreams)) {
+      seriesRemember(card, {})
+
+      return playEpisode(series, card, result, remembered.season, episode)
+    }
+  }
+
+  return browseSeries(series, card, result)
+}
+
+/**
+ * "Сезоны и серии" entry: take the first confirmed source that has real
+ * seasons. A provider without seasons is reported honestly.
+ */
+function showSeasonsEntry(result, card) {
+  if (!canPlay(result)) return false
+
+  var sources = result.sources || []
+  var meaning = []
+
+  for (var i = 0; i < sources.length; i++) {
+    if (isSeriesItem(sources[i])) meaning.push(sources[i])
+  }
+
+  if (!meaning.length) {
+    var names = []
+
+    for (var s = 0; s < sources.length; s++) names.push(sources[s].providerName || providerName(sources[s].provider))
+
+    notify(names.length
+      ? 'У найденных источников нет списка серий (' + names.join(', ') + ')'
+      : 'Сначала нужен подтверждённый источник', 'error')
+
+    return false
+  }
+
+  if (meaning.length === 1) return browseSeries(meaning[0], card, result)
+
+  var items = []
+
+  for (var m = 0; m < meaning.length; m++) {
+    items.push({
+      title: meaning[m].title,
+      subtitle: (meaning[m].providerName || providerName(meaning[m].provider)) + ' · ' +
+        (meaning[m].seasonsTotal ? meaning[m].seasonsTotal + ' сезонов' : 'сезоны провайдера'),
+      source: meaning[m]
+    })
+  }
+
+  items.push({ title: 'Назад', source: null })
+
+  showSelect('TVSMART · сериалы', items, function (choice) {
+    if (!choice.source) return true
+
+    return browseSeries(choice.source, card, result)
+  })
+
+  return true
 }
 
 /* ------------------------------------------------------------------ */
@@ -366,7 +491,7 @@ function openCardMenu(card) {
 
   if (history) {
     items.push({
-      title: 'Продолжить просмотр',
+      title: 'Продолжить',
       subtitle: player.resumeLabel(history),
       action: 'continue'
     })
@@ -379,8 +504,14 @@ function openCardMenu(card) {
   })
 
   items.push({
-    title: 'Выбрать источник',
-    subtitle: 'Провайдеры и найденные потоки',
+    title: 'Сезоны и серии',
+    subtitle: 'Реальные сезоны сериала, если провайдер их отдаёт',
+    action: 'seasons'
+  })
+
+  items.push({
+    title: 'Источники',
+    subtitle: 'Провайдеры, тип воспроизведения и доступность',
     action: 'sources'
   })
 
@@ -397,14 +528,50 @@ function openCardMenu(card) {
   })
 
   items.push({
+    title: 'Субтитры',
+    subtitle: 'Доступны только если источник их отдаёт',
+    action: 'subtitles'
+  })
+
+  items.push({
     title: 'Другие варианты',
     subtitle: 'Все потоки с оценкой TVSMART',
     action: 'variants'
   })
 
   items.push({
+    title: 'Информация о фильме',
+    subtitle: 'Название, год, совпадение, лицензия',
+    action: 'info'
+  })
+
+  var clarification = clarificationOf(card)
+
+  items.push({
+    title: clarification ? 'Уточнить поиск' : 'Уточнить поиск',
+    subtitle: clarification
+      ? 'Выбрано: ' + clarification.title + (clarification.year ? ' (' + clarification.year + ')' : '') + ' · ' + clarification.provider
+      : 'Выбрать другой фильм вручную, если совпадение неверное',
+    action: 'clarify'
+  })
+
+  if (clarification) {
+    items.push({
+      title: 'Сбросить уточнение',
+      subtitle: 'Забыть ручной выбор для этой карточки',
+      action: 'clarify-reset'
+    })
+  }
+
+  items.push({
+    title: 'Обновить поиск',
+    subtitle: 'Игнорировать кеш и запросить заново',
+    action: 'refresh'
+  })
+
+  items.push({
     title: 'Открытый каталог',
-    subtitle: 'Фильмы Creative Commons',
+    subtitle: 'Полнометражные фильмы и короткометражки',
     action: 'catalog'
   })
 
@@ -414,18 +581,31 @@ function openCardMenu(card) {
   items.push({ title: 'Закрыть', action: 'close' })
 
   showSelect(title, items, function (item) {
-    if (item.action === 'continue') return resolveCard(card).then(function (result) { playBest(result, card, { resume: true }) })
-    if (item.action === 'watch') return resolveCard(card).then(function (result) { playBest(result, card, { resume: false }) })
+    if (item.action === 'continue') return resolveCard(card).then(function (result) { playOrBrowseSeries(result, card, { resume: true }) })
+    if (item.action === 'watch') return resolveCard(card).then(function (result) { playOrBrowseSeries(result, card, { resume: false }) })
+    if (item.action === 'seasons') return resolveCard(card).then(function (result) { showSeasonsEntry(result, card) })
     if (item.action === 'sources') return resolveCard(card).then(function (result) { showSources(result, card) })
     if (item.action === 'quality') return resolveCard(card).then(function (result) { showQuality(result, card) })
     if (item.action === 'voice') return resolveCard(card).then(function (result) { showVoice(result, card) })
+    if (item.action === 'subtitles') return resolveCard(card).then(function (result) { showSubtitles(result, card) })
     if (item.action === 'variants') return resolveCard(card).then(function (result) { showVariants(result.streams, card, 'TVSMART · варианты') })
+    if (item.action === 'info') return resolveCard(card).then(function (result) { showMatchInfo(card, result) })
+    if (item.action === 'clarify') return chooseClarification(card)
+    if (item.action === 'clarify-reset') return resetClarification(card)
+    if (item.action === 'refresh') return resolveCard(card, true).then(function (result) {
+      notify('TVSMART: кеш поиска сброшен, найдено ' + (result.streams ? result.streams.length : 0) + ' потоков', result.streams && result.streams.length ? 'success' : 'error')
+      return showVariants(result.streams, card, 'TVSMART · после обновления')
+    })
     if (item.action === 'catalog') return openCatalog()
     if (item.action === 'direct') return openDirect()
     if (item.action === 'settings') return openQuickSettings()
     if (item.action === 'diag') return openDiagnostics()
     if (item.action === 'close') return true
     return true
+  }, function () {
+    // Back: cancel pending work so a late answer cannot open the player.
+    player.cancelAll()
+    store.diagPush('ui', 'карточка закрыта, запросы отменены')
   })
 }
 
@@ -437,6 +617,21 @@ function providerName(id) {
   var provider = providers.byId(id)
 
   return provider ? provider.name : id
+}
+
+function modeLabel(stream) {
+  var router = require("src/online/playback/router")
+  var info = router.classify(stream)
+
+  if (info.mode === router.MODES.NATIVE_MP4) return 'MP4'
+  if (info.mode === router.MODES.NATIVE_HLS) return 'HLS'
+  if (info.mode === router.MODES.NATIVE_DASH) return 'DASH'
+  if (info.mode === router.MODES.VK_EMBED) return 'VK embed'
+  if (info.mode === router.MODES.RUTUBE_EMBED) return 'RUTUBE'
+  if (info.mode === router.MODES.PARTNER_EMBED) return 'embed'
+  if (info.mode === router.MODES.EXTERNAL) return 'внешний'
+
+  return 'неизвестно'
 }
 
 function showSources(result, card) {
@@ -465,12 +660,27 @@ function showSources(result, card) {
     })
   }
 
+  // Always expose the manual VK path, even with an empty catalog.
+  items.push({
+    title: 'VK Видео по ссылке',
+    subtitle: 'Публичная ссылка vk.com/video или vkvideo.ru — официальный плеер',
+    providerId: 'vk-url'
+  })
+
+  items.push({
+    title: 'RUTUBE по ссылке',
+    subtitle: 'Публичная ссылка rutube.ru/video/… — официальный плеер RUTUBE',
+    providerId: 'rutube-url'
+  })
+
   items.push({ title: 'Все варианты', subtitle: 'Единый список по оценке', providerId: 'all' })
   items.push({ title: 'Назад', providerId: 'back' })
 
   showSelect('TVSMART · источники', items, function (item) {
     if (item.providerId === 'back') return true
     if (item.providerId === 'all') return showVariants(result.streams, card, 'TVSMART · все варианты')
+    if (item.providerId === 'vk-url') return openVkUrl()
+    if (item.providerId === 'rutube-url') return openRutubeUrl()
 
     var filtered = []
 
@@ -520,7 +730,7 @@ function showQuality(result, card) {
   for (var i = 0; i < groups.length; i++) {
     items.push({
       title: util.qualityText(groups[i].label),
-      subtitle: groups[i].stream.providerName + ' · ' + groups[i].stream.voice +
+      subtitle: groups[i].stream.providerName + ' · ' + groups[i].stream.voice + ' · ' + modeLabel(groups[i].stream) +
         (history && history.quality === groups[i].label ? ' · прошлый выбор' : ''),
       label: groups[i].label,
       stream: groups[i].stream
@@ -538,6 +748,281 @@ function showQuality(result, card) {
     if (item.label === 'back') return true
 
     return playStream(result, item.stream, card, { resume: true })
+  })
+}
+
+function showSubtitles(result, card) {
+  var items = []
+  var seen = {}
+
+  for (var i = 0; i < result.streams.length; i++) {
+    var subtitles = result.streams[i].subtitles || []
+
+    for (var j = 0; j < subtitles.length; j++) {
+      var subtitle = subtitles[j]
+      var name = subtitle.name || subtitle.language || subtitle.lang || ('Дорожка ' + (j + 1))
+
+      if (seen[name]) continue
+
+      seen[name] = true
+
+      items.push({
+        title: name,
+        subtitle: result.streams[i].providerName + ' · ' + (subtitle.url ? util.hostOf(subtitle.url) : 'адрес не указан'),
+        stream: result.streams[i]
+      })
+    }
+  }
+
+  if (!items.length) {
+    showInfo('TVSMART · субтитры', [
+      ['Результат', 'Ни один источник не отдал файл субтитров'],
+      ['Почему', 'TVSMART не создаёт субтитры сам и не подключает сторонние базы без подтверждённого права'],
+      ['Что можно сделать', 'Выбрать источник, который уже содержит встроенные субтитры']
+    ])
+
+    return
+  }
+
+  items.push({ title: 'Назад', stream: null })
+
+  showSelect('TVSMART · субтитры', items, function (item) {
+    if (!item.stream) return true
+
+    return playStream(result, item.stream, card, { resume: true })
+  })
+}
+
+function showMatchInfo(card, result) {
+  var rows = []
+  var source = result.sources && result.sources[0]
+
+  rows.push([null, 'Карточка Lampa'])
+  rows.push(['Название', cardTitle(card)])
+  rows.push(['Оригинальное название', card.original_title || card.original_name || 'Нет данных'])
+  rows.push(['Год', card.year || String(card.release_date || card.first_air_date || '').slice(0, 4) || 'Нет данных'])
+
+  if (source) {
+    rows.push([null, 'Совпадение TVSMART'])
+    rows.push(['Найдено', source.title + (source.year ? ' (' + source.year + ')' : '')])
+    rows.push(['Метод', (source.match && source.match.method) || 'не указан'])
+    rows.push(['Уверенность', source.match ? source.match.score + ' / 100' : 'Нет данных'])
+
+    var reasons = (source.match && source.match.reasons) || []
+
+    for (var i = 0; i < reasons.length; i++) rows.push(['  Причина ' + (i + 1), reasons[i]])
+
+    rows.push([null, 'Лицензия источника'])
+    rows.push(['Автор', source.author || 'Нет данных'])
+    rows.push(['Лицензия', source.license || 'Нет данных'])
+    rows.push(['Ссылка на лицензию', source.licenseUrl || 'Нет данных'])
+    rows.push(['Страница источника', source.sourceUrl || 'Нет данных'])
+    rows.push(['Монетизация', source.monetization ? 'разрешена' : 'запрещена (по умолчанию для внешних источников)'])
+  }
+  else {
+    rows.push([null, 'Совпадение TVSMART'])
+    rows.push(['Результат', result.error || 'Источник не найден'])
+  }
+
+  rows.push([null, 'Проверка'])
+  rows.push(['Потоков найдено', String((result.streams || []).length)])
+  rows.push(['Точных совпадений', String((result.items || []).length)])
+
+  var partial = result.partial || []
+
+  rows.push(['Частичных совпадений', String(partial.length)])
+
+  for (var p = 0; p < partial.length && p < 4; p++) {
+    rows.push(['  Вариант ' + (p + 1), partial[p].title + (partial[p].year ? ' (' + partial[p].year + ')' : '') + ' · ' + partial[p].match.score + ' / 100'])
+  }
+
+  showInfo('TVSMART · информация', rows, partial.length ? [{
+    name: 'Частичные совпадения',
+    onSelect: function () {
+      closeModal()
+      showPartial(partial, card)
+    }
+  }] : null)
+}
+
+function showPartial(list, card) {
+  var items = []
+
+  for (var i = 0; i < list.length; i++) {
+    items.push({
+      title: list[i].title + (list[i].year ? ' (' + list[i].year + ')' : ''),
+      subtitle: 'совпадение ' + (list[i].match ? list[i].match.score : 0) + ' / 100 · это может быть другой фильм',
+      item: list[i]
+    })
+  }
+
+  items.push({ title: 'Все найденные варианты', subtitle: 'Полный список без ограничений', item: null, all: true })
+  items.push({ title: 'Назад', item: null })
+
+  showSelect('TVSMART · частичные совпадения', items, function (selected) {
+    if (selected.all) return showAllFound(card)
+
+    if (!selected.item) return true
+
+    // Remember the user's own decision: the next time this card is opened the
+    // exact same record is used, not a fresh fuzzy guess (Этап 8).
+    var remembered = clarification.remember(card, selected.item)
+
+    notify('TVSMART: выбрано «' + remembered.title + '». Выбор запомнен.')
+
+    return playRemembered(card, remembered)
+  })
+}
+
+/**
+ * Show every candidate (confident and partial) so the user can pick a film the
+ * matcher refused to auto-select. Ordering is the matcher's score, highest
+ * first; nothing is cut to an arbitrary first six (Ошибка 5.8).
+ */
+function showAllFound(card) {
+  resolveCandidates(card, function (result) {
+    var items = []
+    var list = (result.candidates || []).slice()
+
+    for (var i = 0; i < list.length; i++) {
+      items.push({
+        title: (list[i].title || 'без названия') + (list[i].year ? ' (' + list[i].year + ')' : ''),
+        subtitle: (list[i].providerName || list[i].provider || '') + ' · ' +
+          (list[i].match ? 'совпадение ' + list[i].match.score + ' / 100' : 'без оценки'),
+        item: list[i]
+      })
+    }
+
+    if (!items.length) {
+      showInfo('TVSMART · уточнение', [
+        ['Результат', 'Ни один провайдер не вернул кандидатов'],
+        ['Совет', 'Проверьте название и год в карточке или добавьте прямую ссылку']
+      ])
+
+      return
+    }
+
+    items.push({ title: 'Назад', item: null })
+
+    showSelect('TVSMART · все кандидаты', items, function (selected) {
+      if (!selected.item) return true
+
+      var remembered = clarification.remember(card, selected.item)
+
+      return playRemembered(card, remembered)
+    })
+  })
+}
+
+function clarificationOf(card) {
+  return clarification.get(card, 'any') || clarification.get(card, 'catalog') || null
+}
+
+/**
+ * Offer the remembered record again, warning if it disappeared from the
+ * provider instead of silently playing something else.
+ */
+function playRemembered(card, entry) {
+  var provider = providers.byId(entry.provider)
+
+  if (!provider) {
+    notify('Провайдер «' + entry.provider + '» больше не доступен', 'error')
+    clarification.forget(card, entry.provider)
+
+    return true
+  }
+
+  notify('TVSMART: открываю «' + entry.title + '»…')
+
+  return Promise.resolve(provider.search({ title: entry.title, year: entry.year, original_title: entry.originalTitle }, {}))
+    .then(function (items) {
+      var verdict = clarification.check(entry, items)
+
+      if (!verdict.valid) {
+        clarification.forget(card, entry.provider)
+        notify('TVSMART: ' + verdict.reason + '. Выберите фильм заново.', 'error')
+
+        return chooseClarification(card)
+      }
+
+      var chosen = null
+
+      for (var i = 0; i < items.length; i++) {
+        if (String(items[i].id || '') === String(entry.itemId)) {
+          chosen = items[i]
+          break
+        }
+      }
+
+      if (!chosen) chosen = items[0]
+
+      chosen.provider = entry.provider
+      chosen.providerName = entry.providerName
+
+      return providers.resolveItem(chosen).then(function (result) {
+        if (!result.streams.length) {
+          notify('У выбранного фильма нет потоков', 'error')
+          return true
+        }
+
+        return showVariants(result.streams, card, 'TVSMART · ' + entry.title)
+      })
+    })
+    .catch(function (error) {
+      notify('TVSMART: ' + (error && error.message ? error.message : error), 'error')
+      return true
+    })
+}
+
+function chooseClarification(card) {
+  showAllFound(card)
+
+  return true
+}
+
+function resetClarification(card) {
+  clarification.forget(card, 'catalog')
+  clarification.forget(card, 'any')
+
+  notify('TVSMART: уточнение сброшено. Поиск снова автоматический.')
+
+  return true
+}
+
+/**
+ * Candidates for a card without auto-selection: both confident matches and
+ * partial ones, so the manual picker always has something to show.
+ */
+function resolveCandidates(card, callback) {
+  var query = {
+    title: cardTitle(card),
+    original_title: card.original_title || card.original_name || '',
+    year: String(card.release_date || card.first_air_date || card.year || '').slice(0, 4),
+    imdb_id: card.imdb_id || '',
+    tmdb_id: card.tmdb_id || '',
+    kinopoisk_id: card.kinopoisk_id || ''
+  }
+
+  providers.searchAll(query, { force: true }).then(function (found) {
+    var candidates = []
+
+    for (var i = 0; i < found.items.length; i++) {
+      var item = found.items[i]
+      var verdict = matcher.match(query, item)
+
+      item.match = { score: verdict.score, method: verdict.method, reasons: verdict.reasons }
+      candidates.push(item)
+    }
+
+    for (var j = 0; j < (found.partial || []).length; j++) candidates.push(found.partial[j])
+
+    candidates.sort(function (a, b) {
+      return (b.match ? b.match.score : 0) - (a.match ? a.match.score : 0)
+    })
+
+    callback({ candidates: candidates, attempts: found.attempts || [] })
+  }).catch(function (error) {
+    notify('TVSMART: ' + (error && error.message ? error.message : error), 'error')
   })
 }
 
@@ -594,7 +1079,7 @@ function showVariants(streams, card, title) {
 
     items.push({
       title: (stream.quality || 'auto') + ' · ' + (stream.providerName || providerName(stream.provider)),
-      subtitle: (stream.voice || 'Оригинал') + ' · оценка ' + stream.rank.percent + '% · ' +
+      subtitle: (stream.voice || 'Оригинал') + ' · ' + modeLabel(stream) + ' · оценка ' + stream.rank.percent + '% · ' +
         (stream.probeMs ? util.humanMs(stream.probeMs) : 'скорость неизвестна') +
         (stream.ads ? ' · реклама' : ''),
       stream: stream
@@ -611,12 +1096,271 @@ function showVariants(streams, card, title) {
   showSelect(title || 'TVSMART · варианты', items, function (item) {
     if (!item.stream) return true
 
-    return player.play(itemForStream({ sources: [] }, item.stream), item.stream, {
+    activeToken = player.nextGeneration()
+
+    var current = activeToken
+    var stream = item.stream
+
+    notify('TVSMART: готовлю поток…')
+
+    return player.open(itemForStream({ sources: [] }, stream), stream, {
       streams: streams,
       card: card,
-      resume: true
+      resume: true,
+      token: current
     })
   })
+}
+
+/* ------------------------------------------------------------------ */
+/* Series: seasons, episodes, next/previous                            */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Does this resolved item describe a series with real episodes?
+ * A provider that returns no seasons must not be treated as "season 1".
+ */
+function isSeriesItem(item) {
+  return !!(item && (item.type === 'serial' || item.type === 'series') && util.isFunction(providers.byId(item.provider) && providers.byId(item.provider).getSeasons))
+}
+
+/**
+ * Remember the last chosen season/episode/voice per card in our own storage.
+ * This is what makes "Продолжить" reopen the right episode after a restart.
+ */
+function seriesRemember(card, patch) {
+  if (!card) return
+
+  var key = 'series:' + cardKey(card)
+  var current = {}
+
+  try { current = JSON.parse(store.rawGet(key, '{}') || '{}') }
+  catch (e) { current = {} }
+
+  for (var field in patch) {
+    if (Object.prototype.hasOwnProperty.call(patch, field)) current[field] = patch[field]
+  }
+
+  store.rawSet(key, JSON.stringify(current))
+}
+
+function seriesRemembered(card) {
+  if (!card) return {}
+
+  var key = 'series:' + cardKey(card)
+
+  try { return JSON.parse(store.rawGet(key, '{}') || '{}') }
+  catch (e) { return {} }
+}
+
+/**
+ * Open the season list of a series item, then the episode list of the chosen
+ * season. All numbers come from the provider, never from array position.
+ */
+function browseSeries(item, card, result) {
+  return providers.structureOf(item, {}).then(function (structure) {
+    if (structure.errors.length) store.diagPush('series', structure.errors.join('; '))
+
+    var seasons = structure.seasons || []
+
+    if (!seasons.length) {
+      // The provider has the item but no real seasons: play the item itself
+      // (a film) instead of inventing a season.
+      return openSeriesStreams(item, card, result, null)
+    }
+
+    var remembered = seriesRemembered(card)
+    var list = []
+
+    for (var i = 0; i < seasons.length; i++) {
+      list.push({
+        title: 'Сезон ' + seasons[i].season,
+        subtitle: seasons[i].episodes + ' серий' +
+          (remembered.season === seasons[i].season && remembered.episode ? ' · вы смотрели серию ' + remembered.episode : ''),
+        season: seasons[i].season
+      })
+    }
+
+    list.push({ title: 'Назад', season: null })
+
+    showSelect('TVSMART · ' + (item.title || 'Сериал'), list, function (choice) {
+      if (!choice.season) return true
+
+      return showEpisodes(item, card, result, choice.season)
+    })
+
+    return true
+  })
+}
+
+function showEpisodes(item, card, result, season) {
+  return providers.structureOf(item, { season: season }).then(function (structure) {
+    var episodes = structure.episodes || []
+    var remembered = seriesRemembered(card)
+    var list = []
+
+    // The provider already sorted numerically; keep that order so 1,2,10 is
+    // never 1,10,2.
+    for (var i = 0; i < episodes.length; i++) {
+      var episode = episodes[i]
+
+      list.push({
+        title: 'Серия ' + episode.episode + (episode.title && episode.title !== item.title ? ' · ' + episode.title : ''),
+        subtitle: util.humanDuration(episode.duration || 0) +
+          (remembered.season === season && remembered.episode === episode.episode ? ' · последняя выбранная' : ''),
+        episode: episode
+      })
+    }
+
+    if (!list.length) {
+      notify('В этом сезоне нет доступных серий', 'error')
+      return true
+    }
+
+    list.push({ title: 'Назад', episode: null })
+
+    showSelect('TVSMART · Сезон ' + season, list, function (choice) {
+      if (!choice.episode) return browseSeries(item, card, result)
+
+      return playEpisode(item, card, result, season, choice.episode)
+    })
+
+    return true
+  })
+}
+
+/**
+ * Turn one provider episode into a stream and launch it, remembering the
+ * season/episode so "Продолжить" and auto-next work.
+ */
+function playEpisode(item, card, result, season, episode) {
+  var provider = providers.byId(item.provider)
+
+  if (!provider || !util.isFunction(provider.getStreams)) {
+    notify('Провайдер не умеет отдавать серии', 'error')
+    return Promise.resolve(false)
+  }
+
+  seriesRemember(card, { season: season, episode: episode.episode, episodeId: episode.externalVideoId })
+
+  return provider.getStreams(item, {
+    season: season,
+    episode: episode.episode,
+    episodeId: episode.externalVideoId
+  }).then(function (streams) {
+    if (!streams || !streams.length) {
+      notify('Серия не отдала поток', 'error')
+      return false
+    }
+
+    var list = streams.slice()
+    var chosen = list[0]
+
+    for (var i = 0; i < list.length; i++) {
+      if (String(list[i].externalVideoId) === String(episode.externalVideoId)) {
+        chosen = list[i]
+        break
+      }
+    }
+
+    // Episode coordinates travel with the stream so history is per-episode.
+    chosen.season = season
+    chosen.episode = episode.episode
+
+    if (!result) result = { streams: list, sources: [item], attempts: [], token: activeToken }
+
+    result.streams = list
+
+    return player.open(util.assign({}, item, { season: season, episode: episode.episode }), chosen, {
+      streams: list,
+      card: card,
+      resume: true,
+      token: activeToken,
+      onClose: function (reason, position) {
+        if (reason === 'ended' && store.autoContinueEnabled()) nextEpisode(item, card, result, season, episode.episode)
+      }
+    })
+  })
+}
+
+/**
+ * Next / previous episode inside the current season. When the season ends,
+ * a next season is offered instead of silently jumping.
+ */
+function nextEpisode(item, card, result, season, episode, direction) {
+  direction = direction || 1
+
+  return providers.structureOf(item, { season: season }).then(function (structure) {
+    var episodes = structure.episodes || []
+    var index = -1
+
+    for (var i = 0; i < episodes.length; i++) {
+      if (Number(episodes[i].episode) === Number(episode)) index = i
+    }
+
+    var target = index > -1 ? episodes[index + direction] : null
+
+    if (target) return playEpisode(item, card, result, season, target)
+
+    if (direction > 0) {
+      return providers.structureOf(item, {}).then(function (all) {
+        var seasons = all.seasons || []
+        var next = null
+
+        for (var s = 0; s < seasons.length; s++) {
+          if (seasons[s].season === season) next = seasons[s + 1]
+        }
+
+        if (!next) {
+          notify('Это последняя серия')
+          return false
+        }
+
+        return showEpisodes(item, card, result, next.season)
+      })
+    }
+
+    notify('Это первая серия')
+
+    return false
+  })
+}
+
+/**
+ * Open the streams of a series item without an episode selection (used for a
+ * film-like record and as a fallback).
+ */
+function openSeriesStreams(item, card, result, episode) {
+  var provider = providers.byId(item.provider)
+
+  if (!provider || !util.isFunction(provider.getStreams)) {
+    notify('Провайдер не отдал поток', 'error')
+    return Promise.resolve(false)
+  }
+
+  return provider.getStreams(item, {}).then(function (streams) {
+    if (!streams || !streams.length) {
+      notify('Нет доступных потоков', 'error')
+      return false
+    }
+
+    var list = streams.slice()
+
+    return player.open(item, list[0], {
+      streams: list,
+      card: card,
+      resume: true,
+      token: activeToken
+    })
+  })
+}
+
+/**
+ * After a series card is resolved, decide whether to show seasons or play.
+ * Called from the card menu actions so the flow stays one action per press.
+ */
+function startSeries(item, card, result) {
+  return browseSeries(item, card, result)
 }
 
 function showNoSources(card, result) {
@@ -641,14 +1385,25 @@ function showNoSources(card, result) {
     ])
   }
 
+  var partial = (result && result.partial) || []
+
+  if (partial.length) {
+    rows.push([null, 'Похожие названия (не автосовпадения)'])
+
+    for (var p = 0; p < partial.length && p < 5; p++) {
+      rows.push([partial[p].title, (partial[p].year || 'год не указан') + ' · ' + partial[p].match.score + ' / 100'])
+    }
+  }
+
   rows.push([null, 'Что можно сделать'])
-  rows.push(['Открытый каталог', 'Открытые фильмы Creative Commons доступны в каталоге TVSMART'])
+  rows.push(['Открытый каталог', 'Полнометражные фильмы в общественном достоянии доступны в каталоге TVSMART'])
+  rows.push(['VK Видео', 'Вставить публичную ссылку vk.com/video — откроется официальный плеер'])
   rows.push(['Прямая ссылка', 'Если у вас есть собственный HTTPS-адрес MP4 или HLS'])
-  rows.push(['Честно', 'TVSMART v1 не подключает пиратские источники и не подставляет фиктивные ссылки'])
+  rows.push(['Честно', 'TVSMART не подставляет фиктивные ссылки и не считает похожее название совпадением'])
 
   showInfo('TVSMART · источники не найдены', rows, [
     {
-      name: 'Повторить',
+      name: 'Обновить поиск',
       onSelect: function () {
         closeModal()
         resolveCard(card, true).then(function (fresh) { playBest(fresh, card, { resume: true }) })
@@ -659,6 +1414,13 @@ function showNoSources(card, result) {
       onSelect: function () {
         closeModal()
         openCatalog()
+      }
+    },
+    {
+      name: 'VK Видео',
+      onSelect: function () {
+        closeModal()
+        openVkUrl()
       }
     },
     {
@@ -696,10 +1458,12 @@ function catalogMenu() {
   for (var i = 0; i < list.length; i++) {
     var item = list[i]
     var subtitle = []
+    var qualities = catalogQualities(item)
 
     if (item.year) subtitle.push(item.year)
     if (item.runtime) subtitle.push(util.humanDuration(item.runtime))
-    if (item.license) subtitle.push(item.license + ' / ' + item.author)
+    if (item.type === 'short') subtitle.push('короткометражка')
+    if (qualities.length) subtitle.push(qualities.join('/'))
 
     var history = historyForItem(item)
 
@@ -715,10 +1479,12 @@ function catalogMenu() {
   items.push({
     title: 'Обновить каталог',
     subtitle: state.source === 'network'
-      ? 'Источник: GitHub Pages · ' + state.count + ' фильмов'
+      ? 'Источник: GitHub Pages · schema ' + state.schema + ' · ' + state.count + ' фильмов'
       : 'Встроенная копия · ' + state.count + ' фильмов' + (state.error ? ' · ' + state.error : ''),
     action: 'refresh'
   })
+  items.push({ title: 'VK Видео по ссылке', action: 'vk' })
+  items.push({ title: 'RUTUBE по ссылке', action: 'rutube' })
   items.push({ title: 'Прямая ссылка', action: 'direct' })
   items.push({ title: 'Настройки', action: 'settings' })
   items.push({ title: 'Диагностика', action: 'diag' })
@@ -726,24 +1492,50 @@ function catalogMenu() {
 
   showSelect('TVSMART · Открытый каталог', items, function (selected) {
     if (selected.item) return catalogItemMenu(selected.item)
-    if (selected.action === 'refresh') return providers.refreshCatalog({ cache: false }).then(function () { catalogMenu() })
+    if (selected.action === 'refresh') return providers.refreshCatalog({ cache: false, force: true }).then(function (result) {
+      notify(result.ok ? 'Каталог обновлён: ' + result.count + ' фильмов' : 'Каталог: ' + (result.error || 'встроенная копия'), result.ok ? 'success' : 'error')
+
+      return catalogMenu()
+    })
+    if (selected.action === 'vk') return openVkUrl()
+    if (selected.action === 'rutube') return openRutubeUrl()
     if (selected.action === 'direct') return openDirect()
     if (selected.action === 'settings') return openQuickSettings()
     if (selected.action === 'diag') return openDiagnostics()
     return true
+  }, function () {
+    player.cancelAll()
   })
+}
+
+function catalogQualities(item) {
+  var sources = item.sources || []
+  var seen = {}
+  var list = []
+
+  for (var i = 0; i < sources.length; i++) {
+    var label = sources[i].quality || ''
+
+    if (!label || seen[label]) continue
+
+    seen[label] = true
+    list.push(label)
+  }
+
+  return list
 }
 
 function catalogItemMenu(item) {
   var history = historyForItem(item)
   var items = []
+  var qualities = catalogQualities(item)
 
   if (history) {
     items.push({ title: 'Продолжить просмотр', subtitle: player.resumeLabel(history), action: 'continue' })
   }
 
   items.push({ title: history ? 'Смотреть с начала' : 'Смотреть', subtitle: 'Лучший источник', action: 'watch' })
-  items.push({ title: 'Качество', action: 'quality' })
+  items.push({ title: 'Качество', subtitle: qualities.length ? qualities.join(' / ') : 'одно качество', action: 'quality' })
   items.push({ title: 'Информация', subtitle: item.license || 'лицензия не указана', action: 'info' })
   items.push({ title: 'Другие варианты', action: 'variants' })
   items.push({ title: 'Назад', action: 'back' })
@@ -754,7 +1546,13 @@ function catalogItemMenu(item) {
 
     notify('TVSMART: готовлю поток…')
 
+    activeToken = player.nextGeneration()
+
+    var token = activeToken
+
     providers.resolveItem(item).then(function (result) {
+      if (!player.isCurrent(token)) return
+
       if (!result.streams.length) {
         showInfo('TVSMART · источник недоступен', [
           ['Фильм', item.title],
@@ -771,7 +1569,7 @@ function catalogItemMenu(item) {
         for (var i = 0; i < groups.length; i++) {
           list.push({
             title: util.qualityText(groups[i].label),
-            subtitle: groups[i].stream.providerName + ' · ' + groups[i].stream.voice,
+            subtitle: groups[i].stream.providerName + ' · ' + groups[i].stream.voice + ' · ' + modeLabel(groups[i].stream),
             stream: groups[i].stream
           })
         }
@@ -781,7 +1579,7 @@ function catalogItemMenu(item) {
         showSelect('TVSMART · качество', list, function (choice) {
           if (!choice.stream) return true
 
-          return player.play(item, choice.stream, { streams: result.streams, card: null, resume: true })
+          return player.open(item, choice.stream, { streams: result.streams, card: null, resume: true, token: token })
         })
 
         return
@@ -794,7 +1592,7 @@ function catalogItemMenu(item) {
         for (var j = 0; j < sorted.length; j++) {
           variants.push({
             title: (sorted[j].quality || 'auto') + ' · ' + sorted[j].providerName,
-            subtitle: sorted[j].voice + ' · оценка ' + sorted[j].rank.percent + '%',
+            subtitle: sorted[j].voice + ' · ' + modeLabel(sorted[j]) + ' · оценка ' + sorted[j].rank.percent + '%',
             stream: sorted[j]
           })
         }
@@ -804,7 +1602,7 @@ function catalogItemMenu(item) {
         showSelect('TVSMART · варианты', variants, function (choice) {
           if (!choice.stream) return true
 
-          return player.play(item, choice.stream, { streams: result.streams, card: null, resume: true })
+          return player.open(item, choice.stream, { streams: result.streams, card: null, resume: true, token: token })
         })
 
         return
@@ -812,30 +1610,288 @@ function catalogItemMenu(item) {
 
       var best = rankedStreams(result.streams, item, null)[0]
 
-      player.play(item, best, {
+      player.open(item, best, {
         streams: result.streams,
         card: null,
-        resume: selected.action === 'continue'
+        resume: selected.action === 'continue',
+        token: token
       })
     })
+  }, function () {
+    player.cancelAll()
   })
 }
 
 function showCatalogInfo(item) {
+  var source = (item.sources && item.sources[0]) || {}
+  var qualities = catalogQualities(item)
+
   var rows = [
     ['Название', item.title],
     ['Оригинальное название', item.original_title || item.title],
     ['Год', item.year || 'Нет данных'],
     ['Длительность', item.runtime ? util.humanDuration(item.runtime) : 'Нет данных'],
-    ['Автор', item.author || 'Нет данных'],
-    ['Лицензия', item.license ? item.license + ' · ' + item.licenseUrl : 'Нет данных'],
-    ['Страница источника', item.sourceUrl || 'Нет данных'],
+    ['Тип', item.type === 'short' ? 'Короткометражка' : 'Полнометражный фильм'],
+    ['Качества', qualities.length ? qualities.join(', ') : 'Нет данных'],
+    ['Автор', source.author || 'Нет данных'],
+    ['Лицензия', source.license ? source.license + ' · ' + source.license_url : 'Нет данных'],
+    ['Страница источника', source.page_url || 'Нет данных'],
+    ['Провайдер', source.provider || 'Нет данных'],
+    ['Режим', source.playback_mode || 'Нет данных'],
+    ['Монетизация', source.monetization ? 'разрешена' : 'запрещена'],
     ['Жанры', item.genres && item.genres.length ? item.genres.join(', ') : 'Нет данных'],
     ['Описание', item.description || 'Нет данных'],
-    ['Потоки', String((item.streams || []).length)]
+    ['Источников', String((item.sources || []).length)]
   ]
 
   showInfo('TVSMART · ' + item.title, rows)
+}
+
+/* ------------------------------------------------------------------ */
+/* VK manual URL                                                      */
+/* ------------------------------------------------------------------ */
+
+function openVkUrl() {
+  if (!lampaInput.supported()) {
+    notify('Клавиатура Lampa недоступна: ни Lampa.Input, ни Lampa.Input.edit', 'error')
+    return
+  }
+
+  var opened = lampaInput.open({
+    value: store.vkUrl(),
+    title: 'Ссылка VK Видео',
+    onSearch: function (value) {
+      var url = String(value || '').replace(/^\s+|\s+$/g, '')
+
+      store.setField(store.SETTINGS.vkUrl, url)
+
+      if (!url) {
+        notify('Ссылка не сохранена: пустая строка')
+        return
+      }
+
+      var vkUrl = require("src/online/core/vk-url")
+      var parsed = vkUrl.parse(url)
+
+      if (!parsed) {
+        showInfo('TVSMART · VK Видео', [
+          ['Ссылка', url],
+          ['Результат', 'Не удалось разобрать публичный адрес VK'],
+          ['Поддерживается', 'https://vk.com/video-1_2 · https://vkvideo.ru/video-1_2 · video_ext.php?oid=…&id=…'],
+          ['Почему', 'TVSMART использует только официальные публичные адреса и официальный embed-плеер']
+        ])
+
+        return
+      }
+
+      vkMenu(parsed, url)
+    },
+    onBack: function () {
+      openCardMenuSafe()
+    }
+  })
+
+  if (!opened) notify('Не удалось открыть клавиатуру Lampa', 'error')
+}
+
+function vkMenu(parsed, original) {
+  var items = [
+    {
+      title: 'Смотреть в плеере VK',
+      subtitle: 'Официальный embed-плеер · ' + parsed.owner_id + '_' + parsed.video_id,
+      action: 'embed'
+    },
+    {
+      title: 'Открыть страницу VK',
+      subtitle: 'Официальная страница видеозаписи',
+      action: 'external'
+    },
+    {
+      title: 'Сведения',
+      subtitle: 'Режим, домен, что именно откроется',
+      action: 'info'
+    },
+    { title: 'Изменить ссылку', action: 'edit' },
+    { title: 'Назад', action: 'back' }
+  ]
+
+  showSelect('TVSMART · VK Видео', items, function (selected) {
+    var item = providers.vk.itemFromUrl(original)
+
+    if (selected.action === 'edit') return openVkUrl()
+    if (selected.action === 'back') return openCardMenuSafe()
+    if (!item) return notify('VK: ссылка не разобрана', 'error')
+
+    if (selected.action === 'info') {
+      return showInfo('TVSMART · VK Видео', [
+        ['Владелец', String(parsed.owner_id)],
+        ['Видео', String(parsed.video_id)],
+        ['Режим', 'vk_embed (официальный плеер)'],
+        ['Embed', parsed.embed_url],
+        ['Страница', parsed.page_url],
+        ['Честно', 'TVSMART не конструирует прямые MP4-ссылки VK и не обходит авторизацию']
+      ])
+    }
+
+    activeToken = player.nextGeneration()
+
+    var token = activeToken
+
+    if (selected.action === 'external') {
+      return player.open(item, {
+        id: 'vk-external-' + parsed.owner_id + '-' + parsed.video_id,
+        provider: 'vk',
+        providerName: 'VK Видео',
+        embedUrl: '',
+        pageUrl: parsed.page_url,
+        type: 'embed',
+        quality: 'auto',
+        voice: 'Оригинал',
+        playbackMode: 'external',
+        external: true,
+        ads: false
+      }, { resume: false, token: token })
+    }
+
+    providers.vk.getStreams(item).then(function (streams) {
+      if (!streams.length) {
+        notify('VK: поток не получен', 'error')
+        return
+      }
+
+      player.open(item, streams[0], { streams: streams, resume: false, token: token })
+    })
+
+    return true
+  }, function () {
+    player.cancelAll()
+  })
+}
+
+function openCardMenuSafe() {
+  notify('Откройте TVSMART из карточки фильма или через каталог')
+}
+
+/* ------------------------------------------------------------------ */
+/* RUTUBE manual URL                                                  */
+/* ------------------------------------------------------------------ */
+
+function openRutubeUrl() {
+  if (!lampaInput.supported()) {
+    notify('Клавиатура Lampa недоступна: ни Lampa.Input, ни Lampa.Input.edit', 'error')
+    return
+  }
+
+  var opened = lampaInput.open({
+    value: '',
+    title: 'Ссылка RUTUBE',
+    onSearch: function (value) {
+      var url = String(value || '').replace(/^\s+|\s+$/g, '')
+
+      if (!url) {
+        notify('Ссылка не сохранена: пустая строка')
+        return
+      }
+
+      var rutubeUrl = require("src/online/core/rutube-url")
+      var parsed = rutubeUrl.parse(url)
+
+      if (!parsed) {
+        showInfo('TVSMART · RUTUBE', [
+          ['Ссылка', url],
+          ['Результат', 'Не удалось разобрать публичный адрес RUTUBE'],
+          ['Поддерживается', 'https://rutube.ru/video/<32 hex>/ · https://rutube.ru/play/embed/<32 hex>'],
+          ['Почему', 'TVSMART открывает только официальный плеер RUTUBE и не извлекает закрытые видеопотоки']
+        ])
+
+        return
+      }
+
+      rutubeMenu(parsed, url)
+    },
+    onBack: function () {
+      openCardMenuSafe()
+    }
+  })
+
+  if (!opened) notify('Не удалось открыть клавиатуру Lampa', 'error')
+}
+
+function rutubeMenu(parsed, original) {
+  var items = [
+    {
+      title: 'Смотреть в плеере RUTUBE',
+      subtitle: 'Официальный iframe · ' + parsed.video_id,
+      action: 'embed'
+    },
+    {
+      title: 'Открыть страницу RUTUBE',
+      subtitle: 'Официальная страница видеозаписи',
+      action: 'external'
+    },
+    {
+      title: 'Сведения',
+      subtitle: 'Режим, домен, что именно откроется',
+      action: 'info'
+    },
+    { title: 'Изменить ссылку', action: 'edit' },
+    { title: 'Назад', action: 'back' }
+  ]
+
+  showSelect('TVSMART · RUTUBE', items, function (selected) {
+    var item = providers.rutube.itemFromUrl(original)
+
+    if (selected.action === 'edit') return openRutubeUrl()
+    if (selected.action === 'back') return openCardMenuSafe()
+    if (!item) return notify('RUTUBE: ссылка не разобрана', 'error')
+
+    if (selected.action === 'info') {
+      return showInfo('TVSMART · RUTUBE', [
+        ['Видео', parsed.video_id],
+        ['Режим', 'rutube_embed (официальный плеер)'],
+        ['Embed', parsed.embed_url],
+        ['Страница', parsed.page_url],
+        ['Реклама', 'Реклама RUTUBE показывается как есть и не является доходом TVSMART'],
+        ['Честно', 'TVSMART не извлекает закрытые видеопотоки и не обходит авторизацию']
+      ])
+    }
+
+    activeToken = player.nextGeneration()
+
+    var token = activeToken
+
+    if (selected.action === 'external') {
+      return player.open(item, {
+        id: 'rutube-external-' + parsed.video_id,
+        provider: 'rutube',
+        providerName: 'RUTUBE',
+        embedUrl: '',
+        pageUrl: parsed.page_url,
+        type: 'embed',
+        quality: 'auto',
+        voice: 'Оригинал',
+        playbackMode: 'external',
+        external: true,
+        ads: true
+      }, { resume: false, token: token })
+    }
+
+    providers.rutube.getStreams(item).then(function (streams) {
+      if (!streams.length) {
+        notify('RUTUBE: поток не получен', 'error')
+        return
+      }
+
+      var history = store.historyGet('rutube', item.id)
+      var startTime = history ? history.position : 0
+
+      player.open(item, streams[0], { streams: streams, resume: startTime > 5, token: token })
+    })
+
+    return true
+  }, function () {
+    player.cancelAll()
+  })
 }
 
 /* ------------------------------------------------------------------ */
@@ -850,31 +1906,28 @@ function openDirect() {
 }
 
 function editDirect(current) {
-  if (!window.Lampa || !util.isFunction(window.Lampa.Input)) {
-    notify('Введите адрес в Настройки → TVSMART → Прямая ссылка', 'error')
+  if (!lampaInput.supported()) {
+    notify('Клавиатура Lampa недоступна. Введите адрес в Настройки → TVSMART → Прямая ссылка', 'error')
     return
   }
 
-  try {
-    window.Lampa.Input({
-      input: current || '',
-      onSearch: function (value) {
-        var url = String(value || '').replace(/^\s+|\s+$/g, '')
+  var opened = lampaInput.open({
+    value: current || '',
+    title: 'Прямая ссылка',
+    onSearch: function (value) {
+      var url = String(value || '').replace(/^\s+|\s+$/g, '')
 
-        store.setField(store.SETTINGS.direct, url)
+      store.setField(store.SETTINGS.direct, url)
 
-        if (!url) notify('Адрес не сохранён: пустая строка')
-        else directMenu(url)
-      },
-      onBack: function () {
-        openDirect()
-      }
-    })
-  }
-  catch (e) {
-    store.diagPush('error', 'ввод адреса: ' + (e && e.message ? e.message : e))
-    notify('Клавиатура недоступна. Откройте Настройки → TVSMART → Прямая ссылка', 'error')
-  }
+      if (!url) notify('Адрес не сохранён: пустая строка')
+      else directMenu(url)
+    },
+    onBack: function () {
+      openDirect()
+    }
+  })
+
+  if (!opened) notify('Не удалось открыть клавиатуру. Откройте Настройки → TVSMART → Прямая ссылка', 'error')
 }
 
 function directItem(url) {
@@ -916,7 +1969,9 @@ function directMenu(url) {
       var item = directItem(url)
       var sorted = rankedStreams(streams, item, null)
 
-      player.play(item, sorted[0], { streams: streams, resume: false })
+      activeToken = player.nextGeneration()
+
+      player.open(item, sorted[0], { streams: streams, resume: false, token: activeToken })
     }).catch(function (error) {
       showInfo('TVSMART · адрес недоступен', [
         ['Адрес', url],
@@ -1037,6 +2092,11 @@ function openQuickSettings() {
       action: 'lampac'
     },
     {
+      title: 'Показывать тестовые источники',
+      subtitle: store.showTestSources() ? 'Включено: демо и архивные тесты участвуют в поиске' : 'Выключено: только реальные фильмы',
+      action: 'tests'
+    },
+    {
       title: 'Очистить историю просмотра',
       subtitle: store.historyCount() + ' записей',
       action: 'clear_history'
@@ -1050,7 +2110,6 @@ function openQuickSettings() {
     if (item.action === 'auto') {
       store.setField(store.SETTINGS.autoSelect, !store.autoSelectEnabled())
       providers.clearCache()
-      resolved = {}
     }
     if (item.action === 'progress') {
       store.setField(store.SETTINGS.saveProgress, !store.saveProgressEnabled())
@@ -1060,7 +2119,6 @@ function openQuickSettings() {
     if (item.action === 'saver') {
       store.setField(store.SETTINGS.dataSaver, !store.dataSaverEnabled())
       providers.clearCache()
-      resolved = {}
     }
     if (item.action === 'card') store.setField(store.SETTINGS.cardButton, !store.cardButtonEnabled())
     if (item.action === 'menu') store.setField(store.SETTINGS.menuItem, !store.menuItemEnabled())
@@ -1073,11 +2131,14 @@ function openQuickSettings() {
       store.setField(store.SETTINGS.voice, store.preferredVoice() === 'original' ? 'any' : 'original')
     }
     if (item.action === 'provider') {
-      var p = ['auto', 'demo', 'open']
+      var p = ['auto', 'rutube', 'open', 'archive', 'demo']
       var pi = p.indexOf(store.preferredProvider())
       store.setField(store.SETTINGS.provider, p[(pi + 1) % p.length])
       providers.clearCache()
-      resolved = {}
+    }
+    if (item.action === 'tests') {
+      store.setField(store.SETTINGS.showTests, !store.showTestSources())
+      providers.clearCache()
     }
     if (item.action === 'direct') return editDirect(store.directUrl())
     if (item.action === 'lampac') {
@@ -1117,22 +2178,49 @@ function diagnosticRows() {
   var error = store.lastError()
   var state = player.state()
   var rows = []
+  var archive = providers.archiveState()
+  var cacheStats = providers.cacheStats()
+  var extensions = subtitleExtensions()
 
   rows.push([null, 'Плагин и платформа'])
   rows.push(['Версия TVSMART Online', VERSION])
   rows.push(['Версия Lampa', (window.Lampa && window.Lampa.Manifest && window.Lampa.Manifest.app_version) || 'Нет данных'])
   rows.push(['Цифровая версия Lampa', (window.Lampa && window.Lampa.Manifest && window.Lampa.Manifest.app_digital) || 'Нет данных'])
   rows.push(['Платформа', platformName()])
+  rows.push(['Клавиатура Lampa', lampaInput.variant() === 'none' ? 'НЕДОСТУПНА' : lampaInput.variant()])
+  rows.push(['DASH', require("src/online/playback/router").dashSupported() ? 'поддерживается' : 'не поддерживается'])
   rows.push(['Плеер Lampa', state.ready ? 'доступен' : 'НЕДОСТУПЕН'])
+  rows.push(['Embed-плеер', (state.embed || state.rutube) ? 'открыт' : 'закрыт'])
   rows.push(['Сессия воспроизведения', state.active
     ? state.session.title + ' · ' + state.session.provider + '/' + state.session.quality + ' · ' + util.hms(state.session.current)
     : 'нет'])
 
   rows.push([null, 'Каталог'])
   rows.push(['Источник', catalog.source === 'network' ? 'GitHub Pages' : 'встроенная копия'])
+  rows.push(['Схема', 'v' + catalog.schema])
   rows.push(['Фильмов', String(catalog.count || 0)])
+  rows.push(['Ошибок схемы', String((catalog.errors || []).length)])
   rows.push(['Последнее обновление', catalog.at || 'Нет данных'])
   rows.push(['Ошибка обновления', catalog.error || 'нет'])
+
+  rows.push([null, 'Internet Archive'])
+  rows.push(['Проверено фильмов', String(archive.films || 0) + ' из ' + archive.curated])
+  rows.push(['Проверено в', archive.at || 'Нет данных'])
+  rows.push(['Ошибка', archive.error || 'нет'])
+
+  rows.push([null, 'VK Видео'])
+  rows.push(['Каталог VK', 'отключён: официальная API требует пользовательский токен'])
+  rows.push(['Ручная ссылка', store.vkUrl() ? util.hostOf(store.vkUrl()) : 'не задана'])
+  rows.push(['Режим', 'vk_embed (официальный плеер)'])
+  rows.push(['Прямой MP4', 'не запрашивается без официального API'])
+
+  var rutube = providers.rutubeState()
+
+  rows.push([null, 'RUTUBE'])
+  rows.push(['Записей в каталоге', String(rutube.count)])
+  rows.push(['Обновлён', rutube.updated || 'Нет данных'])
+  rows.push(['Режим', 'rutube_embed (официальный плеер)'])
+  rows.push(['Реклама', 'показывается поставщиком; не доход TVSMART'])
 
   rows.push([null, 'Провайдеры'])
   var list = providers.all()
@@ -1145,6 +2233,14 @@ function diagnosticRows() {
 
     rows.push([provider.name, status + ' · ' + provider.description])
   }
+
+  rows.push([null, 'Кеши'])
+  rows.push(['Метаданные', String(cacheStats.metadata) + ' записей'])
+  rows.push(['Источники', String(cacheStats.sources) + ' записей'])
+  rows.push(['Поиск', String(cacheStats.search) + ' записей · поколение ' + cacheStats.generations.search])
+  rows.push(['Потоки', String(cacheStats.streams) + ' записей'])
+  rows.push(['Проверка источников', String(cacheStats.health) + ' записей'])
+  rows.push(['HTTP', String(http.cacheSize()) + ' записей'])
 
   rows.push([null, 'Попытки разрешения источников'])
 
@@ -1165,13 +2261,26 @@ function diagnosticRows() {
   rows.push(['Последний запуск', timing ? timing.title + ' (' + timing.at + ')' : 'Нет данных'])
   rows.push(['История просмотра', store.historyCount() + ' записей'])
   rows.push(['Статистика источников', String(Object.keys(store.statsAll()).length) + ' записей'])
-  rows.push(['HTTP-кеш', String(http.cacheSize()) + ' записей'])
   rows.push(['Последняя ошибка', error ? error.m + ' (' + error.t + ')' : 'Нет данных'])
+  rows.push(['Расширения субтитров', extensions.length ? extensions.join(', ') : 'не обнаружены'])
 
   rows.push([null, 'Рейтинг источников'])
   rows.push(['Веса', '30% успех · 20% скорость · 20% озвучка · 15% качество · 10% без рекламы · 5% прошлый выбор'])
 
   return rows
+}
+
+function subtitleExtensions() {
+  var found = []
+  var names = ['ASS', 'SRT', 'VTT', 'SSA']
+
+  for (var i = 0; i < names.length; i++) {
+    var name = names[i]
+
+    if (window.Lampa && window.Lampa.Subtitles && window.Lampa.Subtitles[name]) found.push(name)
+  }
+
+  return found
 }
 
 function platformName() {
@@ -1288,7 +2397,6 @@ function addSettings() {
       field: { name: 'Приоритет качества', description: 'Влияет на оценку источников (вес 15%)' },
       onChange: function () {
         providers.clearCache()
-        resolved = {}
       }
     })
 
@@ -1303,7 +2411,6 @@ function addSettings() {
       field: { name: 'Приоритет озвучки', description: 'Влияет на оценку источников (вес 20%)' },
       onChange: function () {
         providers.clearCache()
-        resolved = {}
       }
     })
 
@@ -1312,13 +2419,12 @@ function addSettings() {
       param: {
         name: store.SETTINGS.provider,
         type: 'select',
-        values: { auto: 'Авто', demo: 'Демо', open: 'Открытый каталог' },
+        values: { auto: 'Авто', archive: 'Internet Archive', open: 'Открытый каталог', demo: 'Демо' },
         default: 'auto'
       },
-      field: { name: 'Провайдер по умолчанию', description: 'Прямая ссылка и Lampac подключаются отдельно' },
+      field: { name: 'Провайдер по умолчанию', description: 'VK, прямая ссылка и Lampac подключаются отдельно' },
       onChange: function () {
         providers.clearCache()
-        resolved = {}
       }
     })
 
@@ -1326,6 +2432,12 @@ function addSettings() {
       component: 'tvsmart',
       param: { name: store.SETTINGS.direct, type: 'input', values: '', default: '', placeholder: 'https://example.com/video.mp4' },
       field: { name: 'Прямая ссылка', description: 'Только HTTPS: MP4, M3U8 или MPD' }
+    })
+
+    window.Lampa.SettingsApi.addParam({
+      component: 'tvsmart',
+      param: { name: store.SETTINGS.vkUrl, type: 'input', values: '', default: '', placeholder: 'https://vk.com/video-1_2' },
+      field: { name: 'VK Видео: публичная ссылка', description: 'Официальный плеер VK; прямой MP4 не конструируется' }
     })
 
     window.Lampa.SettingsApi.addParam({
@@ -1340,7 +2452,6 @@ function addSettings() {
       field: { name: 'Автоматический выбор источника', description: 'Рейтинг TVSMART выбирает лучший поток' },
       onChange: function () {
         providers.clearCache()
-        resolved = {}
       }
     })
 
@@ -1350,7 +2461,6 @@ function addSettings() {
       field: { name: 'Запускать последнюю успешную версию', description: 'Учитывать прошлый выбор в рейтинге (вес 5%)' },
       onChange: function () {
         providers.clearCache()
-        resolved = {}
       }
     })
 
@@ -1375,7 +2485,6 @@ function addSettings() {
       field: { name: 'Экономия трафика', description: 'Предпочитать 480p и ниже при равном рейтинге' },
       onChange: function () {
         providers.clearCache()
-        resolved = {}
       }
     })
 
@@ -1385,7 +2494,6 @@ function addSettings() {
       field: { name: 'Таймаут запроса, секунды', description: 'От 4 до 60 секунд; по умолчанию 12' },
       onChange: function () {
         providers.clearCache()
-        resolved = {}
       }
     })
 
@@ -1402,7 +2510,6 @@ function addSettings() {
       onChange: function () {
         store.resetAll(true)
         providers.clearCache()
-        resolved = {}
 
         notify('Настройки TVSMART сброшены')
         updateEntryPoints()
@@ -1416,7 +2523,6 @@ function addSettings() {
       onChange: function () {
         providers.clearCache()
         http.clearCache()
-        resolved = {}
 
         notify('Кэш TVSMART очищен')
       }
@@ -1772,6 +2878,7 @@ var SETTINGS = {
   voice: 'tvsmart_online_voice',
   provider: 'tvsmart_online_provider',
   direct: 'tvsmart_online_direct',
+  vkUrl: 'tvsmart_online_vk_url',
   lampac: 'tvsmart_online_lampac',
   autoSelect: 'tvsmart_online_auto_select',
   lastSuccess: 'tvsmart_online_last_success',
@@ -1779,10 +2886,12 @@ var SETTINGS = {
   autoContinue: 'tvsmart_online_auto_continue',
   dataSaver: 'tvsmart_online_data_saver',
   timeout: 'tvsmart_online_timeout',
-  diagnostics: 'tvsmart_online_diagnostics'
+  diagnostics: 'tvsmart_online_diagnostics',
+  concurrency: 'tvsmart_online_concurrency',
+  showTests: 'tvsmart_online_show_tests'
 }
 
-var DATA_KEYS = ['diag', 'last_error', 'timing', 'attempts', 'history', 'stats', 'catalog_meta']
+var DATA_KEYS = ['diag', 'last_error', 'timing', 'attempts', 'history', 'stats', 'catalog_meta', 'clarifications']
 
 function isEnabled() {
   return flag(SETTINGS.enabled, true)
@@ -1810,6 +2919,10 @@ function preferredProvider() {
 
 function directUrl() {
   return String(field(SETTINGS.direct) || '').replace(/^\s+|\s+$/g, '')
+}
+
+function vkUrl() {
+  return String(field(SETTINGS.vkUrl) || '').replace(/^\s+|\s+$/g, '')
 }
 
 function lampacUrl() {
@@ -1841,6 +2954,15 @@ function diagnosticsEnabled() {
 }
 
 /**
+ * Diagnostic sources (demo clips, open test archives) are OFF by default for
+ * ordinary movie search: they must never be mistaken for a real provider.
+ * The user can turn them on explicitly for testing the player pipeline.
+ */
+function showTestSources() {
+  return flag(SETTINGS.showTests, false)
+}
+
+/**
  * Request timeout from settings (seconds). Clamped to a sane 4..60 s range so
  * a typo in settings cannot freeze the UI or kill fast requests.
  */
@@ -1850,6 +2972,35 @@ function timeoutMs(fallback) {
   if (!seconds || isNaN(seconds)) seconds = Math.round((fallback || 12000) / 1000)
 
   return Math.max(4, Math.min(60, seconds)) * 1000
+}
+
+/**
+ * How many provider requests may run at once.
+ *
+ * Default is 3 (Этап 9). Old TVs are offered 2, because four parallel network
+ * requests on a 512 MB set can starve the decoder. Never below 1, never above 6:
+ * more than that is indistinguishable from a small flood for a provider.
+ */
+function concurrency(defaultValue) {
+  var value = parseInt(String(field(SETTINGS.concurrency) || ''), 10)
+
+  if (!value || isNaN(value)) value = defaultValue || 3
+
+  return Math.max(1, Math.min(6, value))
+}
+
+/**
+ * A conservative value for devices that reported low memory.
+ * @returns {number}
+ */
+function lowPower() {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.deviceMemory && navigator.deviceMemory <= 2) return true
+    if (typeof navigator !== 'undefined' && navigator.hardwareConcurrency && navigator.hardwareConcurrency <= 2) return true
+  }
+  catch (e) { /* ignore */ }
+
+  return false
 }
 
 /**
@@ -1877,7 +3028,9 @@ function diag() {
 }
 
 function diagPush(type, message) {
-  if (type === 'error') rawSet('last_error', { t: new Date().toISOString(), m: String(message).slice(0, 600) })
+  var text = util.redact(message)
+
+  if (type === 'error') rawSet('last_error', { t: new Date().toISOString(), m: text })
 
   if (!diagnosticsEnabled()) return
 
@@ -1886,7 +3039,7 @@ function diagPush(type, message) {
   list.push({
     t: new Date().toISOString(),
     y: String(type),
-    m: String(message).slice(0, 600)
+    m: text
   })
 
   while (list.length > MAX_DIAG) list.shift()
@@ -1938,7 +3091,40 @@ function attempts() {
 function historyAll() {
   var value = rawGet('history', {})
 
-  return util.isObject(value) ? value : {}
+  if (!util.isObject(value)) return {}
+
+  return migrateHistory(value)
+}
+
+/**
+ * Remove temporary URLs from history written by 1.1.0 and earlier.
+ *
+ * Those entries stored the full `url` of the stream that happened to play. That
+ * could be a signed link with an access token. They are rewritten in place once:
+ * the URL is dropped and the stable stream id is kept for future lookups.
+ */
+function migrateHistory(all) {
+  var changed = false
+
+  for (var key in all) {
+    if (!Object.prototype.hasOwnProperty.call(all, key)) continue
+
+    var entry = all[key]
+
+    if (!util.isObject(entry) || !Object.prototype.hasOwnProperty.call(entry, 'url')) continue
+
+    // The stream id is already stable; the URL was only ever a shortcut.
+    delete entry.url
+
+    changed = true
+  }
+
+  if (changed) {
+    try { rawSet('history', all) }
+    catch (e) { /* storage is read-only: the in-memory copy is still clean */ }
+  }
+
+  return all
 }
 
 function historyKey(provider, itemId) {
@@ -1956,16 +3142,22 @@ function historySet(entry) {
 
   var all = historyAll()
 
+  // Never persist a temporary media URL: signed links expire and may contain a
+  // token. The stable stream id is enough to find the same source again.
   all[entry.key] = {
     key: entry.key,
     provider: entry.provider || '',
     itemId: entry.itemId || '',
     cardId: entry.cardId || '',
     title: entry.title || '',
-    url: entry.url || '',
     streamId: entry.streamId || '',
+    externalVideoId: entry.externalVideoId || '',
+    editionId: entry.editionId || 'original',
+    season: Number(entry.season) || 0,
+    episode: Number(entry.episode) || 0,
     quality: entry.quality || '',
     voice: entry.voice || '',
+    voiceId: entry.voiceId || '',
     poster: entry.poster || '',
     position: Math.max(0, Number(entry.position) || 0),
     duration: Math.max(0, Number(entry.duration) || 0),
@@ -2112,6 +3304,7 @@ module.exports = {
   preferredVoice: preferredVoice,
   preferredProvider: preferredProvider,
   directUrl: directUrl,
+  vkUrl: vkUrl,
   lampacUrl: lampacUrl,
   autoSelectEnabled: autoSelectEnabled,
   lastSuccessEnabled: lastSuccessEnabled,
@@ -2119,7 +3312,10 @@ module.exports = {
   autoContinueEnabled: autoContinueEnabled,
   dataSaverEnabled: dataSaverEnabled,
   diagnosticsEnabled: diagnosticsEnabled,
+  showTestSources: showTestSources,
   timeoutMs: timeoutMs,
+  concurrency: concurrency,
+  lowPower: lowPower,
   resetAll: resetAll,
   diag: diag,
   diagPush: diagPush,
@@ -2157,23 +3353,97 @@ module.exports = {
  *
  * Concurrency is limited to 2 parallel provider requests, every request has a
  * hard timeout, and cancellation tokens are passed down to the HTTP layer.
+ *
+ * Caching is delegated to core/cache.js which keeps metadata, search results
+ * and resolved streams in separate buckets. A forced search invalidates the
+ * search bucket, so "обновить поиск" really ignores the previous answer.
  */
 'use strict'
 
 var util = require("src/online/core/util")
 var store = require("src/online/core/store")
+var cache = require("src/online/core/cache")
+var matcher = require("src/online/core/matcher")
 var common = require("src/online/providers/common")
 
 var demo = require("src/online/providers/demo")
 var catalog = require("src/online/providers/catalog")
+var archive = require("src/online/providers/archive")
+var vk = require("src/online/providers/vk")
+var rutube = require("src/online/providers/rutube")
 var direct = require("src/online/providers/direct")
 var lampac = require("src/online/providers/lampac")
 var partner = require("src/online/providers/partner")
 
-var REGISTRY = [demo, catalog, direct, lampac, partner]
+var REGISTRY = [demo, catalog, archive, vk, rutube, direct, lampac, partner]
 
-var cache = {}
-var CACHE_TTL = 2 * 60 * 1000
+var SEARCH_TTL = 2 * 60 * 1000
+var SEARCH_TTL_EMPTY = 5 * 60 * 1000
+
+// How many confident matches may trigger an extra getStreams request. This is
+// a budget for network checks only; all matches (and all partial candidates)
+// are still reported, just not probed.
+var MAX_STREAM_CANDIDATES = 8
+
+/**
+ * Series confidence for a card that has a year but the source does not
+ * publish one. The title must match exactly; a known year on both sides must
+ * not differ by more than one. This never turns a partial title into a match.
+ */
+function seriesVerdict(query, item, verdict) {
+  if (verdict && (verdict.conflict || verdict.method === 'id-conflict')) return verdict
+  if (verdict && verdict.confident) return verdict
+
+  var wanted = []
+
+  if (query.original_title) wanted.push(util.normalizeTitle(query.original_title))
+  if (query.title) wanted.push(util.normalizeTitle(query.title))
+  if (query.name) wanted.push(util.normalizeTitle(query.name))
+
+  var names = matcher.titlesOf(item)
+  var queryYear = parseInt(matcher.normalizeYear(query.year), 10) || 0
+  var itemYear = parseInt(matcher.yearOf(item), 10) || 0
+
+  if (queryYear && itemYear && Math.abs(queryYear - itemYear) > 1) return verdict
+
+  for (var w = 0; w < wanted.length; w++) {
+    if (!wanted[w]) continue
+
+    for (var n = 0; n < names.length; n++) {
+      if (util.normalizeTitle(names[n].text) !== wanted[w]) continue
+
+      return {
+        score: 88,
+        method: 'series-title',
+        confident: true,
+        conflict: false,
+        partial: false,
+        reasons: ['название сериала совпало точно: "' + names[n].text + '"' +
+          (itemYear ? ', год ' + itemYear : ', год в источнике не указан')]
+      }
+    }
+  }
+
+  return verdict
+}
+
+/**
+ * Identity of one film across providers, used to merge duplicate confirmations.
+ * An identifier wins; otherwise the title/year/type triple is used.
+ */
+function matchKeyOf(item) {
+  if (!item) return ''
+
+  if (item.imdb_id) return 'imdb:' + matcher.normalizeId(item.imdb_id, 'imdb')
+  if (item.tmdb_id) return 'tmdb:' + matcher.normalizeId(item.tmdb_id, 'tmdb')
+  if (item.kinopoisk_id) return 'kp:' + matcher.normalizeId(item.kinopoisk_id, 'kinopoisk')
+
+  return [
+    util.normalizeTitle(item.original_title || item.title || item.name),
+    matcher.normalizeYear(item.year || item.release_date),
+    item.type || 'movie'
+  ].join('|')
+}
 
 function all() {
   return REGISTRY
@@ -2191,8 +3461,27 @@ function isUsable(provider) {
   return !!(provider && provider.enabled !== false && provider.status !== 'requires' && provider.status !== 'unverified')
 }
 
+// Providers that own a real, self-contained catalogue of films/serials and can
+// answer a card search without a token or a server. `diagnostic` providers are
+// excluded from automatic card search by default (see isCatalogCapable).
+var SEARCH_CAPABLE = {
+  open: true,
+  archive: true,
+  rutube: true,
+  vk: true
+}
+
 function isCatalogCapable(provider) {
-  return isUsable(provider) && provider.id !== 'direct'
+  // `direct` never answers an automatic title search: it has no catalogue.
+  // Demo and archive are diagnostic material: they stay usable for tests but
+  // are not part of the default movie search unless the user enables test
+  // sources, so a demo clip can never masquerade as a real film.
+  if (!isUsable(provider)) return false
+  if (provider.id === 'direct') return false
+
+  if (provider.kind === 'demo' || provider.id === 'demo') return store.showTestSources()
+
+  return SEARCH_CAPABLE[provider.id] === true
 }
 
 function allowed(provider) {
@@ -2223,9 +3512,53 @@ function requestTimeout(fallback) {
 }
 
 /**
- * Run tasks with a concurrency limit. Never rejects: every result is described.
+ * Pick the progress callbacks out of the options object. Missing callbacks are
+ * simply not called, so a caller can subscribe to only what it needs.
  */
-function limited(tasks, limit) {
+function events(options) {
+  options = options || {}
+
+  return {
+    onProviderStart: options.onProviderStart,
+    onProviderResult: options.onProviderResult,
+    onProviderError: options.onProviderError,
+    onProviderFound: options.onProviderFound,
+    onSearchComplete: options.onSearchComplete,
+    onCancel: options.onCancel
+  }
+}
+
+/**
+ * Flat list of everything found so far, in a stable order (provider order, then
+ * provider's own order). Used for progressive UI: it only contains providers
+ * that have already answered, so it never pretends a pending provider is empty.
+ *
+ * @param {Array} providers ordered provider list
+ * @param {object} perProvider {providerId: [items]}
+ * @returns {Array}
+ */
+function aggregateItems(providers, perProvider) {
+  var items = []
+
+  for (var i = 0; i < providers.length; i++) {
+    var list = perProvider[providers[i].id]
+
+    if (!util.isArray(list)) continue
+
+    for (var j = 0; j < list.length; j++) items.push(list[j])
+  }
+
+  return items
+}
+
+/**
+ * Run tasks with a concurrency limit. Never rejects: every result is described.
+ *
+ * `onSettle(index, result)` is called as soon as one task finishes, which is
+ * what lets the UI show the first provider answer instead of waiting for the
+ * slowest one (Этап 9).
+ */
+function limited(tasks, limit, onSettle) {
   return new Promise(function (resolve) {
     if (!tasks.length) {
       resolve([])
@@ -2270,6 +3603,11 @@ function limited(tasks, limit) {
         running--
         finished++
 
+        if (util.isFunction(onSettle)) {
+          try { onSettle(index, results[index]) }
+          catch (e) { /* a listener must never break the pipeline */ }
+        }
+
         if (finished >= tasks.length) resolve(results)
         else launch()
       })
@@ -2287,7 +3625,7 @@ function init() {
   for (var i = 0; i < providers.length; i++) {
     (function (provider) {
       tasks.push(function () {
-        return withTimeout(provider.init(), 8000, provider.id).then(function () {
+        return withTimeout(provider.init(), 15000, provider.id).then(function () {
           return provider.id
         })
       })
@@ -2310,17 +3648,103 @@ function init() {
 function emptyResult(extra) {
   return util.assign({
     items: [],
+    sources: [],
     streams: [],
-    attempts: []
+    attempts: [],
+    partial: []
   }, extra || {})
+}
+
+/**
+ * Ask one provider for seasons / episodes / voices.
+ *
+ * Providers that genuinely have no such data return `[]`, and the caller must
+ * treat that as "no data", not as "an empty season". A provider that throws is
+ * reported with its error instead of an empty list so diagnostics never lie.
+ *
+ * @param {object} item normalised provider item
+ * @param {object} options {season, token}
+ * @returns {Promise<{seasons:Array, episodes:Array, voices:Array, errors:Array}>}
+ */
+function structureOf(item, options) {
+  options = options || {}
+
+  var provider = item && byId(item.provider)
+  var result = { seasons: [], episodes: [], voices: [], errors: [] }
+
+  if (!provider || !isUsable(provider)) {
+    result.errors.push('Провайдер отключён: ' + ((item && item.provider) || '?'))
+    return Promise.resolve(result)
+  }
+
+  var tasks = []
+
+  if (util.isFunction(provider.getSeasons)) {
+    tasks.push(withTimeout(provider.getSeasons(item, options), options.timeout || requestTimeout(10000), provider.name + ' seasons').then(function (seasons) {
+      result.seasons = util.isArray(seasons) ? seasons : []
+    }, function (error) {
+      result.errors.push('сезоны: ' + (error.message || error))
+    }))
+  }
+
+  if (util.isFunction(provider.getEpisodes)) {
+    tasks.push(withTimeout(provider.getEpisodes(item, options.season || 0, options), options.timeout || requestTimeout(10000), provider.name + ' episodes').then(function (episodes) {
+      result.episodes = util.isArray(episodes) ? episodes : []
+    }, function (error) {
+      result.errors.push('серии: ' + (error.message || error))
+    }))
+  }
+
+  if (util.isFunction(provider.getVoices)) {
+    tasks.push(withTimeout(provider.getVoices(item, options), options.timeout || requestTimeout(10000), provider.name + ' voices').then(function (voices) {
+      result.voices = util.isArray(voices) ? voices : []
+    }, function (error) {
+      result.errors.push('озвучки: ' + (error.message || error))
+    }))
+  }
+
+  return Promise.all(tasks).then(function () { return result })
+}
+
+function searchKey(query) {
+  return [
+    'search',
+    util.normalizeTitle(query && (query.title || query.original_title || query.name)),
+    matcher.normalizeYear(query && query.year),
+    query && query.imdb_id || '',
+    query && query.tmdb_id || '',
+    query && query.kinopoisk_id || ''
+  ].join('|')
 }
 
 function searchAll(query, options) {
   options = options || {}
 
+  var key = searchKey(query)
+  var cached = options.cache === false ? null : cache.get('search', key)
+
+  if (cached && cached.value && !options.force) {
+    store.diagPush('resolve', 'поиск из кеша: ' + (query.title || query.name || ''))
+
+    return Promise.resolve(cached.value)
+  }
+
+  if (options.force === true) cache.invalidate('search')
+
   var providers = options.providers || active()
   var attempts = []
   var tasks = []
+  var limit = options.concurrency || store.concurrency(store.lowPower() ? 2 : 3)
+  var listeners = events(options)
+
+  function emit(name) {
+    if (!util.isFunction(listeners[name])) return
+
+    try {
+      listeners[name].apply(null, Array.prototype.slice.call(arguments, 1))
+    }
+    catch (e) { /* never let a UI listener break the search */ }
+  }
 
   for (var i = 0; i < providers.length; i++) {
     (function (provider) {
@@ -2338,10 +3762,14 @@ function searchAll(query, options) {
       var started = util.now()
 
       tasks.push(function () {
+        emit('onProviderStart', provider)
+
         return withTimeout(provider.search(query, options), options.timeout || requestTimeout(10000), provider.name).then(function (items) {
           record.ok = true
           record.ms = Math.round(util.now() - started)
           record.found = util.isArray(items) ? items.length : 0
+
+          emit('onProviderResult', provider, util.isArray(items) ? items : [], record)
 
           return { provider: provider, items: util.isArray(items) ? items : [] }
         })
@@ -2350,8 +3778,26 @@ function searchAll(query, options) {
   }
 
   var order = attempts.slice()
+  var settled = {}
+  var perProvider = {}
 
-  return limited(tasks, 2).then(function (results) {
+  return limited(tasks, limit, function (index, result) {
+    var record = order[index]
+
+    settled[record.provider] = true
+
+    if (!result.ok) {
+      record.error = result.error && result.error.message ? result.error.message : String(result.error)
+      record.ms = result.ms
+
+      emit('onProviderError', { id: record.provider, name: record.name }, record.error, record)
+    }
+    else {
+      perProvider[record.provider] = result.value.items
+
+      emit('onProviderFound', record, aggregateItems(providers, perProvider))
+    }
+  }).then(function (results) {
     var items = []
 
     for (var i = 0; i < results.length; i++) {
@@ -2366,15 +3812,33 @@ function searchAll(query, options) {
           items.push(value.items[j])
         }
       }
-      else {
+      else if (!record.error) {
         record.error = results[i].error && results[i].error.message ? results[i].error.message : String(results[i].error)
         record.ms = results[i].ms
       }
     }
 
-    store.setAttempts(attempts)
+    // Manual (partial) matches come from the open catalog: they are offered to
+    // the user, never auto-played.
+    var partial = []
 
-    return { items: items, attempts: attempts }
+    if (util.isFunction(catalog.searchManual)) {
+      try {
+        var manual = catalog.searchManual(query)
+
+        for (var m = 0; m < manual.length; m++) partial.push(manual[m])
+      }
+      catch (e) { /* ignore */ }
+    }
+
+    var result = { items: items, attempts: attempts, partial: partial }
+
+    cache.set('search', key, result, { ttl: items.length || partial.length ? SEARCH_TTL : SEARCH_TTL_EMPTY })
+
+    store.setAttempts(attempts)
+    emit('onSearchComplete', result)
+
+    return result
   })
 }
 
@@ -2431,53 +3895,10 @@ function streamsForItem(item, options) {
   })
 }
 
-function cacheKey(card) {
-  return [
-    'resolve',
-    util.normalizeTitle(card && (card.title || card.name || card.original_title || card.original_name)),
-    card && (card.release_date || card.first_air_date || card.year) || '',
-    store.preferredProvider(),
-    card && card.id || ''
-  ].join('|')
-}
-
-function fromCache(key) {
-  var entry = cache[key]
-
-  if (!entry) return null
-  if (entry.expires < Date.now()) {
-    delete cache[key]
-    return null
-  }
-
-  return entry.value
-}
-
-function toCache(key, value) {
-  cache[key] = { expires: Date.now() + CACHE_TTL, value: value }
-
-  var keys = []
-
-  for (var k in cache) {
-    if (Object.prototype.hasOwnProperty.call(cache, k)) keys.push(k)
-  }
-
-  while (keys.length > 20) delete cache[keys.shift()]
-}
-
 function resolveCard(card, options) {
   options = options || {}
 
   if (!card) return Promise.resolve(emptyResult({ error: 'Нет карточки фильма' }))
-
-  var key = cacheKey(card)
-  var cached = options.cache === false ? null : fromCache(key)
-
-  if (cached) {
-    store.diagPush('resolve', 'из кеша: ' + (card.title || card.name || card.id))
-
-    return Promise.resolve(util.assign({}, cached, { cached: true }))
-  }
 
   var query = {
     title: card.title || card.name || '',
@@ -2485,15 +3906,75 @@ function resolveCard(card, options) {
     name: card.name || '',
     year: String(card.release_date || card.first_air_date || card.year || '').slice(0, 4),
     imdb_id: card.imdb_id || '',
+    tmdb_id: card.tmdb_id || '',
     kinopoisk_id: card.kinopoisk_id || ''
   }
 
   return searchAll(query, options).then(function (found) {
     var attempts = found.attempts.slice()
-    var items = found.items.slice(0, 6)
+
+    // Only confident matches reach playback. Partial ones are shown as a
+    // manual choice in the card menu.
+    //
+    // Order matters: normalise, score, drop duplicates and sort FIRST; only
+    // then decide which items are worth an extra stream request. Truncating the
+    // raw provider answer before matching used to hide the correct film when a
+    // provider returned several look-alikes.
+    var matches = []
+    var seen = {}
+
+    for (var i = 0; i < found.items.length; i++) {
+      var item = found.items[i]
+      var verdict = matcher.match(query, item)
+
+      // A series without a published year would fail the generic "year unknown"
+      // penalty even when its title is an exact match. The provider already
+      // applied its own strict series rule; here the registry only re-checks
+      // that the title is exact and the year does not conflict.
+      if (!verdict.confident && (item.type === 'serial' || item.type === 'series')) {
+        verdict = seriesVerdict(query, item, verdict)
+      }
+
+      if (!verdict.confident) continue
+
+      var key = matchKeyOf(item)
+
+      if (seen[key]) {
+        // Same film from several providers: keep the better-scored entry but
+        // remember that a second provider also confirmed it.
+        var kept = matches[seen[key]]
+
+        kept.providerCount = (kept.providerCount || 1) + 1
+        kept.confirmedBy = (kept.confirmedBy || []).concat([item.provider])
+
+        continue
+      }
+
+      item.match = { score: verdict.score, method: verdict.method, reasons: verdict.reasons }
+      item.providerCount = 1
+      item.confirmedBy = [item.provider]
+
+      seen[key] = matches.length
+      matches.push(item)
+    }
+
+    matches.sort(function (a, b) {
+      if (b.match.score !== a.match.score) return b.match.score - a.match.score
+
+      // A provider that already carries stream coordinates is cheaper to play.
+      var sa = a.sources && a.sources.length ? 1 : 0
+      var sb = b.sources && b.sources.length ? 1 : 0
+
+      return sb - sa
+    })
+
+    // A provider answer is a candidate list, not a guarantee. Only the
+    // strongest few need an extra stream request; the rest stay visible in
+    // diagnostics but do not delay playback.
+    var items = matches.slice(0, MAX_STREAM_CANDIDATES)
     var tasks = []
 
-    for (var i = 0; i < items.length; i++) {
+    for (var j = 0; j < items.length; j++) {
       (function (item) {
         tasks.push(function () {
           return streamsForItem(item, options).then(function (result) {
@@ -2502,21 +3983,21 @@ function resolveCard(card, options) {
             return { item: item, streams: result.streams }
           })
         })
-      })(items[i])
+      })(items[j])
     }
 
     return limited(tasks, 2).then(function (results) {
       var streams = []
       var sources = []
 
-      for (var j = 0; j < results.length; j++) {
-        if (!results[j].ok) continue
+      for (var k = 0; k < results.length; k++) {
+        if (!results[k].ok) continue
 
-        var value = results[j].value
+        var value = results[k].value
 
         if (value.streams.length) sources.push(value.item)
 
-        for (var k = 0; k < value.streams.length; k++) streams.push(value.streams[k])
+        for (var l = 0; l < value.streams.length; l++) streams.push(value.streams[l])
       }
 
       var result = {
@@ -2524,16 +4005,19 @@ function resolveCard(card, options) {
         sources: sources,
         streams: common.dedupe(streams),
         attempts: attempts,
-        cached: false
+        partial: found.partial || [],
+        cached: false,
+        query: query
       }
 
-      if (!result.streams.length && !result.error) {
-        result.error = found.items.length
-          ? 'Источники найдены, но ни один провайдер не вернул рабочий поток'
-          : 'Ни один провайдер не нашёл этот фильм'
+      if (!result.streams.length) {
+        result.error = found.partial && found.partial.length
+          ? 'Точного совпадения нет. Возможные варианты показаны отдельно — их можно выбрать вручную.'
+          : (found.items.length
+            ? 'Совпадение не подтверждено по названию и году'
+            : 'Ни один провайдер не нашёл этот фильм')
       }
 
-      toCache(key, result)
       store.setAttempts(attempts)
 
       return result
@@ -2560,7 +4044,7 @@ function resolveItem(item, options) {
 }
 
 function health() {
-  var providers = active().concat([lampac])
+  var providers = active().concat([lampac, vk, rutube])
 
   var tasks = []
 
@@ -2602,7 +4086,11 @@ function health() {
 }
 
 function clearCache() {
-  cache = {}
+  cache.clear()
+}
+
+function invalidateSearch() {
+  cache.invalidate('search')
 }
 
 function catalogList() {
@@ -2617,6 +4105,18 @@ function refreshCatalog(options) {
   return catalog.refresh(options || {})
 }
 
+function archiveList() {
+  return archive.list()
+}
+
+function archiveState() {
+  return archive.state()
+}
+
+function vkGroups() {
+  return vk.groups()
+}
+
 module.exports = {
   all: all,
   active: active,
@@ -2625,15 +4125,26 @@ module.exports = {
   init: init,
   searchAll: searchAll,
   streamsForItem: streamsForItem,
+  structureOf: structureOf,
   resolveCard: resolveCard,
   resolveItem: resolveItem,
   health: health,
   clearCache: clearCache,
+  invalidateSearch: invalidateSearch,
   catalogList: catalogList,
   catalogState: catalogState,
   refreshCatalog: refreshCatalog,
+  archiveList: archiveList,
+  archiveState: archiveState,
+  vkGroups: vkGroups,
+  rutubeList: function () { return rutube.list() },
+  rutubeState: function () { return rutube.catalogState() },
+  cacheStats: cache.stats,
   direct: direct,
   catalog: catalog,
+  archive: archive,
+  vk: vk,
+  rutube: rutube,
   demo: demo,
   lampac: lampac,
   partner: partner
@@ -2767,6 +4278,48 @@ function isHttps(url) {
   return /^https:\/\//i.test(String(url || ''))
 }
 
+/**
+ * URL with credentials and every query/fragment parameter removed.
+ *
+ * Signed media links (and the CDN tokens inside them) are short-lived secrets.
+ * They belong in the cache, never in history, diagnostics or error text.
+ */
+function safeUrl(url) {
+  var text = String(url || '')
+
+  if (!text) return ''
+
+  try {
+    var match = text.match(/^([a-z][a-z0-9+.-]*:\/\/[^\/?#]+)([^?#]*)/i)
+
+    if (match) return (match[1] + match[2]).slice(0, 300)
+  }
+  catch (e) { /* ignore */ }
+
+  return text.split('#')[0].split('?')[0].slice(0, 300)
+}
+
+// Only mask things that actually look like a secret assignment, so ordinary
+// words ("key", "hash") in a message are not mangled.
+var SECRET_PARAM = /(^|[\s?&;,("'])((?:access_token|token|sig|signature|expires|expire|hdnts|policy|jwt|auth|session)=)([^&\s"'<>]*)/gi
+var BEARER = /(^|[\s("'])(bearer\s+)([^\s"'<>]+)/gi
+
+/**
+ * Remove URLs, query strings and token values from free-form text before it
+ * reaches history, diagnostics or a user-visible error.
+ */
+function redact(value) {
+  var text = String(value === null || typeof value === 'undefined' ? '' : value)
+
+  if (!text) return ''
+
+  return text
+    .replace(/https?:\/\/[^\s"'<>]+/gi, function (url) { return safeUrl(url) })
+    .replace(SECRET_PARAM, function (whole, lead, name) { return lead + name + '***' })
+    .replace(BEARER, function (whole, lead, word) { return lead + word + '***' })
+    .slice(0, 600)
+}
+
 function extensionOf(url) {
   var clean = String(url || '').split('?')[0].split('#')[0]
   var match = clean.match(/\.([a-z0-9]+)$/i)
@@ -2870,6 +4423,8 @@ module.exports = {
   normalizeTitle: normalizeTitle,
   hostOf: hostOf,
   isHttps: isHttps,
+  safeUrl: safeUrl,
+  redact: redact,
   extensionOf: extensionOf,
   qualityRank: qualityRank,
   qualityLabel: qualityLabel,
@@ -3364,6 +4919,9 @@ function previousScore(stream, context) {
   if (!context) return 0
 
   if (context.lastStreamId && stream.id && stream.id === context.lastStreamId) return 1
+
+  // Older history (1.1.0) knew the played URL; new history deliberately does
+  // not store temporary links, so this branch is only a compatibility match.
   if (context.lastUrl && stream.url && stream.url === context.lastUrl) return 1
 
   return 0
@@ -3447,30 +5005,1125 @@ module.exports = {
 }
     });
 
-    __define("src/online/player", function (module, exports, require) {
+    __define("src/online/core/quality", function (module, exports, require) {
 /**
- * TVSMART Online - playback.
+ * TVSMART Online - quality preferences.
  *
- * Playback is delegated to Lampa's own player (Lampa.Player.play), so the user
- * keeps the familiar controls, subtitles and quality panel. This module only:
- *  - builds the play payload (url, quality map, resume position, card);
- *  - measures time to first frame (honest diagnostics);
- *  - stores continue-watching progress in its own storage;
- *  - updates per-stream success statistics used by ranking.
+ * Turns a user preference into a numeric target and a hard ceiling. The
+ * preference names match the settings UI exactly, so this module is the single
+ * place that understands what they mean.
+ *
+ *   best / auto     no ceiling
+ *   1080p           up to 1080p
+ *   720p            up to 720p
+ *   480p            up to 480p
+ *   saver           up to 720p, and lower once on metered devices
+ *
+ * "not above 1080p" is a ceiling, not an equality: when only 720p exists, 720p
+ * is the right answer, not "no source".
+ */
+'use strict'
+
+var util = require("src/online/core/util")
+
+var PREFERENCES = {
+  best: { max: 0, target: 0 },
+  auto: { max: 0, target: 0 },
+  '1080p': { max: 1080, target: 1080 },
+  '720p': { max: 720, target: 720 },
+  '480p': { max: 480, target: 480 },
+  saver: { max: 720, target: 480 }
+}
+
+function resolve(preference) {
+  var key = String(preference || 'best').toLowerCase().trim()
+
+  if (!PREFERENCES[key]) key = 'best'
+
+  return {
+    key: key,
+    max: PREFERENCES[key].max,
+    target: PREFERENCES[key].target
+  }
+}
+
+/**
+ * Filter streams by the hard ceiling. Streams with no known height pass: they
+ * are not evidence of a too-high quality.
+ */
+function allowed(streams, preference) {
+  var pref = resolve(preference)
+  var list = []
+
+  if (!pref.max) return (streams || []).slice()
+
+  for (var i = 0; i < (streams || []).length; i++) {
+    var height = util.qualityRank(streams[i] && streams[i].quality)
+
+    if (!height || height <= pref.max) list.push(streams[i])
+  }
+
+  return list
+}
+
+function heightOf(stream) {
+  return util.qualityRank(stream && stream.quality)
+}
+
+/**
+ * Choose the stream that best matches the preference.
+ *
+ * Rules:
+ *  - never above the ceiling;
+ *  - prefer the closest height to the target;
+ *  - on a tie prefer the higher bitrate;
+ *  - if every stream is above the ceiling, return null: the user asked not to
+ *    exceed it, and silently downscaling is different from being told.
+ *
+ * @returns {object|null}
+ */
+function pick(streams, preference) {
+  var pref = resolve(preference)
+  var usable = []
+
+  for (var i = 0; i < (streams || []).length; i++) {
+    var stream = streams[i]
+    var height = heightOf(stream)
+
+    if (pref.max && height && height > pref.max) continue
+
+    usable.push({ stream: stream, height: height })
+  }
+
+  if (!usable.length) return null
+
+  var target = pref.target
+
+  usable.sort(function (a, b) {
+    if (target) {
+      var da = Math.abs((a.height || 0) - target)
+      var db = Math.abs((b.height || 0) - target)
+
+      if (da !== db) return da - db
+    }
+
+    if ((b.height || 0) !== (a.height || 0)) return (b.height || 0) - (a.height || 0)
+
+    return (Number(b.stream.bandwidth) || 0) - (Number(a.stream.bandwidth) || 0)
+  })
+
+  return usable[0].stream
+}
+
+/**
+ * Human label for a preference, used in the menu.
+ */
+function label(preference) {
+  var pref = resolve(preference)
+
+  if (pref.key === 'best' || pref.key === 'auto') return 'Максимальное качество'
+  if (pref.key === 'saver') return 'Экономия трафика (до 720p, цель 480p)'
+
+  return 'Не выше ' + pref.key
+}
+
+module.exports = {
+  PREFERENCES: PREFERENCES,
+  resolve: resolve,
+  allowed: allowed,
+  pick: pick,
+  label: label,
+  heightOf: heightOf
+}
+    });
+
+    __define("src/online/core/matcher", function (module, exports, require) {
+/**
+ * TVSMART Online - film matching.
+ *
+ * A provider must never "guess" a film from a substring of its title. This
+ * module implements the priority rules from the product spec:
+ *
+ *   IMDb ID                         100
+ *   TMDB ID (source checked)        100
+ *   Kinopoisk ID                    100
+ *   original title + year            95
+ *   russian title + year             90
+ *   alternative title + year          85
+ *   partial title match              manual choice only
+ *
+ * Conflicting identifiers are a hard stop: if both sides have an IMDb ID and
+ * they differ, the item is not the same film even when titles look identical.
+ *
+ * Everything is ES5 so the bundle runs on old TV browsers.
+ */
+'use strict'
+
+var util = require("src/online/core/util")
+
+var SCORES = {
+  imdb: 100,
+  tmdb: 100,
+  kinopoisk: 100,
+  original_year: 95,
+  title_year: 90,
+  alt_year: 85,
+  partial_max: 55,
+  no_year_penalty: 12,
+  year_off_by_one_penalty: 10
+}
+
+var CONFIDENT = 85
+
+function clean(value) {
+  return String(value === null || typeof value === 'undefined' ? '' : value)
+    .replace(/^\s+|\s+$/g, '')
+}
+
+function normalizeId(value, prefix) {
+  var text = clean(value).toLowerCase().replace(/\s+/g, '')
+
+  if (!text) return ''
+
+  if (prefix === 'imdb') {
+    // IMDb ids are `tt` + 7-8 digits. Leading zeros are significant
+    // (tt0063442 is not tt063442), so they are never stripped.
+    text = text.replace(/^tt/, '')
+
+    return /^[0-9]+$/.test(text) ? text : text.replace(/^[a-z]+/, '')
+  }
+
+  if (prefix === 'tmdb' || prefix === 'kinopoisk') text = text.replace(/^[a-z]+/, '')
+
+  return /^[0-9]+$/.test(text) ? String(parseInt(text, 10)) : text
+}
+
+function normalizeYear(value) {
+  var text = clean(value)
+  var match = text.match(/(1[89][0-9]{2}|20[0-9]{2}|21[0-9]{2})/)
+
+  return match ? match[1] : ''
+}
+
+function normTitle(value) {
+  return util.normalizeTitle(value)
+}
+
+function tokens(value) {
+  var text = normTitle(value)
+
+  return text ? text.split(' ') : []
+}
+
+/**
+ * Does `needle` equal `haystack` or appear in it as a whole phrase of words?
+ * Both strings are already normalized.
+ */
+function phraseIn(needle, haystack) {
+  if (!needle || !haystack) return false
+  if (needle === haystack) return true
+
+  return (' ' + haystack + ' ').indexOf(' ' + needle + ' ') > -1
+}
+
+/**
+ * Collect every title a catalog/provider item declares.
+ * @returns {Array} [{text, kind}] where kind is original|title|alt
+ */
+function titlesOf(item) {
+  var list = []
+  var seen = {}
+
+  function add(value, kind) {
+    var text = clean(value)
+
+    if (!text) return
+
+    var key = normTitle(text)
+
+    if (!key || seen[key]) return
+
+    seen[key] = true
+    list.push({ text: text, kind: kind })
+  }
+
+  if (!item) return list
+
+  add(item.original_title || item.original_name, 'original')
+  add(item.title || item.name, 'title')
+
+  var aliases = item.alternative_titles || item.alt_titles || item.aliases || []
+
+  for (var i = 0; i < aliases.length; i++) {
+    if (util.isArray(aliases[i])) add(aliases[i][1] || aliases[i][0], 'alt')
+    else add(aliases[i], 'alt')
+  }
+
+  return list
+}
+
+function yearOf(item) {
+  return normalizeYear(item && (item.year || item.release_date || item.first_air_date || item.released))
+}
+
+function idConflict(query, item) {
+  var pairs = [
+    ['imdb', 'imdb_id'],
+    ['tmdb', 'tmdb_id'],
+    ['kinopoisk', 'kinopoisk_id']
+  ]
+  var missing = null
+
+  for (var i = 0; i < pairs.length; i++) {
+    var kind = pairs[i][0]
+    var field = pairs[i][1]
+    var left = normalizeId(query && query[field], kind)
+    var right = normalizeId(item && item[field], kind)
+
+    // Both sides declare the same identifier type with different values:
+    // this is a different film, whatever the titles say.
+    if (left && right && left !== right) {
+      return { kind: kind, query: left, item: right }
+    }
+
+    // Only the query has an identifier. That is normal for catalogs that do
+    // not publish IDs; it just means the match cannot be proven by ID.
+    if (left && !right && !missing) missing = { kind: kind, query: left, item: '', partial: true }
+  }
+
+  return missing
+}
+
+/**
+ * Match one query against one item.
+ *
+ * @param {object} query {title, original_title, year, imdb_id, tmdb_id, kinopoisk_id}
+ * @param {object} item  normalized provider item
+ * @returns {object} {score, method, confident, conflict, partial, reasons}
+ */
+function match(query, item) {
+  query = query || {}
+  item = item || {}
+
+  var reasons = []
+  var conflict = idConflict(query, item)
+  var score = 0
+  var method = 'none'
+
+  if (conflict && !conflict.partial) {
+    return {
+      score: 0,
+      method: 'id-conflict',
+      confident: false,
+      conflict: true,
+      partial: false,
+      reasons: ['конфликт ' + conflict.kind + ': запрос ' + conflict.query + ', источник ' + conflict.item]
+    }
+  }
+
+  if (conflict && conflict.partial) {
+    reasons.push('идентификатор ' + conflict.kind + ' есть только у запроса')
+    score -= 25
+  }
+
+  // Identifier routes first: an exact identifier is decisive.
+  var ids = [
+    ['imdb', 'imdb_id', 'IMDb'],
+    ['tmdb', 'tmdb_id', 'TMDB'],
+    ['kinopoisk', 'kinopoisk_id', 'Кинопоиск']
+  ]
+
+  for (var i = 0; i < ids.length; i++) {
+    var kind = ids[i][0]
+    var field = ids[i][1]
+    var left = normalizeId(query[field], kind)
+    var right = normalizeId(item[field], kind)
+
+    if (left && right && left === right) {
+      return {
+        score: SCORES[kind],
+        method: kind,
+        confident: true,
+        conflict: false,
+        partial: false,
+        reasons: [ids[i][2] + ' совпадает: ' + left]
+      }
+    }
+  }
+
+  var queryYear = normalizeYear(query.year)
+  var itemYear = yearOf(item)
+  var names = titlesOf(item)
+  var wanted = []
+
+  if (query.original_title) wanted.push({ text: query.original_title, kind: 'original' })
+  if (query.title) wanted.push({ text: query.title, kind: 'title' })
+  if (query.name) wanted.push({ text: query.name, kind: 'title' })
+  if (query.alt_title) wanted.push({ text: query.alt_title, kind: 'alt' })
+
+  var yearOk = !!(queryYear && itemYear && queryYear === itemYear)
+  var yearOffByOne = !!(queryYear && itemYear && Math.abs(parseInt(queryYear, 10) - parseInt(itemYear, 10)) === 1)
+  var yearConflict = !!(queryYear && itemYear && !yearOk && !yearOffByOne)
+
+  function baseFor(kind) {
+    if (kind === 'original') return SCORES.original_year
+    if (kind === 'alt') return SCORES.alt_year
+
+    return SCORES.title_year
+  }
+
+  // The score depends on both sides: a match against an alternative title is
+  // worth less than a match against the film's primary title, whichever side
+  // supplied the alias.
+  function scoreFor(queryKind, itemKind) {
+    return Math.min(baseFor(queryKind), baseFor(itemKind))
+  }
+
+  var best = null
+
+  for (var w = 0; w < wanted.length; w++) {
+    var needle = normTitle(wanted[w].text)
+
+    if (!needle) continue
+
+    for (var n = 0; n < names.length; n++) {
+      var haystack = normTitle(names[n].text)
+
+      if (!haystack) continue
+
+      var base = scoreFor(wanted[w].kind, names[n].kind)
+      var exact = needle === haystack
+      var contained = !exact && phraseIn(needle, haystack)
+      var reverse = !exact && !contained && phraseIn(haystack, needle)
+
+      if (!exact && !contained && !reverse) continue
+
+      var candidate = exact ? base : Math.min(base, SCORES.partial_max)
+      var partial = !exact || contained || reverse
+
+      // Prefer a higher base score; on equal scores prefer an exact match.
+      if (!best || candidate > best.score || (candidate === best.score && !partial && best.partial)) {
+        best = {
+          score: candidate,
+          method: partial ? 'partial' : (wanted[w].kind === 'original' || names[n].kind === 'original' ? 'original_year' : (wanted[w].kind === 'alt' || names[n].kind === 'alt' ? 'alt_year' : 'title_year')),
+          partial: partial,
+          title: names[n].text
+        }
+      }
+    }
+  }
+
+  if (!best) {
+    return {
+      score: 0,
+      method: 'none',
+      confident: false,
+      conflict: yearConflict,
+      partial: false,
+      reasons: ['название не совпало']
+    }
+  }
+
+  score = best.score
+  method = best.method
+
+  if (best.partial) {
+    reasons.push('частичное совпадение названия "' + best.title + '" — только ручной выбор')
+  }
+  else {
+    reasons.push('название совпало: "' + best.title + '"')
+  }
+
+  if (queryYear && itemYear) {
+    if (yearOk) reasons.push('год совпал: ' + queryYear)
+    else if (yearOffByOne) {
+      score -= SCORES.year_off_by_one_penalty
+      reasons.push('год отличается на 1: ' + queryYear + ' / ' + itemYear)
+    }
+    else {
+      score = Math.min(score, SCORES.partial_max)
+      method = 'year-conflict'
+      reasons.push('год не совпал: ' + queryYear + ' / ' + itemYear)
+    }
+  }
+  else {
+    score -= SCORES.no_year_penalty
+    reasons.push('год не указан с одной из сторон — совпадение не подтверждено')
+  }
+
+  if (yearConflict && method !== 'year-conflict') {
+    score = Math.min(score, SCORES.partial_max)
+    method = 'year-conflict'
+  }
+
+  var confident = score >= CONFIDENT && !best.partial && !yearConflict
+  var conflicting = yearConflict || (conflict && !conflict.partial)
+
+  return {
+    score: Math.max(0, Math.min(100, score)),
+    method: method,
+    confident: confident,
+    conflict: !!conflicting,
+    partial: best.partial || yearConflict,
+    reasons: reasons
+  }
+}/**
+ * Match a query against a list of items, best first.
+ * Items that conflict by identifier are dropped entirely.
+ */
+function matchAll(query, items) {
+  var list = []
+  var source = items || []
+
+  for (var i = 0; i < source.length; i++) {
+    var item = source[i]
+    var result = match(query, item)
+
+    if (result.method === 'id-conflict') continue
+
+    list.push({ item: item, match: result })
+  }
+
+  list.sort(function (a, b) {
+    if (b.match.score !== a.match.score) return b.match.score - a.match.score
+
+    var ya = parseInt(yearOf(a.item), 10) || 0
+    var yb = parseInt(yearOf(b.item), 10) || 0
+
+    return yb - ya
+  })
+
+  return list
+}
+
+/**
+ * Best confident match or null. Never returns a partial match here: partial
+ * matches are offered to the user instead of being auto-played.
+ */
+function best(query, items) {
+  var list = matchAll(query, items)
+
+  if (!list.length) return null
+  if (!list[0].match.confident) return null
+
+  return list[0]
+}
+
+function isConfident(result) {
+  return !!(result && result.confident === true)
+}
+
+module.exports = {
+  SCORES: SCORES,
+  CONFIDENT: CONFIDENT,
+  match: match,
+  matchAll: matchAll,
+  best: best,
+  isConfident: isConfident,
+  titlesOf: titlesOf,
+  normalizeYear: normalizeYear,
+  normalizeId: normalizeId,
+  yearOf: yearOf
+}
+    });
+
+    __define("src/online/core/cache", function (module, exports, require) {
+/**
+ * TVSMART Online - caches.
+ *
+ * The old code had two independent caches (providers/index.js and ui.js
+ * `resolved`), which meant a "refresh" button could still return the old list
+ * and a temporary stream URL could be reused after it expired.
+ *
+ * There are now three named caches with different lifetimes and different
+ * invalidation rules:
+ *
+ *   metadata  - catalog item data (title, year, license). Long TTL, safe.
+ *   search    - provider search results for a card. Medium TTL, dropped by
+ *               "обновить поиск" (force = true).
+ *   streams   - resolved playable URLs. Short TTL, honours per-entry
+ *               `expiresAt` so a signed URL is never replayed after expiry.
+ *
+ * All values are copied on read so callers cannot mutate a cached object and
+ * silently break the next reader.
+ */
+'use strict'
+
+var util = require("src/online/core/util")
+
+var LIMITS = {
+  metadata: 160,
+  sources: 120,
+  search: 60,
+  streams: 80,
+  health: 60
+}
+
+var DEFAULTS = {
+  metadata: 7 * 24 * 60 * 60 * 1000,   // catalog metadata
+  sources: 6 * 60 * 60 * 1000,         // provider source list
+  search: 30 * 60 * 1000,              // a card search with results
+  streams: 10 * 60 * 1000,             // resolved playable URL
+  health: 2 * 60 * 1000                // provider health probe
+}
+
+var stores = {
+  metadata: {},
+  sources: {},
+  search: {},
+  streams: {},
+  health: {}
+}
+
+var generations = {
+  metadata: 0,
+  sources: 0,
+  search: 0,
+  streams: 0,
+  health: 0
+}
+
+var counters = {
+  metadata: 0,
+  sources: 0,
+  search: 0,
+  streams: 0,
+  health: 0
+}
+
+// Cache schema version. Bumping it discards entries written by an older shape,
+// so a plugin update never reads a stale object with a different structure.
+var SCHEMA = 2
+
+function kindOf(kind) {
+  return stores[kind] ? kind : 'search'
+}
+
+function now() {
+  return Date.now()
+}
+
+function keysOf(bucket) {
+  var keys = []
+
+  for (var key in bucket) {
+    if (Object.prototype.hasOwnProperty.call(bucket, key)) keys.push(key)
+  }
+
+  return keys
+}
+
+function trim(kind) {
+  var bucket = stores[kind]
+  var keys = keysOf(bucket)
+  var limit = LIMITS[kind] || 40
+
+  if (keys.length <= limit) return
+
+  // Drop the oldest entries first.
+  keys.sort(function (a, b) {
+    return (bucket[a].at || 0) - (bucket[b].at || 0)
+  })
+
+  while (keys.length > limit) delete bucket[keys.shift()]
+}
+
+function get(kind, key) {
+  kind = kindOf(kind)
+
+  var bucket = stores[kind]
+  var entry = bucket[key]
+
+  if (!entry) return null
+
+  var nowMs = now()
+
+  if (entry.generation !== generations[kind]) {
+    delete bucket[key]
+    return null
+  }
+
+  if (entry.schema !== SCHEMA) {
+    delete bucket[key]
+    return null
+  }
+
+  if (entry.expires < nowMs) {
+    delete bucket[key]
+    return null
+  }
+
+  // Temporary stream URLs carry their own expiry (expiresAt, epoch ms).
+  if (entry.expiresAt && entry.expiresAt <= nowMs) {
+    delete bucket[key]
+    return null
+  }
+
+  return {
+    value: util.clone(entry.value),
+    at: entry.at,
+    ttl: entry.expires - entry.at,
+    expires: entry.expires,
+    expiresAt: entry.expiresAt || 0,
+    hit: true
+  }
+}
+
+/**
+ * Put a value into a cache.
+ * @param {string} kind metadata|search|streams
+ * @param {string} key
+ * @param {*} value
+ * @param {object} options {ttl, expiresAt}
+ */
+function set(kind, key, value, options) {
+  kind = kindOf(kind)
+  options = options || {}
+
+  if (!key) return null
+
+  var nowMs = now()
+  var ttl = Number(options.ttl)
+  var expiresAt = Number(options.expiresAt) || 0
+
+  if (!ttl || ttl <= 0) ttl = DEFAULTS[kind]
+  if (expiresAt && expiresAt - nowMs < ttl) ttl = Math.max(500, expiresAt - nowMs)
+
+  stores[kind][key] = {
+    value: util.clone(value),
+    at: nowMs,
+    expires: nowMs + Math.max(500, Math.min(ttl, 7 * 24 * 60 * 60 * 1000)),
+    expiresAt: expiresAt,
+    generation: generations[kind],
+    schema: SCHEMA
+  }
+
+  counters[kind]++
+  trim(kind)
+
+  return true
+}
+
+/**
+ * Invalidate one cache: bump the generation so every previously returned
+ * entry is ignored even before it expires. This is what makes "обновить поиск"
+ * genuinely bypass the old result instead of returning it from a second cache.
+ */
+function invalidate(kind) {
+  if (kind) {
+    kind = kindOf(kind)
+    generations[kind]++
+    stores[kind] = {}
+    return true
+  }
+
+  for (var name in stores) {
+    if (Object.prototype.hasOwnProperty.call(stores, name)) invalidate(name)
+  }
+
+  return true
+}
+
+function clear() {
+  for (var name in stores) {
+    if (!Object.prototype.hasOwnProperty.call(stores, name)) continue
+
+    stores[name] = {}
+    generations[name]++
+  }
+
+  return true
+}
+
+function stats() {
+  var counts = {}
+  var total = 0
+
+  for (var name in stores) {
+    if (!Object.prototype.hasOwnProperty.call(stores, name)) continue
+
+    counts[name] = keysOf(stores[name]).length
+    total += counts[name]
+  }
+
+  counts.total = total
+  counts.generations = util.clone(generations)
+  counts.writes = util.clone(counters)
+
+  return counts
+}
+
+module.exports = {
+  SCHEMA: SCHEMA,
+  LIMITS: LIMITS,
+  DEFAULTS: DEFAULTS,
+  get: get,
+  set: set,
+  invalidate: invalidate,
+  clear: clear,
+  stats: stats
+}
+    });
+
+    __define("src/online/core/clarification", function (module, exports, require) {
+/**
+ * TVSMART Online - manual clarification (Этап 8).
+ *
+ * When a card cannot be matched confidently, the user picks the right entry by
+ * hand. That choice must:
+ *
+ *   - be remembered per card (source + id + year + type + provider), never per
+ *     bare title - "Дюна" is 1984, 2021 and two different films;
+ *   - survive a plugin restart;
+ *   - be forgotten when the remembered record disappears from the provider, so
+ *     the user is asked again instead of being sent to a dead stream;
+ *   - be resettable in one action.
  */
 'use strict'
 
 var util = require("src/online/core/util")
 var store = require("src/online/core/store")
-var manifest = require("src/online/core/manifest")
+
+var SETTINGS = {
+  prefix: 'tvsmart_online_clarify_'
+}
+
+var MEMORY_KEY = 'clarifications'
+
+/**
+ * Card coordinates that identify a clarification. A provider is part of the
+ * key: the same film may be clarified differently for different providers.
+ *
+ * @param {object} card Lampa card
+ * @param {string} providerId provider the choice belongs to
+ * @returns {string}
+ */
+function keyOf(card, providerId) {
+  card = card || {}
+
+  var source = card.source || (card.info && card.info.source) || 'tmdb'
+  var id = card.id || card.card_id || card.tmdb_id || card.kinopoisk_id || ''
+  var year = String(card.year || card.release_date || card.first_air_date || '').slice(0, 4)
+  var type = card.type || (card.name && card.original_name ? 'tv' : 'movie')
+
+  return [
+    util.normalizeTitle(source),
+    String(id || ''),
+    year || '0',
+    type || 'movie',
+    providerId || 'any'
+  ].join('|')
+}
+
+function all() {
+  var value = store.rawGet(MEMORY_KEY, {})
+
+  return util.isObject(value) ? value : {}
+}
+
+function save(entries) {
+  store.rawSet(MEMORY_KEY, entries || {})
+}
+
+/**
+ * Remember a manual choice.
+ *
+ * @param {object} card
+ * @param {object} item the provider item the user picked
+ * @returns {object} the stored entry
+ */
+function remember(card, item) {
+  item = item || {}
+
+  var key = keyOf(card, item.provider)
+
+  var entry = {
+    key: key,
+    provider: item.provider || '',
+    providerName: item.providerName || item.provider || '',
+    itemId: item.id || item.itemId || '',
+    externalVideoId: item.externalVideoId || item.external_video_id || '',
+    title: item.title || '',
+    originalTitle: item.original_title || item.original_name || '',
+    year: Number(item.year || item.release_year) || 0,
+    type: item.type || 'movie',
+    editionId: item.editionId || 'original',
+    savedAt: new Date().toISOString()
+  }
+
+  var entries = all()
+
+  entries[key] = entry
+
+  save(entries)
+  store.diagPush('clarify', 'запомнено: ' + entry.title + ' (' + (entry.year || 'год неизвестен') + ') для ' + entry.provider)
+
+  return entry
+}
+
+/**
+ * Read the remembered choice for a card.
+ *
+ * @param {object} card
+ * @param {string} providerId
+ * @returns {object|null}
+ */
+function get(card, providerId) {
+  var entries = all()
+
+  return util.isObject(entries[keyOf(card, providerId)]) ? entries[keyOf(card, providerId)] : null
+}
+
+/**
+ * Forget one clarification (card + provider).
+ */
+function forget(card, providerId) {
+  var entries = all()
+  var key = keyOf(card, providerId)
+
+  if (!entries[key]) return false
+
+  delete entries[key]
+
+  save(entries)
+  store.diagPush('clarify', 'уточнение сброшено: ' + key)
+
+  return true
+}
+
+function clear() {
+  save({})
+  store.diagPush('clarify', 'все уточнения сброшены')
+}
+
+/**
+ * Is the remembered record still offered by the provider?
+ *
+ * A clarification that points at a removed video must not silently play a
+ * different film or a dead embed. The caller passes the freshly loaded catalog
+ * of that provider; the entry is dropped when the id is gone.
+ *
+ * @param {object} entry remembered clarification
+ * @param {Array} items current provider items (objects with id/externalVideoId)
+ * @returns {{valid:boolean, reason:string}}
+ */
+function check(entry, items) {
+  if (!entry) return { valid: false, reason: 'Уточнение не задано' }
+
+  if (!util.isArray(items) || !items.length) {
+    return { valid: false, reason: 'Каталог провайдера пуст или недоступен' }
+  }
+
+  var wantedId = String(entry.itemId || '')
+  var wantedVideo = String(entry.externalVideoId || '')
+
+  for (var i = 0; i < items.length; i++) {
+    var item = items[i] || {}
+
+    if (wantedId && String(item.id || '') === wantedId) return { valid: true, reason: '' }
+
+    if (wantedVideo && String(item.externalVideoId || item.external_video_id || '') === wantedVideo) {
+      return { valid: true, reason: '' }
+    }
+  }
+
+  return { valid: false, reason: 'Ранее выбранная запись больше не доступна у провайдера' }
+}
+
+/**
+ * Drop every clarification that is no longer present in the catalog.
+ * Called after a catalog refresh so a stale choice is not retried forever.
+ *
+ * @param {object} catalogByProvider {providerId: [items]}
+ * @returns {Array} removed keys
+ */
+function prune(catalogByProvider) {
+  catalogByProvider = catalogByProvider || {}
+
+  var entries = all()
+  var removed = []
+
+  for (var key in entries) {
+    if (!Object.prototype.hasOwnProperty.call(entries, key)) continue
+
+    var entry = entries[key]
+    var items = catalogByProvider[entry.provider]
+
+    if (!util.isArray(items)) continue
+
+    if (!check(entry, items).valid) {
+      delete entries[key]
+      removed.push(key)
+    }
+  }
+
+  if (removed.length) save(entries)
+
+  return removed
+}
+
+module.exports = {
+  SETTINGS: SETTINGS,
+  keyOf: keyOf,
+  remember: remember,
+  get: get,
+  forget: forget,
+  clear: clear,
+  check: check,
+  prune: prune,
+  all: all
+}
+    });
+
+    __define("src/online/core/lampa-input", function (module, exports, require) {
+/**
+ * TVSMART - Lampa input adapter.
+ *
+ * Lampa changed its keyboard API between versions:
+ *
+ *   old / some builds:  Lampa.Input({onSearch: fn})
+ *   verified current:   Lampa.Input.edit({value: '...'}, function (value) {})
+ *
+ * The verified commit a252b3c384ecd33c8bd8424e4cc79e84bff3fb7c exports
+ * `Lampa.Input.edit` (src/interaction/settings/input.js, `export default
+ * { edit }`) - `Lampa.Input` itself is not callable there.
+ *
+ * This adapter detects both shapes and reports clearly when neither exists,
+ * so the UI never dies with "is not a function".
+ */
+'use strict'
+
+function isFunction(value) {
+  return typeof value === 'function'
+}
+
+function inputObject() {
+  try {
+    if (typeof window !== 'undefined' && window.Lampa) return window.Lampa.Input || null
+  }
+  catch (e) { /* ignore */ }
+
+  return null
+}
+
+/**
+ * @returns {string} 'callable' | 'edit' | 'none'
+ */
+function variant() {
+  var input = inputObject()
+
+  if (isFunction(input)) return 'callable'
+  if (input && isFunction(input.edit)) return 'edit'
+
+  return 'none'
+}
+
+function supported() {
+  return variant() !== 'none'
+}
+
+/**
+ * Open Lampa's keyboard and route the confirmed value to the callback.
+ *
+ * @param {object} options {value, title, onSearch, onBack, onCancel}
+ * @returns {boolean} true when the keyboard was opened
+ */
+function open(options) {
+  options = options || {}
+
+  var value = options.value === null || typeof options.value === 'undefined' ? '' : String(options.value)
+  var kind = variant()
+  var finished = false
+
+  function done(text) {
+    if (finished) return
+
+    finished = true
+
+    if (options.onSearch) options.onSearch(String(text === null || typeof text === 'undefined' ? '' : text))
+  }
+
+  if (kind === 'none') return false
+
+  try {
+    if (kind === 'callable') {
+      // Old API: Lampa.Input(options)
+      window.Lampa.Input({
+        input: value,
+        value: value,
+        title: options.title || '',
+        onSearch: done,
+        onBack: function () {
+          if (options.onBack) options.onBack()
+        },
+        onCancel: function () {
+          if (options.onCancel) options.onCancel()
+          else if (options.onBack) options.onBack()
+        }
+      })
+
+      return true
+    }
+
+    // Verified current API: Lampa.Input.edit(params, callback)
+    var result = window.Lampa.Input.edit({
+      title: options.title || '',
+      value: value,
+      keyboard: options.keyboard
+    }, function (text) {
+      done(text)
+    })
+
+    // edit() may return a promise in future versions; account for rejection.
+    if (result && isFunction(result.catch)) {
+      result.catch(function () {
+        if (options.onBack) options.onBack()
+      })
+    }
+
+    return true
+  }
+  catch (e) {
+    return false
+  }
+}
+
+module.exports = {
+  variant: variant,
+  supported: supported,
+  open: open
+}
+    });
+
+    __define("src/online/player", function (module, exports, require) {
+/**
+ * TVSMART Online - playback session and history.
+ *
+ * Playback itself is dispatcher-driven (see playback/native.js): a stream may
+ * be a native MP4/HLS, an official embed or an external page. This module owns
+ * what is common to all of them:
+ *
+ *  - the single `open()` entry point used by the whole UI;
+ *  - a generation guard so a late provider response cannot open a player after
+ *    the user already left the card (Ошибка 6);
+ *  - time-to-first-frame measurement and per-stream statistics;
+ *  - continue-watching progress in our own storage (plus Lampa's timeline).
+ */
+'use strict'
+
+var util = require("src/online/core/util")
+var store = require("src/online/core/store")
+var capabilities = require("src/online/core/capabilities")
+var fallback = require("src/online/core/fallback")
+var runner = require("src/online/playback/native")
 
 var hooked = false
 var session = null
 var lastError = ''
+var generation = 0
 
 function playerReady() {
-  return !!(typeof window !== 'undefined' && window.Lampa && window.Lampa.Player &&
-    util.isFunction(window.Lampa.Player.play))
+  return runner.playerReady()
 }
 
 function video() {
@@ -3493,6 +6146,56 @@ function notify(message, style) {
   catch (e) { /* ignore */ }
 }
 
+/**
+ * Generation guard used by the UI: every card interaction takes a token, and
+ * a response that comes back after the user pressed Back is discarded.
+ */
+function nextGeneration() {
+  generation++
+
+  return generation
+}
+
+function isCurrent(token) {
+  return !token || token === generation
+}
+
+/**
+ * Invalidate every in-flight card interaction.
+ *
+ * Emits `onCancel` so a search pipeline can stop issuing provider requests
+ * instead of finishing a search nobody will see (Этап 9, Этап 10 Ошибка 5.10).
+ *
+ * @param {function} listener optional extra callback
+ */
+function cancelAll(listener) {
+  generation++
+
+  if (util.isFunction(listener)) {
+    try { listener(generation) }
+    catch (e) { /* ignore */ }
+  }
+
+  if (util.isFunction(cancelListener)) {
+    try { cancelListener(generation) }
+    catch (e) { /* ignore */ }
+  }
+
+  return generation
+}
+
+var cancelListener = null
+
+/**
+ * Register the single cancellation listener used by the search UI.
+ * @param {function} listener receives the new generation number
+ */
+function onCancel(listener) {
+  cancelListener = util.isFunction(listener) ? listener : null
+
+  return cancelListener
+}
+
 function saveHistory(final) {
   if (!session) return
 
@@ -3509,10 +6212,14 @@ function saveHistory(final) {
     itemId: session.item.id,
     cardId: session.item.card && session.item.card.id ? session.item.card.id : '',
     title: session.item.title,
-    url: session.stream.url,
     streamId: session.stream.id,
+    externalVideoId: session.stream.externalVideoId,
+    editionId: session.stream.editionId,
+    season: session.stream.season,
+    episode: session.stream.episode,
     quality: session.stream.quality,
     voice: session.stream.voice,
+    voiceId: session.stream.voiceId,
     poster: session.item.poster,
     position: current,
     duration: duration
@@ -3530,7 +6237,7 @@ function finalize(reason) {
 
   var elapsed = Math.round(util.now() - current.startedAt)
 
-  if (!current.firstFrame) {
+  if (current.mode === 'native' && !current.firstFrame) {
     store.statsFailure(current.stream, elapsed)
     store.diagPush('error', 'воспроизведение не началось: ' + current.item.title + ' (' + reason + ')')
   }
@@ -3575,7 +6282,7 @@ function hook() {
             provider: session.item.provider,
             itemId: session.item.id,
             quality: session.stream.quality,
-            url: session.stream.url
+            host: util.hostOf(session.stream.url)
           })
 
           store.statsSuccess(session.stream, ms)
@@ -3628,20 +6335,16 @@ function hook() {
   }
 }
 
-function buildQuality(streams) {
-  return manifest.qualityMap(streams || [])
+function buildQuality(streams, chosen) {
+  return runner.buildQuality(streams, chosen)
 }
 
 function resumeOf(item) {
-  if (!store.saveProgressEnabled()) return null
+  return runner.resumeOf(item)
+}
 
-  var entry = store.historyGet(item.provider, item.id)
-
-  if (!entry) return null
-  if (!entry.position || entry.position < 10) return null
-  if (entry.duration && entry.position > entry.duration - 10) return null
-
-  return entry
+function nativePayload(item, stream, options) {
+  return runner.nativePayload(item, stream, options)
 }
 
 function resumeLabel(entry) {
@@ -3652,88 +6355,166 @@ function resumeLabel(entry) {
   return 'Продолжить с ' + util.hms(entry.position) + (left ? ' · осталось ~' + util.humanDuration(left) : '')
 }
 
-function play(item, stream, options) {
+/**
+ * The single entry point for playback from anywhere in the UI.
+ *
+ * @param {object} item
+ * @param {object} stream
+ * @param {object} options {streams, card, resume, token, force, onClose}
+ * @returns {Promise<{ok, mode, reason}>}
+ */
+function open(item, stream, options) {
   options = options || {}
 
   hook()
 
-  if (!playerReady()) {
-    notify('Плеер Lampa недоступен', 'error')
-    return false
+  if (!item || !stream) {
+    notify('Нет потока для воспроизведения', 'error')
+
+    return Promise.resolve({ ok: false, mode: '', reason: 'Нет потока' })
   }
 
-  if (!item || !stream || !stream.url) {
-    notify('Нет потока для воспроизведения', 'error')
-    return false
+  // A response that arrives after the user left the card is dropped here.
+  if (options.token && !isCurrent(options.token)) {
+    store.diagPush('playback', 'устаревший запрос проигнорирован: ' + (item.title || ''))
+
+    return Promise.resolve({ ok: false, mode: '', reason: 'Запрос отменён: пользователь вышел из карточки' })
   }
 
   finalize('new playback')
 
-  var entry = resumeOf(item)
-  var resume = options.resume === false ? 0 : (entry ? entry.position : 0)
-  var card = options.card || item.card || null
+  // Refuse honestly before opening a player that would fail: an unsupported
+  // codec is not something a retry or another source can fix in itself, and
+  // the user deserves the reason instead of a black screen.
+  var capability = capabilities.stream(stream)
 
-  if (options.resume !== false && resume === 0 && store.autoContinueEnabled() && entry) resume = entry.position
+  if (!capability.ok) {
+    store.diagPush('playback', 'поток отклонён: ' + capability.reason + ' · ' + (item.title || ''))
 
-  var data = {
-    url: stream.url,
-    title: item.title || 'TVSMART',
-    quality: buildQuality(options.streams || [stream])
+    return Promise.resolve({ ok: false, mode: '', reason: capability.reason, unsupported: true })
   }
 
-  if (!data.quality) delete data.quality
+  var resumeEntry = options.resume === false ? null : resumeOf(item)
+  var resume = resumeEntry ? resumeEntry.position : 0
+  var mode = ''
 
-  if (card && card.id) {
-    data.card = card
+  return runner.open(item, stream, {
+    streams: options.streams || [stream],
+    card: options.card || item.card || null,
+    resume: options.resume !== false,
+    force: options.force === true,
+    token: options.token,
+    onClose: options.onClose
+  }).then(function (result) {
+    mode = result.mode || ''
 
-    try {
-      if (window.Lampa.Timeline && window.Lampa.Timeline.link) {
-        data.timeline = window.Lampa.Timeline.link(card, item.season, item.episode) || {}
+    if (!result.ok) {
+      if (result.reason) notify(result.reason, 'error')
+
+      return result
+    }
+
+    var resolved = result.stream || stream
+
+    if (resume > 0) store.diagPush('play', item.title + ': продолжение с ' + util.hms(resume))
+
+    // Only native playback can be measured through Lampa's video element.
+    // The notification itself is already emitted by native.js, so it is not
+    // duplicated here.
+    if (mode === 'native_mp4' || mode === 'native_hls' || mode === 'native_dash') {
+      session = {
+        item: item,
+        stream: resolved,
+        card: options.card || item.card || null,
+        mode: 'native',
+        startedAt: util.now(),
+        gotFrame: false,
+        firstFrame: false,
+        current: 0,
+        duration: Number(item.runtime) || 0,
+        width: 0,
+        height: 0,
+        lastSave: 0
       }
     }
-    catch (e) { /* ignore */ }
+
+    return result
+  })
+}
+
+/**
+ * Playback with bounded fallback.
+ *
+ * Same contract as open(), plus:
+ *  - on a failure that is worth another source, the next stream of the same
+ *    film is tried automatically, up to MAX_ATTEMPTS;
+ *  - auth, blocked-embed and codec failures are never retried blindly;
+ *  - the user's own Back (token invalidated) always stops the chain.
+ *
+ * @param {object} item
+ * @param {Array} streams ranked streams, best first
+ * @param {object} options {card, resume, token, onClose, maxAttempts}
+ * @returns {Promise<{ok, mode, reason, attempts}>}
+ */
+function openWithFallback(item, streams, options) {
+  options = options || {}
+
+  var list = (streams || []).slice()
+  var maxAttempts = Math.max(1, Math.min(3, Number(options.maxAttempts) || 3))
+  var attempts = []
+  var index = 0
+
+  function step() {
+    if (options.token && !isCurrent(options.token)) {
+      return Promise.resolve({ ok: false, mode: '', reason: 'Запрос отменён: пользователь вышел из карточки', attempts: attempts, cancelled: true })
+    }
+
+    if (index >= list.length || index >= maxAttempts) {
+      return Promise.resolve({
+        ok: false,
+        mode: '',
+        reason: attempts.length ? attempts[attempts.length - 1].reason : 'Нет доступных источников',
+        attempts: attempts
+      })
+    }
+
+    var stream = list[index++]
+
+    return open(item, stream, util.assign({}, options, { streams: list })).then(function (result) {
+      attempts.push({
+        provider: stream.provider,
+        quality: stream.quality,
+        ok: result.ok,
+        reason: result.reason || ''
+      })
+
+      if (result.ok) return util.assign({}, result, { attempts: attempts })
+
+      // An unsupported codec or a cancelled request must not silently switch to
+      // another source; the user asked for this one or left the card.
+      if (result.unsupported || result.cancelled) return util.assign({}, result, { attempts: attempts })
+
+      var verdict = fallback.classify(result.reason)
+
+      if (!verdict.retry && !verdict.resolveAgain) {
+        return util.assign({}, result, { attempts: attempts, classified: verdict })
+      }
+
+      return step()
+    })
   }
 
-  if (!data.timeline) data.timeline = {}
+  return step()
+}
 
-  if (resume > 0) data.timeline.time = resume
+/**
+ * Backwards compatible wrapper: the old code called player.play(item, stream).
+ * It now goes through the dispatcher, so embeds and external pages work too.
+ */
+function play(item, stream, options) {
+  open(item, stream, options)
 
-  if (util.isArray(stream.subtitles) && stream.subtitles.length) data.subtitles = stream.subtitles
-
-  session = {
-    item: item,
-    stream: stream,
-    card: card,
-    startedAt: util.now(),
-    gotFrame: false,
-    firstFrame: false,
-    current: 0,
-    duration: Number(item.runtime) || 0,
-    width: 0,
-    height: 0,
-    lastSave: 0
-  }
-
-  if (resume > 0) store.diagPush('play', item.title + ': продолжение с ' + util.hms(resume))
-
-  try {
-    window.Lampa.Player.play(data)
-
-    notify('Запуск: ' + (item.title || 'видео') + ' · ' + (stream.quality || 'auto'), 'success')
-
-    return true
-  }
-  catch (e) {
-    lastError = e && e.message ? e.message : String(e)
-
-    store.statsFailure(stream, 0)
-    store.diagPush('error', 'ошибка запуска плеера: ' + lastError)
-    notify('Не удалось открыть плеер: ' + lastError, 'error')
-
-    session = null
-
-    return false
-  }
+  return true
 }
 
 function state() {
@@ -3750,18 +6531,637 @@ function state() {
       height: session.height,
       firstFrame: session.firstFrame
     } : null,
+    embed: runner.embedOpen(),
+    rutube: runner.rutubeOpen(),
     lastError: lastError
   }
 }
 
 module.exports = {
   hook: hook,
+  open: open,
   play: play,
   resumeOf: resumeOf,
   resumeLabel: resumeLabel,
   state: state,
   playerReady: playerReady,
-  buildQuality: buildQuality
+  buildQuality: buildQuality,
+  nativePayload: nativePayload,
+  nextGeneration: nextGeneration,
+  isCurrent: isCurrent,
+  cancelAll: cancelAll,
+  onCancel: onCancel
+}
+    });
+
+    __define("src/online/playback/router", function (module, exports, require) {
+/**
+ * TVSMART Online - playback router.
+ *
+ * Decides *how* a source must be opened. A "stream" object is never assumed to
+ * be a playable URL: a VK page, an iframe and an MP4 are three different
+ * things and confusing them is how plugins end up handing HTML to a video
+ * element.
+ *
+ * Modes:
+ *   native_mp4     direct MP4 (progressive)
+ *   native_hls     HLS playlist (master or media) - Lampa handles it
+ *   native_dash    DASH manifest - only after device support is confirmed
+ *   vk_embed       official VK video iframe
+ *   partner_embed  official licensed partner iframe
+ *   external       open the official page in the platform browser
+ *
+ * Nothing here plays anything: native.js / vk-embed.js / external.js do that.
+ */
+'use strict'
+
+var util = require("src/online/core/util")
+
+var MODES = {
+  NATIVE_MP4: 'native_mp4',
+  NATIVE_HLS: 'native_hls',
+  NATIVE_DASH: 'native_dash',
+  VK_EMBED: 'vk_embed',
+  RUTUBE_EMBED: 'rutube_embed',
+  PARTNER_EMBED: 'partner_embed',
+  EXTERNAL: 'external'
+}
+
+// Only these hosts may ever be loaded into an iframe.
+var TRUSTED_EMBED_HOSTS = [
+  'vk.com',
+  'vkvideo.ru',
+  'm.vk.com',
+  'ok.ru',
+  'rutube.ru'
+]
+
+// Media container extensions that the native player can take.
+var MEDIA_EXTENSIONS = ['mp4', 'm4v', 'webm', 'mov', 'mkv', 'm3u8', 'mpd', 'ts']
+
+function hostAllowed(url, hosts) {
+  var host = String(util.hostOf(url) || '').toLowerCase()
+
+  if (!host) return false
+
+  for (var i = 0; i < hosts.length; i++) {
+    if (host === hosts[i] || host.slice(-(hosts[i].length + 1)) === '.' + hosts[i]) return true
+  }
+
+  return false
+}
+
+function isTrustedEmbed(url) {
+  return hostAllowed(url, TRUSTED_EMBED_HOSTS)
+}
+
+function isDirectMedia(url) {
+  var ext = util.extensionOf(url)
+
+  return MEDIA_EXTENSIONS.indexOf(ext) > -1
+}
+
+/**
+ * DASH support differs wildly between TVs; it is only offered when device
+ * support was confirmed. By default we report it as unsupported so it is never
+ * auto-selected over a working MP4/HLS.
+ */
+function dashSupported() {
+  try {
+    if (typeof window === 'undefined' || !window.MediaSource) return false
+
+    return !!(window.MediaSource.isTypeSupported && (
+      window.MediaSource.isTypeSupported('video/mp4; codecs="avc1.4d401f"')
+    ))
+  }
+  catch (e) {
+    return false
+  }
+}
+
+/**
+ * Describe a stream.
+ * @param {object} stream normalized stream
+ * @returns {object} {mode, url, embedUrl, pageUrl, type, reasons}
+ */
+function classify(stream) {
+  var out = {
+    mode: MODES.EXTERNAL,
+    url: '',
+    embedUrl: '',
+    pageUrl: '',
+    type: '',
+    reasons: []
+  }
+
+  if (!stream) {
+    out.reasons.push('поток отсутствует')
+    return out
+  }
+
+  var url = String(stream.url || '').replace(/^\s+|\s+$/g, '')
+  var embed = String(stream.embedUrl || stream.embed_url || '')
+  var page = String(stream.pageUrl || stream.page_url || stream.sourceUrl || '')
+  var mode = String(stream.playbackMode || stream.playback_mode || stream.mode || '')
+
+  out.url = url
+  out.embedUrl = embed
+  out.pageUrl = page
+
+  if (mode === 'external' || stream.external === true) {
+    out.mode = MODES.EXTERNAL
+    out.reasons.push('источник помечен как внешний')
+    return out
+  }
+
+  if (embed || mode === 'vk_embed' || mode === 'embed' || mode === 'rutube_embed') {
+    if (!embed) {
+      out.reasons.push('embed-адрес не указан')
+      return out
+    }
+
+    if (!isTrustedEmbed(embed)) {
+      out.reasons.push('домен embed не входит в список доверенных: ' + util.hostOf(embed))
+      out.mode = MODES.EXTERNAL
+      out.pageUrl = page || embed
+      return out
+    }
+
+    if (mode === 'rutube_embed') {
+      out.mode = MODES.RUTUBE_EMBED
+      out.reasons.push('официальный embed-плеер RUTUBE')
+
+      return out
+    }
+
+    out.mode = mode === 'partner_embed' ? MODES.PARTNER_EMBED : MODES.VK_EMBED
+    out.reasons.push('официальный embed-плеер')
+
+    return out
+  }
+
+  if (!url) {
+    out.reasons.push('нет адреса потока и нет embed')
+    return out
+  }
+
+  if (!util.isHttps(url)) {
+    out.reasons.push('адрес не HTTPS')
+    return out
+  }
+
+  var ext = util.extensionOf(url)
+  var type = String(stream.type || '').toLowerCase()
+
+  if (type === 'hls' || ext === 'm3u8') {
+    out.mode = MODES.NATIVE_HLS
+    out.type = 'hls'
+    out.reasons.push('HLS-манифест')
+    return out
+  }
+
+  if (type === 'dash' || ext === 'mpd') {
+    out.type = 'dash'
+
+    if (dashSupported()) {
+      out.mode = MODES.NATIVE_DASH
+      out.reasons.push('DASH поддерживается устройством')
+    }
+    else {
+      out.mode = MODES.EXTERNAL
+      out.pageUrl = page || url
+      out.reasons.push('DASH не подтверждён на этом устройстве')
+    }
+
+    return out
+  }
+
+  if (type === 'mp4' || type === 'movie' || isDirectMedia(url)) {
+    out.mode = MODES.NATIVE_MP4
+    out.type = 'mp4'
+    out.reasons.push('прямой видеофайл')
+    return out
+  }
+
+  out.mode = MODES.EXTERNAL
+  out.reasons.push('формат не распознан как видеофайл')
+  out.pageUrl = page || url
+
+  return out
+}
+
+function isNative(mode) {
+  return mode === MODES.NATIVE_MP4 || mode === MODES.NATIVE_HLS || mode === MODES.NATIVE_DASH
+}
+
+function isEmbed(mode) {
+  return mode === MODES.VK_EMBED || mode === MODES.RUTUBE_EMBED || mode === MODES.PARTNER_EMBED
+}
+
+module.exports = {
+  MODES: MODES,
+  TRUSTED_EMBED_HOSTS: TRUSTED_EMBED_HOSTS,
+  classify: classify,
+  isNative: isNative,
+  isEmbed: isEmbed,
+  isTrustedEmbed: isTrustedEmbed,
+  isDirectMedia: isDirectMedia,
+  dashSupported: dashSupported
+}
+    });
+
+    __define("src/online/core/vk-url", function (module, exports, require) {
+/**
+ * TVSMART Online - VK video URL parser.
+ *
+ * Accepted public forms:
+ *
+ *   https://vk.com/video-20286388_456240654
+ *   https://vk.com/video?z=video-20286388_456240654
+ *   https://vk.com/video_ext.php?oid=-20286388&id=456240654
+ *   https://vkvideo.ru/video-20286388_456240654
+ *   https://vkvideo.ru/v/-20286388_456240654
+ *
+ * The parser keeps owner_id and video_id as separate numbers and never
+ * converts a page URL into an MP4: a page, an embed and a file are three
+ * different things (see playback/router.js).
+ */
+'use strict'
+
+var util = require("src/online/core/util")
+
+var PAGE_HOSTS = ['vk.com', 'm.vk.com', 'vkvideo.ru', 'm.vkvideo.ru']
+var EMBED_HOSTS = ['vk.com', 'vkvideo.ru', 'm.vk.com']
+
+var VIDEO_ID = /^(-?\d+)_(\d+)$/
+
+function hostAllowed(host, list) {
+  host = String(host || '').toLowerCase()
+
+  for (var i = 0; i < list.length; i++) {
+    if (host === list[i] || host.slice(-(list[i].length + 1)) === '.' + list[i]) return true
+  }
+
+  return false
+}
+
+function parsePair(value) {
+  var match = String(value || '').match(VIDEO_ID)
+
+  if (!match) return null
+
+  var owner = parseInt(match[1], 10)
+  var video = parseInt(match[2], 10)
+
+  if (!owner || !video) return null
+
+  return { owner_id: owner, video_id: video }
+}
+
+/**
+ * Parse an embed URL like video_ext.php?oid=-1&id=2 (optionally with hash).
+ */
+function parseEmbed(url) {
+  var parsed
+
+  try { parsed = new URL(url) } catch (e) { return null }
+
+  if (!hostAllowed(parsed.hostname, EMBED_HOSTS)) return null
+  if (parsed.pathname.indexOf('video_ext.php') === -1) return null
+
+  var oid = parsed.searchParams.get('oid')
+  var id = parsed.searchParams.get('id')
+
+  if (!oid || !id) return null
+
+  var owner = parseInt(oid, 10)
+  var video = parseInt(id, 10)
+
+  if (!owner || !video) return null
+
+  return {
+    owner_id: owner,
+    video_id: video,
+    hash: parsed.searchParams.get('hash') || '',
+    embed_url: parsed.toString()
+  }
+}
+
+/**
+ * Parse any supported public VK video URL.
+ *
+ * @param {string} url
+ * @returns {object|null} {owner_id, video_id, canonical_key, page_url, embed_url, hash, host}
+ */
+function parse(url) {
+  var text = String(url || '').replace(/^\s+|\s+$/g, '')
+
+  if (!text) return null
+
+  // Bare "video-1_2" or "-1_2" input.
+  if (text.indexOf('://') === -1) {
+    var bare = parsePair(text.replace(/^video/, ''))
+
+    if (!bare) return null
+
+    return finish(bare, 'vk.com', text)
+  }
+
+  var parsed
+
+  try { parsed = new URL(text) } catch (e) { return null }
+
+  if (!/^https?:$/.test(parsed.protocol)) return null
+
+  if (parsed.pathname.indexOf('video_ext.php') > -1) {
+    var embed = parseEmbed(text)
+
+    if (!embed) return null
+
+    return {
+      owner_id: embed.owner_id,
+      video_id: embed.video_id,
+      hash: embed.hash,
+      host: parsed.hostname.toLowerCase(),
+      page_url: 'https://vk.com/video' + embed.owner_id + '_' + embed.video_id,
+      embed_url: embed.embed_url,
+      canonical_key: 'vk:' + embed.owner_id + '_' + embed.video_id
+    }
+  }
+
+  if (!hostAllowed(parsed.hostname, PAGE_HOSTS)) return null
+
+  // /video-1_2
+  var direct = parsed.pathname.match(/\/video(-?\d+_\d+)/)
+
+  if (direct) {
+    var found = parsePair(direct[1])
+
+    if (found) return finish(found, parsed.hostname, text)
+  }
+
+  // /video?z=video-1_2
+  var z = parsed.searchParams.get('z') || parsed.searchParams.get('video')
+
+  if (z) {
+    var fromQuery = parsePair(String(z).replace(/^video/, ''))
+
+    if (fromQuery) return finish(fromQuery, parsed.hostname, text)
+  }
+
+  // /v/-1_2 (vkvideo short form)
+  var short = parsed.pathname.match(/\/v\/(-?\d+_\d+)/)
+
+  if (short) {
+    var shortPair = parsePair(short[1])
+
+    if (shortPair) return finish(shortPair, parsed.hostname, text)
+  }
+
+  return null
+}
+
+function finish(pair, host, original) {
+  var owner = pair.owner_id
+  var video = pair.video_id
+
+  return {
+    owner_id: owner,
+    video_id: video,
+    hash: '',
+    host: String(host || 'vk.com').toLowerCase(),
+    page_url: 'https://vk.com/video' + owner + '_' + video,
+    embed_url: 'https://vk.com/video_ext.php?oid=' + owner + '&id=' + video,
+    canonical_key: 'vk:' + owner + '_' + video,
+    original: original
+  }
+}
+
+function isSupported(url) {
+  return !!parse(url)
+}
+
+/**
+ * Build the official embed URL. Only the documented oid/id pair is used; a
+ * hash is appended only when the source supplied one.
+ */
+function embedUrl(ownerId, videoId, hash) {
+  var url = 'https://vk.com/video_ext.php?oid=' + parseInt(ownerId, 10) + '&id=' + parseInt(videoId, 10)
+
+  if (hash) url += '&hash=' + encodeURIComponent(hash)
+
+  return url
+}
+
+function pageUrl(ownerId, videoId) {
+  return 'https://vk.com/video' + parseInt(ownerId, 10) + '_' + parseInt(videoId, 10)
+}
+
+function canonicalKey(ownerId, videoId) {
+  return 'vk:' + parseInt(ownerId, 10) + '_' + parseInt(videoId, 10)
+}
+
+function isVkHost(host) {
+  return hostAllowed(host, PAGE_HOSTS) || hostAllowed(host, EMBED_HOSTS)
+}
+
+function originOf(url) {
+  try {
+    var parsed = new URL(url)
+    var host = parsed.hostname.toLowerCase()
+
+    if (!isVkHost(host)) return ''
+
+    return parsed.protocol + '//' + host
+  }
+  catch (e) {
+    return ''
+  }
+}
+
+module.exports = {
+  PAGE_HOSTS: PAGE_HOSTS,
+  EMBED_HOSTS: EMBED_HOSTS,
+  parse: parse,
+  isSupported: isSupported,
+  embedUrl: embedUrl,
+  pageUrl: pageUrl,
+  canonicalKey: canonicalKey,
+  isVkHost: isVkHost,
+  originOf: originOf,
+  hostOf: util.hostOf
+}
+    });
+
+    __define("src/online/core/rutube-url", function (module, exports, require) {
+/**
+ * TVSMART Online - RUTUBE video URL parser.
+ *
+ * Accepted public forms (see https://rutube.ru/info/embed/):
+ *
+ *   https://rutube.ru/video/1a7baf7b3eb80925774b0174b1e2c0f9/
+ *   https://rutube.ru/video/1a7baf7b3eb80925774b0174b1e2c0f9/?p=playlist
+ *   https://rutube.ru/play/embed/1a7baf7b3eb80925774b0174b1e2c0f9
+ *   https://rutube.ru/play/embed/1a7baf7b3eb80925774b0174b1e2c0f9?autoStart=true
+ *   1a7baf7b3eb80925774b0174b1e2c0f9
+ *
+ * RUTUBE video ids are 32 lowercase hex characters. They are the stable key:
+ * unlike a signed CDN URL, the id does not expire.
+ *
+ * A page URL is never converted to an MP4. RUTUBE plays inside its own iframe
+ * (src/online/playback/rutube-embed.js); a direct file is only used if RUTUBE
+ * itself publishes one through a documented field, which this module does not
+ * guess.
+ */
+'use strict'
+
+var util = require("src/online/core/util")
+
+var PAGE_HOSTS = ['rutube.ru', 'www.rutube.ru', 'm.rutube.ru']
+var EMBED_HOSTS = ['rutube.ru', 'www.rutube.ru']
+
+var VIDEO_ID = /^[0-9a-f]{32}$/i
+
+function hostAllowed(host, list) {
+  host = String(host || '').toLowerCase()
+
+  for (var i = 0; i < list.length; i++) {
+    if (host === list[i] || host.slice(-(list[i].length + 1)) === '.' + list[i]) return true
+  }
+
+  return false
+}
+
+function isVideoId(value) {
+  return VIDEO_ID.test(String(value || '').replace(/^\s+|\s+$/g, ''))
+}
+
+function normalizeId(value) {
+  var text = String(value || '').replace(/^\s+|\s+$/g, '').toLowerCase()
+
+  return isVideoId(text) ? text : ''
+}
+
+function pageUrl(id) {
+  return 'https://rutube.ru/video/' + normalizeId(id) + '/'
+}
+
+/**
+ * The documented embed form. Options are the ones RUTUBE documents itself;
+ * nothing else is appended.
+ *
+ * @param {string} id
+ * @param {object} options {autoStart, muted, loop, hideControls}
+ */
+function embedUrl(id, options) {
+  options = options || {}
+
+  var url = 'https://rutube.ru/play/embed/' + normalizeId(id)
+  var query = []
+
+  if (options.autoStart) query.push('autoStart=true')
+  if (options.muted) query.push('muted=true')
+  if (options.loop) query.push('loop=true')
+  if (options.hideControls) query.push('hideControls=true')
+
+  return query.length ? url + '?' + query.join('&') : url
+}
+
+/**
+ * Parse any supported public RUTUBE URL (or a bare id).
+ *
+ * @param {string} url
+ * @returns {object|null} {video_id, page_url, embed_url, canonical_key, host}
+ */
+function parse(url) {
+  var text = String(url || '').replace(/^\s+|\s+$/g, '')
+
+  if (!text) return null
+
+  if (text.indexOf('://') === -1) {
+    var bare = normalizeId(text)
+
+    if (!bare) return null
+
+    return finish(bare, 'rutube.ru', text)
+  }
+
+  var parsed
+
+  try { parsed = new URL(text) } catch (e) { return null }
+
+  if (!/^https?:$/.test(parsed.protocol)) return null
+
+  var host = parsed.hostname.toLowerCase()
+
+  if (!hostAllowed(host, PAGE_HOSTS) && !hostAllowed(host, EMBED_HOSTS)) return null
+
+  // /play/embed/<id>
+  var embed = parsed.pathname.match(/^\/play\/embed\/([0-9a-f]{32})\/?$/i)
+
+  if (embed) return finish(embed[1], host, text)
+
+  // /video/<id>/ or /video/<id>/
+  var direct = parsed.pathname.match(/^\/video\/([0-9a-f]{32})\/?$/i)
+
+  if (direct) return finish(direct[1], host, text)
+
+  // /video/<id>/... (some links append a slug segment)
+  var nested = parsed.pathname.match(/^\/video\/([0-9a-f]{32})(?:\/|$)/i)
+
+  if (nested) return finish(nested[1], host, text)
+
+  return null
+}
+
+function finish(id, host, original) {
+  var videoId = normalizeId(id)
+
+  return {
+    video_id: videoId,
+    host: String(host || 'rutube.ru').toLowerCase(),
+    page_url: pageUrl(videoId),
+    embed_url: embedUrl(videoId),
+    canonical_key: 'rutube:' + videoId,
+    original: original || ''
+  }
+}
+
+function isSupported(url) {
+  return !!parse(url)
+}
+
+function isRutubeHost(host) {
+  return hostAllowed(host, PAGE_HOSTS) || hostAllowed(host, EMBED_HOSTS)
+}
+
+function originOf(url) {
+  try {
+    var parsed = new URL(url)
+    var host = parsed.hostname.toLowerCase()
+
+    if (!isRutubeHost(host)) return ''
+
+    return parsed.protocol + '//' + host
+  }
+  catch (e) {
+    return ''
+  }
+}
+
+module.exports = {
+  PAGE_HOSTS: PAGE_HOSTS,
+  EMBED_HOSTS: EMBED_HOSTS,
+  isVideoId: isVideoId,
+  normalizeId: normalizeId,
+  parse: parse,
+  isSupported: isSupported,
+  embedUrl: embedUrl,
+  pageUrl: pageUrl,
+  canonicalKey: function (id) { return 'rutube:' + normalizeId(id) },
+  isRutubeHost: isRutubeHost,
+  originOf: originOf,
+  hostOf: util.hostOf
 }
     });
 
@@ -3785,6 +7185,7 @@ module.exports = {
 'use strict'
 
 var util = require("src/online/core/util")
+var streamId = require("src/online/core/stream-id")
 
 function timeout(promise, ms, label) {
   return new Promise(function (resolve, reject) {
@@ -3847,7 +7248,31 @@ function normalizeStream(provider, item, data) {
   stream.ads = data.ads === true
   stream.subtitles = util.isArray(data.subtitles) ? data.subtitles : []
   stream.headers = util.isObject(data.headers) ? data.headers : {}
-  stream.id = data.id || (provider.id + '-' + item.id + '-' + (stream.type) + '-' + (stream.quality || 'auto') + '-' + (stream.voice || ''))
+  stream.embedUrl = data.embedUrl || data.embed_url || ''
+  stream.pageUrl = data.pageUrl || data.page_url || item.sourceUrl || ''
+  stream.playbackMode = data.playbackMode || data.playback_mode || ''
+  stream.expiresAt = Number(data.expiresAt || data.expires_at) || 0
+
+  // Stable provider coordinates. These survive when the temporary playable URL
+  // is gone, and they are what keeps two different videos of the same provider
+  // apart in dedupe and in history (a missing URL is not an identity).
+  stream.externalVideoId = data.externalVideoId || data.external_video_id || data.externalId || data.external_id ||
+    item.externalVideoId || item.external_video_id || item.external_id || ''
+  stream.voiceId = data.voiceId || data.voice_id || ''
+  stream.editionId = data.editionId || data.edition_id || item.editionId || item.edition_id || 'original'
+  stream.season = Number(data.season || item.season) || 0
+  stream.episode = Number(data.episode || item.episode) || 0
+
+  if (!stream.id) {
+    stream.id = streamId.id({
+      provider: provider.id,
+      movieId: item.id,
+      streamId: stream.externalVideoId || stream.url || stream.embedUrl || stream.type,
+      quality: stream.quality,
+      audioTrack: stream.voiceId || stream.voice,
+      url: stream.url || stream.embedUrl
+    })
+  }
 
   return stream
 }
@@ -3880,11 +7305,20 @@ function dedupe(streams) {
 
   for (var i = 0; i < (streams || []).length; i++) {
     var stream = streams[i]
-    var key = [stream.provider, stream.url, stream.voice].join('|')
+    var key = streamId.dedupeKey(stream)
 
-    if (seen[key]) continue
+    if (seen[key] !== undefined) {
+      // Same stream: prefer the entry that actually carries a playable address
+      // (a resolved one) over a bare candidate that was returned first.
+      var index = seen[key]
+      var kept = list[index]
 
-    seen[key] = true
+      if ((!kept.url && !kept.embedUrl) && (stream.url || stream.embedUrl)) list[index] = stream
+
+      continue
+    }
+
+    seen[key] = list.length
     list.push(stream)
   }
 
@@ -3922,6 +7356,7 @@ module.exports = {
 var util = require("src/online/core/util")
 var http = require("src/online/core/http")
 var manifest = require("src/online/core/manifest")
+var streamId = require("src/online/core/stream-id")
 var common = require("src/online/providers/common")
 
 var PROVIDER = {
@@ -4110,15 +7545,26 @@ function getStreams(item, options) {
 
     for (var v = 0; v < variants.length; v++) {
       expanded.push(common.normalizeStream(PROVIDER, source, {
-        id: 'demo-bbb-hls-' + variants[v].height + 'p',
+        // Derived from film + height + audio, never a demo-specific literal.
+        id: streamId.hlsId({
+          provider: PROVIDER.id,
+          movieId: source.id,
+          height: variants[v].height,
+          quality: variants[v].label,
+          audioTrack: 'Оригинал',
+          url: variants[v].url
+        }),
         url: variants[v].url,
         type: 'hls',
         quality: variants[v].label,
+        height: variants[v].height,
         voice: 'Оригинал',
         voiceLang: 'en',
         original: true,
         ads: false,
         probeMs: ms,
+        parentId: streams[0].id,
+        parentUrl: HLS_URL,
         note: 'Mux, ' + Math.round(variants[v].bandwidth / 1000) + ' кбит/с'
       }))
     }
@@ -4188,13 +7634,20 @@ module.exports = {
  * At runtime the plugin refreshes it from Pages; if the refresh fails the
  * bundled copy is used and the reason is recorded in diagnostics.
  *
- * The catalog contains only films with open licenses, hosted by archive.org.
+ * The catalog now uses schema 2 (see core/catalog-schema.js). A v1 file is
+ * migrated on read, so an old published catalog keeps working.
+ *
+ * The catalog contains only films with open licenses, hosted by archive.org
+ * and by verified public test streams.
  */
 'use strict'
 
 var util = require("src/online/core/util")
 var http = require("src/online/core/http")
 var manifest = require("src/online/core/manifest")
+var catalogSchema = require("src/online/core/catalog-schema")
+var streamId = require("src/online/core/stream-id")
+var matcher = require("src/online/core/matcher")
 var store = require("src/online/core/store")
 var common = require("src/online/providers/common")
 
@@ -4204,7 +7657,7 @@ var BUNDLED = require("data/catalog")
 var PROVIDER = {
   id: 'open',
   name: 'Открытый каталог',
-  description: 'Фильмы Creative Commons с archive.org, каталог обновляется с GitHub Pages',
+  description: 'Фильмы Creative Commons и общественного достояния, каталог обновляется с GitHub Pages',
   kind: 'open',
   enabled: true,
   status: 'ready'
@@ -4212,26 +7665,25 @@ var PROVIDER = {
 
 var state = {
   data: BUNDLED,
+  parsed: null,
   source: 'bundled',
   at: '',
-  error: ''
+  errors: [],
+  warnings: []
+}
+
+function parseDocument(data) {
+  return catalogSchema.parse(data)
 }
 
 function validate(data) {
-  if (!data || !util.isArray(data.items)) return false
-  if (!data.items.length) return false
+  var result = parseDocument(data)
 
-  for (var i = 0; i < data.items.length; i++) {
-    var item = data.items[i]
-
-    if (!item || !item.id || !item.title || !util.isArray(item.streams) || !item.streams.length) return false
-    if (!/^https:\/\//i.test(item.streams[0].url || '')) return false
-  }
-
-  return true
+  return result.ok
 }
 
 function normalize(raw) {
+  // raw is already a catalog v2 item; keep its sources but expose a provider item.
   var item = common.normalizeItem(PROVIDER, {
     id: raw.id,
     title: raw.title,
@@ -4239,25 +7691,36 @@ function normalize(raw) {
     year: raw.year || '',
     type: raw.type || 'movie',
     runtime: raw.runtime || 0,
-    author: raw.author || '',
-    license: raw.license || '',
-    licenseUrl: raw.license_url || '',
-    sourceUrl: raw.source_url || '',
+    author: raw.sources && raw.sources[0] ? raw.sources[0].author : '',
+    license: raw.sources && raw.sources[0] ? raw.sources[0].license : '',
+    licenseUrl: raw.sources && raw.sources[0] ? raw.sources[0].license_url : '',
+    sourceUrl: raw.sources && raw.sources[0] ? raw.sources[0].page_url : '',
     poster: raw.poster || '',
     description: raw.description || '',
     genres: raw.genres || [],
-    hls: raw.hls === true,
-    streams: raw.streams || []
+    imdb_id: raw.imdb_id || '',
+    tmdb_id: raw.tmdb_id || '',
+    kinopoisk_id: raw.kinopoisk_id || '',
+    streams: []
   })
+
+  item.sources = raw.sources || []
+  item.schema_sources = raw.sources || []
 
   return item
 }
 
-function items() {
-  var list = []
-  var raw = (state.data && state.data.items) || []
+function document() {
+  if (!state.parsed) state.parsed = parseDocument(state.data)
 
-  for (var i = 0; i < raw.length; i++) list.push(normalize(raw[i]))
+  return state.parsed
+}
+
+function items() {
+  var parsed = document()
+  var list = []
+
+  for (var i = 0; i < parsed.items.length; i++) list.push(normalize(parsed.items[i]))
 
   return list
 }
@@ -4271,52 +7734,64 @@ function refresh(options) {
     token: options.token,
     cache: options.cache === false ? null : { key: 'tvsmart-catalog', ttl: 5 * 60 * 1000 }
   }).then(function (result) {
-    if (!validate(result.data)) {
-      var error = new Error('Каталог получен, но структура не прошла проверку')
+    var parsed = parseDocument(result.data)
+
+    if (!parsed.ok) {
+      var error = new Error('Каталог получен, но ни одна запись не прошла проверку схемы')
 
       error.code = 'schema'
+      error.details = parsed.errors
+
       throw error
     }
 
     state.data = result.data
+    state.parsed = parsed
     state.source = 'network'
     state.at = new Date().toISOString()
-    state.error = ''
+    state.errors = parsed.errors
+    state.warnings = parsed.warnings
 
     store.setCatalogMeta({
       source: 'network',
-      count: result.data.items.length,
+      count: parsed.items.length,
+      schema: parsed.schema,
+      errors: parsed.errors.length,
       ms: result.meta ? result.meta.ms : 0,
       updated: result.data.updated || ''
     })
 
-    store.diagPush('catalog', 'каталог обновлён с GitHub Pages: ' + result.data.items.length + ' фильмов')
+    store.diagPush('catalog', 'каталог обновлён с GitHub Pages: ' + parsed.items.length + ' фильмов, schema ' + parsed.schema +
+      (parsed.migrated ? ' (миграция v1→v2)' : ''))
 
     return {
       ok: true,
       source: 'network',
-      count: result.data.items.length,
+      count: parsed.items.length,
+      schema: parsed.schema,
+      errors: parsed.errors,
       ms: result.meta ? result.meta.ms : 0
     }
   }).catch(function (error) {
     state.source = 'bundled'
-    state.error = error.code === 'cors'
+    state.parsed = null
+    state.errors = [error.code === 'cors'
       ? 'CORS/сеть: используется встроенная копия каталога'
-      : (error.message || String(error))
+      : (error.message || String(error))]
 
     store.setCatalogMeta({
       source: 'bundled',
       count: (BUNDLED.items || []).length,
-      error: state.error
+      error: state.errors[0]
     })
 
-    store.diagPush('catalog', 'обновление не удалось, встроенная копия: ' + state.error)
+    store.diagPush('catalog', 'обновление не удалось, встроенная копия: ' + state.errors[0])
 
     return {
       ok: false,
       source: 'bundled',
       count: (BUNDLED.items || []).length,
-      error: state.error
+      error: state.errors[0]
     }
   })
 }
@@ -4332,23 +7807,53 @@ function list() {
 }
 
 function search(query) {
-  var needle = util.normalizeTitle(query && (query.original_title || query.title || query.name || query.query))
-  var year = String(query && (query.year || query.release_date || query.first_air_date) || '').slice(0, 4)
   var all = items()
+  var results = matcher.matchAll(query, all)
   var found = []
 
-  if (!needle && !year) return Promise.resolve(found)
+  for (var i = 0; i < results.length; i++) {
+    if (!results[i].match.confident) continue
 
-  for (var i = 0; i < all.length; i++) {
-    var item = all[i]
-    var haystack = util.normalizeTitle([item.title, item.original_title].join(' '))
-    var yearMatch = item.year && year && String(item.year).indexOf(year) > -1
+    var item = results[i].item
 
-    if (needle && needle.length >= 4 && haystack.indexOf(needle) > -1) found.push(item)
-    else if (yearMatch && needle && util.normalizeTitle(item.title).indexOf(needle) > -1) found.push(item)
+    item.match = {
+      score: results[i].match.score,
+      method: results[i].match.method,
+      reasons: results[i].match.reasons
+    }
+
+    found.push(item)
   }
 
   return Promise.resolve(found)
+}
+
+/**
+ * The catalog UI also wants a manual list of partial matches, so the user can
+ * pick deliberately when a title is ambiguous.
+ */
+function searchManual(query) {
+  var all = items()
+  var results = matcher.matchAll(query, all)
+  var found = []
+
+  for (var i = 0; i < results.length; i++) {
+    if (results[i].match.confident) continue
+    if (results[i].match.score < 25) continue
+
+    var item = results[i].item
+
+    item.match = {
+      score: results[i].match.score,
+      method: results[i].match.method,
+      reasons: results[i].match.reasons,
+      partial: true
+    }
+
+    found.push(item)
+  }
+
+  return found
 }
 
 function getSeasons() {
@@ -4377,17 +7882,30 @@ function getStreams(item, options) {
 
   if (!source) return Promise.resolve([])
 
+  var rawSources = source.sources || []
   var streams = []
 
-  for (var j = 0; j < source.streams.length; j++) {
-    streams.push(common.normalizeStream(PROVIDER, source, source.streams[j]))
+  for (var j = 0; j < rawSources.length; j++) {
+    streams.push(common.normalizeStream(PROVIDER, source, rawSources[j]))
   }
 
-  if (!source.hls) return Promise.resolve(streams)
+  return expandHls(streams, source, options)
+}
 
-  var master = streams[0]
+/**
+ * Expand an HLS master into its real renditions, keeping the master as a
+ * fallback. The rendition IDs are derived from provider/movie/quality/audio,
+ * never from a hardcoded file name.
+ */
+function expandHls(streams, source, options) {
+  var master = null
+
+  for (var i = 0; i < streams.length; i++) {
+    if (streams[i].type === 'hls' && !streams[i].variant_of) master = streams[i]
+  }
 
   if (!master) return Promise.resolve(streams)
+  if (master.renditions_loaded) return Promise.resolve(streams)
 
   return http.text(master.url, {
     timeout: 8000,
@@ -4398,29 +7916,73 @@ function getStreams(item, options) {
     var variants = manifest.parseMaster(result.data, master.url)
     var expanded = []
 
+    if (!variants.length) {
+      // Not a master playlist: keep the media playlist as the single stream.
+      for (var s = 0; s < streams.length; s++) {
+        if (streams[s].id === master.id) streams[s].renditions_loaded = true
+      }
+
+      return streams
+    }
+
     for (var v = 0; v < variants.length; v++) {
+      var id = streamId.hlsId({
+        provider: PROVIDER.id,
+        movieId: source.id,
+        height: variants[v].height,
+        quality: variants[v].label,
+        audioTrack: master.voice,
+        url: variants[v].url
+      })
+
       expanded.push(common.normalizeStream(PROVIDER, source, {
-        id: 'open-bbb-hls-' + variants[v].height + 'p',
+        id: id,
         url: variants[v].url,
         type: 'hls',
         quality: variants[v].label,
+        height: variants[v].height,
         voice: master.voice,
         voiceLang: master.voiceLang,
         original: master.original,
         ads: false,
         probeMs: result.meta ? result.meta.ms : 0,
-        note: 'Mux, ' + Math.round(variants[v].bandwidth / 1000) + ' кбит/с'
+        parentId: master.id,
+        parentUrl: master.url,
+        note: 'HLS · ' + variants[v].label + (variants[v].bandwidth ? ' · ' + Math.round(variants[v].bandwidth / 1000) + ' кбит/с' : '')
       }))
     }
 
-    return expanded.length ? expanded : streams
+    if (!expanded.length) return streams
+
+    // The master stays available so adaptive playback is still possible.
+    var output = []
+
+    for (var f = 0; f < streams.length; f++) {
+      if (streams[f].id !== master.id) output.push(streams[f])
+    }
+
+    for (var e = 0; e < expanded.length; e++) output.push(expanded[e])
+
+    master.renditions_loaded = true
+    output.push(master)
+
+    return output
   }).catch(function () {
     return streams
   })
 }
 
-function resolveStream(stream) {
-  return Promise.resolve(stream)
+function resolveStream(stream, options) {
+  options = options || {}
+
+  if (!stream) return Promise.reject(new Error('Нет потока открытого каталога'))
+
+  return Promise.resolve(util.assign({}, stream, {
+    provider: PROVIDER.id,
+    providerName: PROVIDER.name,
+    pageUrl: stream.pageUrl || stream.sourceUrl || '',
+    playbackMode: stream.type === 'hls' ? 'native_hls' : 'native_mp4'
+  }))
 }
 
 function healthCheck() {
@@ -4429,7 +7991,7 @@ function healthCheck() {
       ok: result.ok,
       status: result.ok ? 'ok' : 'unknown',
       detail: result.ok
-        ? 'Каталог с GitHub Pages: ' + result.count + ' фильмов, ' + util.humanMs(result.ms)
+        ? 'Каталог с GitHub Pages: ' + result.count + ' фильмов, schema ' + result.schema + ', ' + util.humanMs(result.ms)
         : 'Сеть недоступна, работает встроенная копия (' + result.count + ' фильмов)',
       ms: result.ms || 0
     }
@@ -4437,7 +7999,23 @@ function healthCheck() {
 }
 
 function destroy() {
+  state.parsed = null
+
   return Promise.resolve(true)
+}
+
+function stateInfo() {
+  var parsed = document()
+
+  return {
+    source: state.source,
+    at: state.at,
+    error: state.errors.length ? state.errors[0] : '',
+    errors: state.errors,
+    warnings: state.warnings,
+    schema: parsed.schema,
+    count: parsed.items.length
+  }
 }
 
 module.exports = {
@@ -4452,6 +8030,7 @@ module.exports = {
   refresh: refresh,
   list: list,
   search: search,
+  searchManual: searchManual,
   getSeasons: getSeasons,
   getEpisodes: getEpisodes,
   getVoices: getVoices,
@@ -4459,19 +8038,1503 @@ module.exports = {
   resolveStream: resolveStream,
   healthCheck: healthCheck,
   destroy: destroy,
+  validate: validate,
+  state: stateInfo
+}
+    });
+
+    __define("data/catalog", function (module) {
+        module.exports = {"schema":2,"updated":"2026-12-13","items":[{"id":"open-sita-sings-the-blues","title":"Сита поёт блюз","original_title":"Sita Sings the Blues","year":2008,"type":"movie","runtime":4891,"imdb_id":"","tmdb_id":"","kinopoisk_id":"","genres":["Анимация","Музыка","Драма"],"description":"Анимационный фильм Нины Пэйли: древнеиндийский эпос «Рамаяна» в параллели с современной историей расставания, под джазовые записи Аннет Хэншоу 1920-х годов. Музыкальные произведения в саундтреке имеют отдельные ограничения: CC0 распространяется на фильм, а не на каждую джазовую запись.","poster":"https://archive.org/services/img/Sita_Sings_the_Blues","sources":[{"id":"sita-sings-the-blues-1080","provider":"archive","external_id":"Sita_Sings_the_Blues","playback_mode":"native_mp4","page_url":"https://archive.org/details/Sita_Sings_the_Blues","url":"https://archive.org/download/Sita_Sings_the_Blues/Sita_Sings_the_Blues_1080p.mp4","embed_url":"","quality":"1080p","height":1080,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:25:07.898Z","monetization":false,"rights_status":"confirmed","license":"CC0 1.0","license_url":"https://creativecommons.org/publicdomain/zero/1.0/","author":"Nina Paley","note":"archive.org · 1920×1080 · 4224 МБ","file":"","duration":4891},{"id":"sita-sings-the-blues-720","provider":"archive","external_id":"Sita_Sings_the_Blues","playback_mode":"native_mp4","page_url":"https://archive.org/details/Sita_Sings_the_Blues","url":"https://archive.org/download/Sita_Sings_the_Blues/Sita_Sings_the_Blues_720p.mp4","embed_url":"","quality":"720p","height":720,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:25:08.753Z","monetization":false,"rights_status":"confirmed","license":"CC0 1.0","license_url":"https://creativecommons.org/publicdomain/zero/1.0/","author":"Nina Paley","note":"archive.org · 1280×720 · 2474 МБ","file":"","duration":4891},{"id":"sita-sings-the-blues-480","provider":"archive","external_id":"Sita_Sings_the_Blues","playback_mode":"native_mp4","page_url":"https://archive.org/details/Sita_Sings_the_Blues","url":"https://archive.org/download/Sita_Sings_the_Blues/Sita_Sings_the_Blues_480p_2150kbps.mp4","embed_url":"","quality":"480p","height":480,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:25:09.375Z","monetization":false,"rights_status":"confirmed","license":"CC0 1.0","license_url":"https://creativecommons.org/publicdomain/zero/1.0/","author":"Nina Paley","note":"archive.org · 848×480 · 1395 МБ","file":"","duration":4891}]},{"id":"open-night-of-the-living-dead","title":"Ночь живых мертвецов","original_title":"Night of the Living Dead","year":1968,"type":"movie","runtime":5717,"imdb_id":"","tmdb_id":"","kinopoisk_id":"","genres":["Ужасы","Триллер"],"description":"Классический фильм ужасов Джорджа Ромеро, с которого начался современный зомби-жанр. Группа людей укрывается в доме от оживших мертвецов.","poster":"https://archive.org/services/img/night_of_the_living_dead_ipod","sources":[{"id":"night-of-the-living-dead-480","provider":"archive","external_id":"night_of_the_living_dead_ipod","playback_mode":"native_mp4","page_url":"https://archive.org/details/night_of_the_living_dead_ipod","url":"https://archive.org/download/night_of_the_living_dead_ipod/night_of_the_living_dead.mp4","embed_url":"","quality":"480p","height":480,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:25:12.949Z","monetization":false,"rights_status":"confirmed","license":"Public Domain","license_url":"https://creativecommons.org/licenses/publicdomain/","author":"George A. Romero","note":"archive.org · 640×480 · 1115 МБ","file":"","duration":5717},{"id":"night-of-the-living-dead-480","provider":"archive","external_id":"night_of_the_living_dead_ipod","playback_mode":"native_mp4","page_url":"https://archive.org/details/night_of_the_living_dead_ipod","url":"https://archive.org/download/night_of_the_living_dead_ipod/night_of_the_living_dead.mp4","embed_url":"","quality":"480p","height":480,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:23:40.854Z","monetization":false,"rights_status":"confirmed","license":"Public Domain","license_url":"https://creativecommons.org/licenses/publicdomain/","author":"George A. Romero","note":"archive.org · 640×480 · 1115 МБ","file":"","duration":5717}]},{"id":"open-battleship-potemkin","title":"Броненосец Потёмкин","original_title":"Броненосец Потёмкин","year":1925,"type":"movie","runtime":4297,"imdb_id":"","tmdb_id":"","kinopoisk_id":"","genres":["Драма","История","Немое кино"],"description":"Немой фильм Сергея Эйзенштейна о восстании матросов броненосца «Потёмкин» в 1905 году. Одна из вершин мирового кино.","poster":"https://archive.org/services/img/battleship-potemkin-1925-by-sergei-m.-eisenstein","sources":[{"id":"battleship-potemkin-1072","provider":"archive","external_id":"battleship-potemkin-1925-by-sergei-m.-eisenstein","playback_mode":"native_mp4","page_url":"https://archive.org/details/battleship-potemkin-1925-by-sergei-m.-eisenstein","url":"https://archive.org/download/battleship-potemkin-1925-by-sergei-m.-eisenstein/Battleship.Potemkin.1925.1080p.BluRay.x264-%5BYTS.AM%5D.mp4","embed_url":"","quality":"1080p","height":1072,"language":"ru","voice":"","verified":true,"checked_at":"2026-12-13T16:25:14.382Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"Сергей Эйзенштейн","note":"archive.org · 1360×1072 · 1178 МБ","file":"","duration":4297},{"id":"battleship-potemkin-1072","provider":"archive","external_id":"battleship-potemkin-1925-by-sergei-m.-eisenstein","playback_mode":"native_mp4","page_url":"https://archive.org/details/battleship-potemkin-1925-by-sergei-m.-eisenstein","url":"https://archive.org/download/battleship-potemkin-1925-by-sergei-m.-eisenstein/Battleship.Potemkin.1925.1080p.BluRay.x264-%5BYTS.AM%5D.mp4","embed_url":"","quality":"1080p","height":1072,"language":"ru","voice":"","verified":true,"checked_at":"2026-12-13T16:23:42.347Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"Сергей Эйзенштейн","note":"archive.org · 1360×1072 · 1178 МБ","file":"","duration":4297}]},{"id":"open-storm-over-asia","title":"Потомок Чингисхана","original_title":"Потомок Чингисхана","year":1928,"type":"movie","runtime":7849,"imdb_id":"","tmdb_id":"","kinopoisk_id":"","genres":["Драма","История","Немое кино"],"description":"Немой фильм Всеволода Пудовкина о монгольском охотнике, которого британские интервенты пытаются сделать марионеточным правителем.","poster":"https://archive.org/services/img/storm-over-asia-1928-by-vsevolod-pudovkin","sources":[{"id":"storm-over-asia-1072","provider":"archive","external_id":"storm-over-asia-1928-by-vsevolod-pudovkin","playback_mode":"native_mp4","page_url":"https://archive.org/details/storm-over-asia-1928-by-vsevolod-pudovkin","url":"https://archive.org/download/storm-over-asia-1928-by-vsevolod-pudovkin/Storm.Over.Asia.1928.1080p.BluRay.x264.AAC-%5BYTS.MX%5D.mp4","embed_url":"","quality":"1080p","height":1072,"language":"ru","voice":"","verified":true,"checked_at":"2026-12-13T16:25:16.116Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"Всеволод Пудовкин","note":"archive.org · 1472×1072 · 2231 МБ","file":"","duration":7849},{"id":"storm-over-asia-1072","provider":"archive","external_id":"storm-over-asia-1928-by-vsevolod-pudovkin","playback_mode":"native_mp4","page_url":"https://archive.org/details/storm-over-asia-1928-by-vsevolod-pudovkin","url":"https://archive.org/download/storm-over-asia-1928-by-vsevolod-pudovkin/Storm.Over.Asia.1928.1080p.BluRay.x264.AAC-%5BYTS.MX%5D.mp4","embed_url":"","quality":"1080p","height":1072,"language":"ru","voice":"","verified":true,"checked_at":"2026-12-13T16:21:22.500Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"Всеволод Пудовкин","note":"archive.org · 1472×1072 · 2231 МБ","file":"","duration":7849}]},{"id":"open-ivan-the-terrible-2","title":"Иван Грозный. Часть II","original_title":"Иван Грозный. Часть II","year":1958,"type":"movie","runtime":4911,"imdb_id":"tt0051790","tmdb_id":"","kinopoisk_id":"","genres":["Драма","История"],"description":"Вторая часть исторической эпопеи Сергея Эйзенштейна об Иване Грозном, снятая в 1946 году и выпущенная в 1958-м. Общественное достояние по данным archive.org.","poster":"https://archive.org/services/img/ivan-the-terrible-part-ii-1958-by-sergei-eisenstein","sources":[{"id":"ivan2-1080","provider":"archive","external_id":"ivan-the-terrible-part-ii-1958-by-sergei-eisenstein","playback_mode":"native_mp4","page_url":"https://archive.org/details/ivan-the-terrible-part-ii-1958-by-sergei-eisenstein","url":"https://archive.org/download/ivan-the-terrible-part-ii-1958-by-sergei-eisenstein/Ivan.The.Terrible%2C.Part.II.1958.1080p.BluRay.x264-%5BYTS.LT%5D.mp4","embed_url":"","quality":"1080p","height":1000,"language":"ru","voice":"","verified":true,"checked_at":"2026-12-13T00:00:00.000Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"Сергей Эйзенштейн","note":"1292 МБ · 1472×1072","file":"","duration":4911}]},{"id":"open-club-of-the-big-deed","title":"С.В.Д. (Союз великого дела)","original_title":"С.В.Д.","year":1927,"type":"movie","runtime":4168,"imdb_id":"","tmdb_id":"","kinopoisk_id":"","genres":["Драма","История","Немое кино"],"description":"Немая историко-революционная драма о восстании декабристов на Сенатской площади (фильм ФЭКС, 1927).","poster":"https://archive.org/services/img/the-club-of-the-big-deed-1927","sources":[{"id":"club-of-the-big-deed-480","provider":"archive","external_id":"the-club-of-the-big-deed-1927","playback_mode":"native_mp4","page_url":"https://archive.org/details/the-club-of-the-big-deed-1927","url":"https://archive.org/download/the-club-of-the-big-deed-1927/The%20Club%20of%20the%20Big%20Deed%20(1927).mp4","embed_url":"","quality":"480p","height":480,"language":"ru","voice":"","verified":true,"checked_at":"2026-12-13T16:25:19.661Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"Григорий Козинцев, Леонид Трауберг","note":"archive.org · 650×480 · 395 МБ","file":"","duration":4168},{"id":"club-of-the-big-deed-480","provider":"archive","external_id":"the-club-of-the-big-deed-1927","playback_mode":"native_mp4","page_url":"https://archive.org/details/the-club-of-the-big-deed-1927","url":"https://archive.org/download/the-club-of-the-big-deed-1927/The%20Club%20of%20the%20Big%20Deed%20(1927).mp4","embed_url":"","quality":"480p","height":480,"language":"ru","voice":"","verified":true,"checked_at":"2026-12-13T16:23:51.058Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"Григорий Козинцев, Леонид Трауберг","note":"archive.org · 650×480 · 395 МБ","file":"","duration":4168}]},{"id":"open-safety-last","title":"Безопасность прежде всего","original_title":"Safety Last!","year":1923,"type":"movie","runtime":4433,"imdb_id":"","tmdb_id":"","kinopoisk_id":"","genres":["Комедия","Немое кино"],"description":"Немая комедия с Гарольдом Ллойдом, знаменитая сценой с часами на фасаде небоскрёба.","poster":"https://archive.org/services/img/safety-last-1923-tmdb22596","sources":[{"id":"safety-last-1072","provider":"archive","external_id":"safety-last-1923-tmdb22596","playback_mode":"native_mp4","page_url":"https://archive.org/details/safety-last-1923-tmdb22596","url":"https://archive.org/download/safety-last-1923-tmdb22596/Safety%20Last!%20(1923).mp4","embed_url":"","quality":"1080p","height":1072,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:25:20.952Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"Fred C. Newmeyer, Sam Taylor","note":"archive.org · 1472×1072 · 1260 МБ","file":"","duration":4433},{"id":"safety-last-1072","provider":"archive","external_id":"safety-last-1923-tmdb22596","playback_mode":"native_mp4","page_url":"https://archive.org/details/safety-last-1923-tmdb22596","url":"https://archive.org/download/safety-last-1923-tmdb22596/Safety%20Last!%20(1923).mp4","embed_url":"","quality":"1080p","height":1072,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:23:52.527Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"Fred C. Newmeyer, Sam Taylor","note":"archive.org · 1472×1072 · 1260 МБ","file":"","duration":4433}]},{"id":"open-white-zombie","title":"Белый зомби","original_title":"White Zombie","year":1932,"type":"movie","runtime":3922,"imdb_id":"","tmdb_id":"","kinopoisk_id":"","genres":["Ужасы"],"description":"Первый полнометражный зомби-фильм с Белой Лугоши в роли колдуна-зомбиста.","poster":"https://archive.org/services/img/WhiteZombie1932","sources":[{"id":"white-zombie-432","provider":"archive","external_id":"WhiteZombie1932","playback_mode":"native_mp4","page_url":"https://archive.org/details/WhiteZombie1932","url":"https://archive.org/download/WhiteZombie1932/WhiteZombie.mp4","embed_url":"","quality":"360p","height":432,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:25:22.445Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"Victor Halperin","note":"archive.org · 768×432 · 608 МБ","file":"","duration":3922},{"id":"white-zombie-240","provider":"archive","external_id":"WhiteZombie1932","playback_mode":"native_mp4","page_url":"https://archive.org/details/WhiteZombie1932","url":"https://archive.org/download/WhiteZombie1932/WhiteZombie_512kb.mp4","embed_url":"","quality":"240p","height":240,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:25:23.284Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"Victor Halperin","note":"archive.org · 416×240 · 301 МБ","file":"","duration":3922},{"id":"white-zombie-432","provider":"archive","external_id":"WhiteZombie1932","playback_mode":"native_mp4","page_url":"https://archive.org/details/WhiteZombie1932","url":"https://archive.org/download/WhiteZombie1932/WhiteZombie.mp4","embed_url":"","quality":"360p","height":432,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:23:53.964Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"Victor Halperin","note":"archive.org · 768×432 · 608 МБ","file":"","duration":3922}]},{"id":"open-the-general-1926","title":"Генерал","original_title":"The General","year":1926,"type":"movie","runtime":4732,"imdb_id":"","tmdb_id":"","kinopoisk_id":"","genres":["Комедия","Боевик","Немое кино"],"description":"Классическая немая комедия Бастера Китона о машинисте, который в одиночку преследует захвативших его поезд.","poster":"https://archive.org/services/img/TheGeneral1926","sources":[{"id":"the-general-1926-720","provider":"archive","external_id":"TheGeneral1926","playback_mode":"native_mp4","page_url":"https://archive.org/details/TheGeneral1926","url":"https://archive.org/download/TheGeneral1926/The_General_1926_720p.mp4","embed_url":"","quality":"720p","height":720,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:25:43.603Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"Buster Keaton, Clyde Bruckman","note":"archive.org · 960×720 · 957 МБ","file":"","duration":4732},{"id":"the-general-1926-240","provider":"archive","external_id":"TheGeneral1926","playback_mode":"native_mp4","page_url":"https://archive.org/details/TheGeneral1926","url":"https://archive.org/download/TheGeneral1926/The_General_1926_720p_512kb.mp4","embed_url":"","quality":"240p","height":240,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:25:44.465Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"Buster Keaton, Clyde Bruckman","note":"archive.org · 320×240 · 400 МБ","file":"","duration":4732},{"id":"the-general-1926-720","provider":"archive","external_id":"TheGeneral1926","playback_mode":"native_mp4","page_url":"https://archive.org/details/TheGeneral1926","url":"https://archive.org/download/TheGeneral1926/The_General_1926_720p.mp4","embed_url":"","quality":"720p","height":720,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:24:08.529Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"Buster Keaton, Clyde Bruckman","note":"archive.org · 960×720 · 957 МБ","file":"","duration":4732}]},{"id":"open-his-girl-friday","title":"Его девушка пятница","original_title":"His Girl Friday","year":1940,"type":"movie","runtime":5554,"imdb_id":"","tmdb_id":"","kinopoisk_id":"","genres":["Комедия","Драма"],"description":"Эксцентричная комедия Говарда Хоукса с Кэри Грантом и Розалинд Расселл в новостной редакции.","poster":"https://archive.org/services/img/HisGirlFriday1940","sources":[{"id":"his-girl-friday-240","provider":"archive","external_id":"HisGirlFriday1940","playback_mode":"native_mp4","page_url":"https://archive.org/details/HisGirlFriday1940","url":"https://archive.org/download/HisGirlFriday1940/seqhisgirlfridayfull1d_512kb.mp4","embed_url":"","quality":"240p","height":240,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:25:46.008Z","monetization":false,"rights_status":"restricted","license":"CC BY-NC-ND 3.0","license_url":"https://creativecommons.org/licenses/by-nc-nd/3.0/","author":"Howard Hawks","note":"archive.org · 320×240 · 427 МБ","file":"","duration":5554},{"id":"his-girl-friday-236","provider":"archive","external_id":"HisGirlFriday1940","playback_mode":"native_mp4","page_url":"https://archive.org/details/HisGirlFriday1940","url":"https://archive.org/download/HisGirlFriday1940/seqhisgirlfridayfull1d.mp4","embed_url":"","quality":"240p","height":236,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:25:47.187Z","monetization":false,"rights_status":"restricted","license":"CC BY-NC-ND 3.0","license_url":"https://creativecommons.org/licenses/by-nc-nd/3.0/","author":"Howard Hawks","note":"archive.org · 348×236 · 553 МБ","file":"","duration":5554},{"id":"his-girl-friday-240","provider":"archive","external_id":"HisGirlFriday1940","playback_mode":"native_mp4","page_url":"https://archive.org/details/HisGirlFriday1940","url":"https://archive.org/download/HisGirlFriday1940/seqhisgirlfridayfull1d_512kb.mp4","embed_url":"","quality":"240p","height":240,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:24:10.847Z","monetization":false,"rights_status":"restricted","license":"CC BY-NC-ND 3.0","license_url":"https://creativecommons.org/licenses/by-nc-nd/3.0/","author":"Howard Hawks","note":"archive.org · 320×240 · 427 МБ","file":"","duration":5554}]},{"id":"open-the-stranger-1946","title":"Чужестранец","original_title":"The Stranger","year":1946,"type":"movie","runtime":5643,"imdb_id":"","tmdb_id":"","kinopoisk_id":"","genres":["Триллер","Драма"],"description":"Фильм нуар Орсона Уэллса об охотнике за нацистами, который выслеживает беглого военного преступника.","poster":"https://archive.org/services/img/the-stranger-1946","sources":[{"id":"the-stranger-1946-480","provider":"archive","external_id":"the-stranger-1946","playback_mode":"native_mp4","page_url":"https://archive.org/details/the-stranger-1946","url":"https://archive.org/download/the-stranger-1946/The%20Stranger%20(1946).mp4","embed_url":"","quality":"480p","height":480,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:25:39.170Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"Orson Welles","note":"archive.org · 662×480 · 558 МБ","file":"","duration":5643},{"id":"the-stranger-1946-480","provider":"archive","external_id":"the-stranger-1946","playback_mode":"native_mp4","page_url":"https://archive.org/details/the-stranger-1946","url":"https://archive.org/download/the-stranger-1946/The%20Stranger%20(1946).mp4","embed_url":"","quality":"480p","height":480,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:24:04.639Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"Orson Welles","note":"archive.org · 662×480 · 558 МБ","file":"","duration":5643}]},{"id":"open-detour","title":"Объезд","original_title":"Detour","year":1945,"type":"movie","runtime":4058,"imdb_id":"","tmdb_id":"","kinopoisk_id":"","genres":["Нуар","Триллер"],"description":"Один из самых мрачных фильмов нуар: пианист, автостоп и путь в никуда.","poster":"https://archive.org/services/img/detour_ipod","sources":[{"id":"detour-480","provider":"archive","external_id":"detour_ipod","playback_mode":"native_mp4","page_url":"https://archive.org/details/detour_ipod","url":"https://archive.org/download/detour_ipod/Detour.mp4","embed_url":"","quality":"480p","height":480,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:25:40.987Z","monetization":false,"rights_status":"confirmed","license":"Public Domain","license_url":"https://creativecommons.org/licenses/publicdomain/","author":"Edgar G. Ulmer","note":"archive.org · 640×480 · 791 МБ","file":"","duration":4058},{"id":"detour-480","provider":"archive","external_id":"detour_ipod","playback_mode":"native_mp4","page_url":"https://archive.org/details/detour_ipod","url":"https://archive.org/download/detour_ipod/Detour.mp4","embed_url":"","quality":"480p","height":480,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:24:06.079Z","monetization":false,"rights_status":"confirmed","license":"Public Domain","license_url":"https://creativecommons.org/licenses/publicdomain/","author":"Edgar G. Ulmer","note":"archive.org · 640×480 · 791 МБ","file":"","duration":4058}]},{"id":"open-dragon-painter","title":"Художник драконов","original_title":"The Dragon Painter","year":1919,"type":"movie","runtime":3586,"imdb_id":"","tmdb_id":"","kinopoisk_id":"","genres":["Драма","Немое кино"],"description":"Немая драма с Сессу Хаякавой о молодом художнике, который считает себя драконом.","poster":"https://archive.org/services/img/the-dragon-painter-1919","sources":[{"id":"dragon-painter-480","provider":"archive","external_id":"the-dragon-painter-1919","playback_mode":"native_mp4","page_url":"https://archive.org/details/the-dragon-painter-1919","url":"https://archive.org/download/the-dragon-painter-1919/The%20Dragon%20Painter%20(1919).mp4","embed_url":"","quality":"480p","height":480,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:25:24.692Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"William Worthington","note":"archive.org · 854×480 · 344 МБ","file":"","duration":3586},{"id":"dragon-painter-480","provider":"archive","external_id":"the-dragon-painter-1919","playback_mode":"native_mp4","page_url":"https://archive.org/details/the-dragon-painter-1919","url":"https://archive.org/download/the-dragon-painter-1919/The%20Dragon%20Painter%20(1919).mp4","embed_url":"","quality":"480p","height":480,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:23:56.149Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"William Worthington","note":"archive.org · 854×480 · 344 МБ","file":"","duration":3586}]},{"id":"open-snow-white-1916","title":"Белоснежка","original_title":"Snow White","year":1916,"type":"movie","runtime":3778,"imdb_id":"","tmdb_id":"","kinopoisk_id":"","genres":["Фэнтези","Немое кино"],"description":"Одна из первых экранизаций сказки братьев Гримм, снятая в 1916 году.","poster":"https://archive.org/services/img/snow-white-1916_202507","sources":[{"id":"snow-white-1916-440","provider":"archive","external_id":"snow-white-1916_202507","playback_mode":"native_mp4","page_url":"https://archive.org/details/snow-white-1916_202507","url":"https://archive.org/download/snow-white-1916_202507/Snow%20White%20(1916).mp4","embed_url":"","quality":"360p","height":440,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:25:27.512Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"J. Searle Dawley","note":"archive.org · 582×440 · 367 МБ","file":"","duration":3778},{"id":"snow-white-1916-440","provider":"archive","external_id":"snow-white-1916_202507","playback_mode":"native_mp4","page_url":"https://archive.org/details/snow-white-1916_202507","url":"https://archive.org/download/snow-white-1916_202507/Snow%20White%20(1916).mp4","embed_url":"","quality":"360p","height":440,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:23:57.627Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"J. Searle Dawley","note":"archive.org · 582×440 · 367 МБ","file":"","duration":3778}]},{"id":"open-joyless-street","title":"Безрадостный переулок","original_title":"Die freudlose Gasse","year":1925,"type":"movie","runtime":3630,"imdb_id":"","tmdb_id":"","kinopoisk_id":"","genres":["Драма","Немое кино"],"description":"Немая драма Георга Пабста о Вене после Первой мировой войны, одна из первых больших ролей Греты Гарбо.","poster":"https://archive.org/services/img/JoylessStreet","sources":[{"id":"joyless-street-480","provider":"archive","external_id":"JoylessStreet","playback_mode":"native_mp4","page_url":"https://archive.org/details/JoylessStreet","url":"https://archive.org/download/JoylessStreet/JoylessStreet.mp4","embed_url":"","quality":"480p","height":480,"language":"de","voice":"","verified":true,"checked_at":"2026-12-13T16:25:30.047Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"G. W. Pabst","note":"archive.org · 600×480 · 302 МБ","file":"","duration":3630},{"id":"joyless-street-240","provider":"archive","external_id":"JoylessStreet","playback_mode":"native_mp4","page_url":"https://archive.org/details/JoylessStreet","url":"https://archive.org/download/JoylessStreet/JoylessStreet_512kb.mp4","embed_url":"","quality":"240p","height":240,"language":"de","voice":"","verified":true,"checked_at":"2026-12-13T16:25:32.058Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"G. W. Pabst","note":"archive.org · 320×240 · 222 МБ","file":"","duration":3630},{"id":"joyless-street-480","provider":"archive","external_id":"JoylessStreet","playback_mode":"native_mp4","page_url":"https://archive.org/details/JoylessStreet","url":"https://archive.org/download/JoylessStreet/JoylessStreet.mp4","embed_url":"","quality":"480p","height":480,"language":"de","voice":"","verified":true,"checked_at":"2026-12-13T16:23:59.260Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"G. W. Pabst","note":"archive.org · 600×480 · 302 МБ","file":"","duration":3630}]},{"id":"open-man-from-beyond","title":"Человек из ниоткуда","original_title":"The Man from Beyond","year":1922,"type":"movie","runtime":3637,"imdb_id":"","tmdb_id":"","kinopoisk_id":"","genres":["Фантастика","Немое кино"],"description":"Немая фантастическая драма с Гарри Гудини, замороженным во льдах на сто лет.","poster":"https://archive.org/services/img/the-man-from-beyond-1922","sources":[{"id":"man-from-beyond-1080","provider":"archive","external_id":"the-man-from-beyond-1922","playback_mode":"native_mp4","page_url":"https://archive.org/details/the-man-from-beyond-1922","url":"https://archive.org/download/the-man-from-beyond-1922/The%20Man%20from%20Beyond%20(1922).mp4","embed_url":"","quality":"1080p","height":1080,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:25:33.906Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"Burton L. King","note":"archive.org · 1524×1080 · 1861 МБ","file":"","duration":3637},{"id":"man-from-beyond-1080","provider":"archive","external_id":"the-man-from-beyond-1922","playback_mode":"native_mp4","page_url":"https://archive.org/details/the-man-from-beyond-1922","url":"https://archive.org/download/the-man-from-beyond-1922/The%20Man%20from%20Beyond%20(1922).mp4","embed_url":"","quality":"1080p","height":1080,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:24:01.860Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"Burton L. King","note":"archive.org · 1524×1080 · 1861 МБ","file":"","duration":3637}]},{"id":"open-blood-on-the-sun","title":"Кровь на солнце","original_title":"Blood on the Sun","year":1945,"type":"movie","runtime":5618,"imdb_id":"","tmdb_id":"","kinopoisk_id":"","genres":["Боевик","Драма"],"description":"Шпионская драма с Джеймсом Кэгни о борьбе с японскими милитаристами накануне Второй мировой войны.","poster":"https://archive.org/services/img/blood-on-the-sun-1945_202310","sources":[{"id":"blood-on-the-sun-1080","provider":"archive","external_id":"blood-on-the-sun-1945_202310","playback_mode":"native_mp4","page_url":"https://archive.org/details/blood-on-the-sun-1945_202310","url":"https://archive.org/download/blood-on-the-sun-1945_202310/Blood%20On%20The%20Sun%20(1945).ia.mp4","embed_url":"","quality":"1080p","height":1080,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:25:36.858Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"Frank Lloyd","note":"archive.org · 1920×1080 · 1235 МБ","file":"","duration":5618},{"id":"blood-on-the-sun-1080","provider":"archive","external_id":"blood-on-the-sun-1945_202310","playback_mode":"native_mp4","page_url":"https://archive.org/details/blood-on-the-sun-1945_202310","url":"https://archive.org/download/blood-on-the-sun-1945_202310/Blood%20On%20The%20Sun%20(1945).ia.mp4","embed_url":"","quality":"1080p","height":1080,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:24:03.195Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"Frank Lloyd","note":"archive.org · 1920×1080 · 1235 МБ","file":"","duration":5618}]},{"id":"open-der-hund-von-baskerville","title":"Собака Баскервилей","original_title":"Der Hund von Baskerville","year":1929,"type":"movie","runtime":3954,"imdb_id":"","tmdb_id":"","kinopoisk_id":"","genres":["Детектив","Ужасы","Немое кино"],"description":"Немецкая немая экранизация повести о Шерлоке Холмсе «Собака Баскервилей». Общественное достояние.","poster":"https://archive.org/services/img/der.-hund.-von.-baskerville.-1929","sources":[{"id":"hund-1000","provider":"archive","external_id":"der.-hund.-von.-baskerville.-1929","playback_mode":"native_mp4","page_url":"https://archive.org/details/der.-hund.-von.-baskerville.-1929","url":"https://archive.org/download/der.-hund.-von.-baskerville.-1929/Der%20Hund%20Von%20Baskerville%20(1929)/mp4/Der.Hund.Von.Baskerville.1929.mp4","embed_url":"","quality":"1080p","height":1000,"language":"de","voice":"","verified":true,"checked_at":"2026-12-13T00:00:00.000Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"Richard Oswald","note":"1124 МБ · 1386×1036","file":"","duration":3954},{"id":"hund-von-baskerville-1036","provider":"archive","external_id":"der.-hund.-von.-baskerville.-1929","playback_mode":"native_mp4","page_url":"https://archive.org/details/der.-hund.-von.-baskerville.-1929","url":"https://archive.org/download/der.-hund.-von.-baskerville.-1929/Der%20Hund%20Von%20Baskerville%20(1929)/mp4/Der.Hund.Von.Baskerville.1929.mp4","embed_url":"","quality":"1080p","height":1036,"language":"de","voice":"","verified":true,"checked_at":"2026-12-13T16:25:48.480Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"Richard Oswald","note":"archive.org · 1386×1036 · 1124 МБ","file":"","duration":3954}]},{"id":"open-cave-of-the-silken-web","title":"Пещера шёлковой паутины","original_title":"Cave of the Silken Web","year":1927,"type":"movie","runtime":3630,"imdb_id":"","tmdb_id":"","kinopoisk_id":"","genres":["Фэнтези","Приключения","Немое кино"],"description":"Китайский немой фантастический фильм 1927 года по мотивам «Путешествия на Запад».","poster":"https://archive.org/services/img/caveof-1","sources":[{"id":"cave-of-the-silken-web-1012","provider":"archive","external_id":"caveof-1","playback_mode":"native_mp4","page_url":"https://archive.org/details/caveof-1","url":"https://archive.org/download/caveof-1/CAVEOF~1.MP4","embed_url":"","quality":"1080p","height":1012,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:25:50.101Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"Dan Duyu","note":"archive.org · 1920×1012 · 1453 МБ","file":"","duration":3630},{"id":"cave-of-the-silken-web-480","provider":"archive","external_id":"caveof-1","playback_mode":"native_mp4","page_url":"https://archive.org/details/caveof-1","url":"https://archive.org/download/caveof-1/CAVEOF~1.mp4","embed_url":"","quality":"480p","height":480,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:25:50.551Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"Dan Duyu","note":"archive.org · 910×480 · 349 МБ","file":"","duration":3630},{"id":"cave-of-the-silken-web-1012","provider":"archive","external_id":"caveof-1","playback_mode":"native_mp4","page_url":"https://archive.org/details/caveof-1","url":"https://archive.org/download/caveof-1/CAVEOF~1.MP4","embed_url":"","quality":"1080p","height":1012,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:24:18.580Z","monetization":false,"rights_status":"confirmed","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","author":"Dan Duyu","note":"archive.org · 1920×1012 · 1453 МБ","file":"","duration":3630}]},{"id":"open-a-shriek-in-the-night","title":"Крик в ночи","original_title":"A Shriek in the Night","year":1933,"type":"movie","runtime":3996,"imdb_id":"","tmdb_id":"","kinopoisk_id":"","genres":["Детектив","Триллер"],"description":"Детективная история 1933 года о серии загадочных убийств в высотном доме.","poster":"https://archive.org/services/img/A.Shriek.in.the.Night","sources":[{"id":"a-shriek-in-the-night-480","provider":"archive","external_id":"A.Shriek.in.the.Night","playback_mode":"native_mp4","page_url":"https://archive.org/details/A.Shriek.in.the.Night","url":"https://archive.org/download/A.Shriek.in.the.Night/A_Shriek_in_the_Night.mp4","embed_url":"","quality":"480p","height":480,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:25:52.080Z","monetization":false,"rights_status":"confirmed","license":"CC BY 3.0","license_url":"https://creativecommons.org/licenses/by/3.0/","author":"Albert Ray","note":"archive.org · 640×480 · 665 МБ","file":"","duration":3996},{"id":"a-shriek-in-the-night-240","provider":"archive","external_id":"A.Shriek.in.the.Night","playback_mode":"native_mp4","page_url":"https://archive.org/details/A.Shriek.in.the.Night","url":"https://archive.org/download/A.Shriek.in.the.Night/A_Shriek_in_the_Night_512kb.mp4","embed_url":"","quality":"240p","height":240,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:25:53.030Z","monetization":false,"rights_status":"confirmed","license":"CC BY 3.0","license_url":"https://creativecommons.org/licenses/by/3.0/","author":"Albert Ray","note":"archive.org · 320×240 · 322 МБ","file":"","duration":3996},{"id":"a-shriek-in-the-night-480","provider":"archive","external_id":"A.Shriek.in.the.Night","playback_mode":"native_mp4","page_url":"https://archive.org/details/A.Shriek.in.the.Night","url":"https://archive.org/download/A.Shriek.in.the.Night/A_Shriek_in_the_Night.mp4","embed_url":"","quality":"480p","height":480,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T16:24:20.486Z","monetization":false,"rights_status":"confirmed","license":"CC BY 3.0","license_url":"https://creativecommons.org/licenses/by/3.0/","author":"Albert Ray","note":"archive.org · 640×480 · 665 МБ","file":"","duration":3996}]},{"id":"open-big-buck-bunny","title":"Big Buck Bunny","original_title":"Big Buck Bunny","year":2008,"type":"short","runtime":597,"imdb_id":"tt1254207","tmdb_id":"","kinopoisk_id":"","genres":["Анимация","Комедия"],"description":"Открытый короткометражный фильм Blender Foundation. Файл с суффиксом 720p на archive.org фактически отдаёт 640×360 (измерено в Chrome), поэтому качество указано честно.","poster":"https://archive.org/services/img/BigBuckBunny_124","sources":[{"id":"bbb-360","provider":"archive","external_id":"BigBuckBunny_124","playback_mode":"native_mp4","page_url":"https://archive.org/details/BigBuckBunny_124","url":"https://archive.org/download/BigBuckBunny_124/Content/big_buck_bunny_720p_surround.mp4","embed_url":"","quality":"360p","height":360,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T00:00:00.000Z","monetization":false,"rights_status":"confirmed","license":"CC BY 3.0","license_url":"https://creativecommons.org/licenses/by/3.0/","author":"Blender Foundation","note":"640×360 (измерено)","file":"","duration":597}]},{"id":"open-sintel","title":"Sintel","original_title":"Sintel","year":2010,"type":"short","runtime":888,"imdb_id":"","tmdb_id":"","kinopoisk_id":"","genres":["Анимация","Фэнтези"],"description":"Открытый короткометражный фильм Blender Foundation о девушке и драконе. Файл 512 кбит/с; разрешение 564×240 измерено в Chrome.","poster":"https://archive.org/services/img/Sintel","sources":[{"id":"sintel-240","provider":"archive","external_id":"Sintel","playback_mode":"native_mp4","page_url":"https://archive.org/details/Sintel","url":"https://archive.org/download/Sintel/sintel-2048-stereo_512kb.mp4","embed_url":"","quality":"240p","height":240,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T00:00:00.000Z","monetization":false,"rights_status":"confirmed","license":"CC BY 3.0","license_url":"https://creativecommons.org/licenses/by/3.0/","author":"Blender Foundation","note":"564×240 (измерено)","file":"","duration":888}]},{"id":"open-elephants-dream","title":"Elephants Dream","original_title":"Elephants Dream","year":2006,"type":"short","runtime":654,"imdb_id":"","tmdb_id":"","kinopoisk_id":"","genres":["Анимация","Фантастика"],"description":"Первый открытый фильм Blender Foundation. Версия 512 кбит/с; разрешение 426×240 измерено в Chrome.","poster":"https://archive.org/services/img/ElephantsDream","sources":[{"id":"dream-240","provider":"archive","external_id":"ElephantsDream","playback_mode":"native_mp4","page_url":"https://archive.org/details/ElephantsDream","url":"https://archive.org/download/ElephantsDream/ed_1024_512kb.mp4","embed_url":"","quality":"240p","height":240,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T00:00:00.000Z","monetization":false,"rights_status":"confirmed","license":"CC BY 3.0 US","license_url":"https://creativecommons.org/licenses/by/3.0/us/","author":"Orange Open Movie Project","note":"426×240 (измерено)","file":"","duration":654}]},{"id":"open-tears-of-steel","title":"Tears of Steel","original_title":"Tears of Steel","year":2012,"type":"short","runtime":734,"imdb_id":"","tmdb_id":"","kinopoisk_id":"","genres":["Фантастика","Боевик"],"description":"Открытый научно-фантастический фильм Blender Foundation с живыми актёрами и компьютерной графикой. Файл 720p; фактическое разрешение 862×360 измерено в Chrome.","poster":"https://archive.org/services/img/Tears-of-Steel","sources":[{"id":"tears-360","provider":"archive","external_id":"Tears-of-Steel","playback_mode":"native_mp4","page_url":"https://archive.org/details/Tears-of-Steel","url":"https://archive.org/download/Tears-of-Steel/tears_of_steel_720p.mp4","embed_url":"","quality":"360p","height":360,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T00:00:00.000Z","monetization":false,"rights_status":"confirmed","license":"CC BY 3.0","license_url":"https://creativecommons.org/licenses/by/3.0/","author":"Blender Foundation","note":"862×360 (измерено)","file":"","duration":734}]},{"id":"open-caminandes-1","title":"Caminandes 1: Llama Drama","original_title":"Caminandes 1: Llama Drama","year":2013,"type":"short","runtime":90,"imdb_id":"","tmdb_id":"","kinopoisk_id":"","genres":["Анимация","Комедия"],"description":"Первая короткометражка о ламе Коро. Файл 1080p с archive.org.","poster":"https://archive.org/services/img/Caminandes1LlamaDrama","sources":[{"id":"caminandes1-1080","provider":"archive","external_id":"Caminandes1LlamaDrama","playback_mode":"native_mp4","page_url":"https://archive.org/details/Caminandes1LlamaDrama","url":"https://archive.org/download/Caminandes1LlamaDrama/01_llama_drama_1080p.mp4","embed_url":"","quality":"1080p","height":1080,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T00:00:00.000Z","monetization":false,"rights_status":"confirmed","license":"CC BY 3.0","license_url":"https://creativecommons.org/licenses/by/3.0/","author":"Pablo Vázquez / Blender Foundation","note":"1080p","file":"","duration":90}]},{"id":"open-caminandes-2","title":"Caminandes 2: Gran Dillama","original_title":"Caminandes 2: Gran Dillama","year":2013,"type":"short","runtime":146,"imdb_id":"","tmdb_id":"","kinopoisk_id":"","genres":["Анимация","Комедия"],"description":"Вторая короткометражка о ламе Коро. Файл 1080p с archive.org.","poster":"https://archive.org/services/img/Caminandes2GranDillama","sources":[{"id":"caminandes2-1080","provider":"archive","external_id":"Caminandes2GranDillama","playback_mode":"native_mp4","page_url":"https://archive.org/details/Caminandes2GranDillama","url":"https://archive.org/download/Caminandes2GranDillama/02_gran_dillama_1080p.mp4","embed_url":"","quality":"1080p","height":1080,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T00:00:00.000Z","monetization":false,"rights_status":"confirmed","license":"CC BY 3.0","license_url":"https://creativecommons.org/licenses/by/3.0/","author":"Pablo Vázquez / Blender Foundation","note":"1080p","file":"","duration":146}]},{"id":"open-caminandes-3","title":"Caminandes 3: Llamigos","original_title":"Caminandes 3: Llamigos","year":2016,"type":"short","runtime":150,"imdb_id":"","tmdb_id":"","kinopoisk_id":"","genres":["Анимация","Комедия"],"description":"Третья короткометражка о ламе Коро. Файл 1080p с archive.org.","poster":"https://archive.org/services/img/CaminandesLlamigos","sources":[{"id":"caminandes3-1080","provider":"archive","external_id":"CaminandesLlamigos","playback_mode":"native_mp4","page_url":"https://archive.org/details/CaminandesLlamigos","url":"https://archive.org/download/CaminandesLlamigos/Caminandes_%20Llamigos-1080p.mp4","embed_url":"","quality":"1080p","height":1080,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T00:00:00.000Z","monetization":false,"rights_status":"confirmed","license":"CC BY 3.0","license_url":"https://creativecommons.org/licenses/by/3.0/","author":"Blender Foundation","note":"1080p","file":"","duration":150}]},{"id":"open-cosmos-laundromat","title":"Cosmos Laundromat: First Cycle","original_title":"Cosmos Laundromat: First Cycle","year":2015,"type":"short","runtime":731,"imdb_id":"","tmdb_id":"","kinopoisk_id":"","genres":["Анимация","Фантастика"],"description":"Пилотный эпизод открытого проекта Blender Foundation. Файл 1080p; кадр 1920×804 (широкоэкранный) измерен в Chrome.","poster":"https://archive.org/services/img/CosmosLaundromatFirstCycle","sources":[{"id":"cosmos-1080","provider":"archive","external_id":"CosmosLaundromatFirstCycle","playback_mode":"native_mp4","page_url":"https://archive.org/details/CosmosLaundromatFirstCycle","url":"https://archive.org/download/CosmosLaundromatFirstCycle/Cosmos%20Laundromat%20-%20First%20Cycle%20(1080p).mp4","embed_url":"","quality":"1080p","height":1080,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T00:00:00.000Z","monetization":false,"rights_status":"confirmed","license":"CC BY 4.0","license_url":"https://creativecommons.org/licenses/by/4.0/","author":"Blender Foundation","note":"1920×804 (измерено)","file":"","duration":731}]},{"id":"open-bbb-hls","title":"Big Buck Bunny (HLS, адаптивный)","original_title":"Big Buck Bunny","year":2008,"type":"short","runtime":634,"imdb_id":"","tmdb_id":"","kinopoisk_id":"","genres":["Анимация","Комедия"],"description":"Публичный HLS-поток Mux. Список качеств читается из master-манифеста при открытии карточки. Варианты качества получают стабильные ID на основе фильма, качества и озвучки.","poster":"https://archive.org/services/img/BigBuckBunny_124","sources":[{"id":"bbb-hls-master","provider":"archive","external_id":"mux-x36xhzz","playback_mode":"native_hls","page_url":"https://test-streams.mux.dev/","url":"https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8","embed_url":"","quality":"auto","height":0,"language":"en","voice":"","verified":true,"checked_at":"2026-12-13T00:00:00.000Z","monetization":false,"rights_status":"confirmed","license":"CC BY 3.0","license_url":"https://creativecommons.org/licenses/by/3.0/","author":"Blender Foundation / Mux","note":"master playlist, качества определяются при открытии","file":"","duration":634}]}],"title":"TVSMART Открытый каталог","license_note":"Фильмы распространяются по свободным лицензиям и находятся в общественном достоянии. Права принадлежат авторам, указанным в карточке. TVSMART не является правообладателем и не размещает видео у себя. Для источников с ограничениями (например CC BY-NC-ND) монетизация отключена."};
+    });
+
+    __define("src/online/providers/archive", function (module, exports, require) {
+/**
+ * TVSMART Online - Internet Archive provider.
+ *
+ * Films are curated in data/sources/archives.json (identifier + licence
+ * expectations). The provider never trusts that file blindly: on init it asks
+ * archive.org/metadata for the real title, duration, licence and MP4 files.
+ * A film only becomes playable when a real MP4 with a real height exists.
+ *
+ * One film has several qualities (480p/720p/1080p) but stays one card: the
+ * sources list holds each rendition, so the user picks quality without seeing
+ * the same film three times.
+ */
+'use strict'
+
+var util = require("src/online/core/util")
+var http = require("src/online/core/http")
+var archive = require("src/online/core/archive")
+var catalogSchema = require("src/online/core/catalog-schema")
+var store = require("src/online/core/store")
+var common = require("src/online/providers/common")
+
+var CURATED = require("data/sources/archives")
+
+var PROVIDER = {
+  id: 'archive',
+  name: 'Internet Archive',
+  description: 'Полнометражные фильмы в общественном достоянии с archive.org',
+  kind: 'archive',
+  enabled: true,
+  status: 'ready'
+}
+
+var state = {
+  films: null,
+  at: '',
+  error: '',
+  refreshed: 0
+}
+
+function curated() {
+  return (CURATED && CURATED.archives) || []
+}
+
+function buildItem(entry, data, options) {
+  options = options || {}
+
+  var film = archive.toFilm(entry.identifier, data)
+  var minDuration = Number(entry.min_duration) || 0
+
+  if (!film.versions.length) {
+    return { error: 'нет MP4 с известным разрешением' }
+  }
+
+  if (minDuration && film.duration && film.duration < minDuration) {
+    return { error: 'продолжительность ' + film.duration + ' с меньше ожидаемой ' + minDuration + ' с' }
+  }
+
+  if (!film.license.url && !entry.license_url) {
+    return { error: 'лицензия не подтверждена ни в метаданных, ни в курируемом списке' }
+  }
+
+  var streams = archive.streamsOf(film)
+
+  for (var i = 0; i < streams.length; i++) {
+    streams[i].license = entry.license || film.license.name || ''
+    streams[i].license_url = entry.license_url || film.license.url || ''
+    streams[i].author = entry.author || film.creator || ''
+    streams[i].note = 'archive.org · ' + streams[i].quality + ' · ' + (entry.author || film.creator || 'автор не указан')
+  }
+
+  var item = common.normalizeItem(PROVIDER, {
+    id: entry.id || entry.identifier,
+    title: entry.title || film.title,
+    original_title: entry.original_title || film.title,
+    year: entry.year || film.year || '',
+    type: 'movie',
+    runtime: film.duration || 0,
+    author: entry.author || film.creator || '',
+    license: entry.license || film.license.name || '',
+    licenseUrl: entry.license_url || film.license.url || '',
+    sourceUrl: film.pageUrl,
+    poster: film.poster,
+    description: entry.description || film.description,
+    genres: entry.genres || [],
+    language: entry.language || film.language || '',
+    rightsNote: entry.rights_note || '',
+    monetization: false,
+    verified: options.verified === true,
+    streams: streams
+  })
+
+  item.streams = streams
+  item.identifier = entry.identifier
+  item.checkedAt = new Date().toISOString()
+
+  return { item: item, film: film }
+}
+
+/**
+ * Fetch and verify every curated film. Requests are sequential on purpose:
+ * archive.org asks clients not to hammer the metadata endpoint, and this runs
+ * once per session / once per import.
+ */
+function load(options) {
+  options = options || {}
+
+  var list = curated()
+  var items = []
+  var problems = []
+  var token = options.token
+
+  function step(index) {
+    if (index >= list.length) {
+      state.films = items
+      state.at = new Date().toISOString()
+      state.error = problems.length && !items.length ? problems[0].error : ''
+      state.refreshed = items.length
+
+      return Promise.resolve({ items: items, problems: problems })
+    }
+
+    var entry = list[index]
+
+    return http.json(archive.metadataUrl(entry.identifier), {
+      timeout: options.timeout || 15000,
+      retries: 1,
+      token: token,
+      cache: options.cache === false ? null : { key: 'tvsmart-archive-' + entry.identifier, ttl: 6 * 60 * 60 * 1000 }
+    }).then(function (result) {
+      var built = buildItem(entry, result.data, { verified: true })
+
+      if (built.item) items.push(built.item)
+      else problems.push({ id: entry.identifier, error: built.error })
+
+      return step(index + 1)
+    }).catch(function (error) {
+      problems.push({ id: entry.identifier, error: error.message || String(error) })
+
+      return step(index + 1)
+    })
+  }
+
+  return step(0)
+}
+
+function init() {
+  return load({}).then(function (result) {
+    store.diagPush('archive', 'проверено ' + curated().length + ' фильмов, доступно ' + result.items.length +
+      (result.problems.length ? ', проблем: ' + result.problems.length : ''))
+
+    return result.items.length > 0
+  })
+}
+
+function ensure() {
+  if (state.films) return Promise.resolve(state.films)
+
+  return load({}).then(function (result) {
+    return result.items
+  })
+}
+
+function list() {
+  return state.films || []
+}
+
+function items() {
+  return list()
+}
+
+function toProviderItem(item) {
+  return common.normalizeItem(PROVIDER, util.assign({}, item, { streams: item.sources || item.streams || [] }))
+}
+
+function search(query) {
+  return ensure().then(function (films) {
+    var matcher = require("src/online/core/matcher")
+    var results = matcher.matchAll(query, films)
+
+    var found = []
+
+    for (var i = 0; i < results.length; i++) {
+      var match = results[i].match
+
+      // Only confident matches are returned from a card search. Partial
+      // matches are offered by the UI as a manual choice, never auto-played.
+      if (!match.confident) continue
+
+      var item = toProviderItem(results[i].item)
+
+      item.match = {
+        score: match.score,
+        method: match.method,
+        reasons: match.reasons
+      }
+
+      found.push(item)
+    }
+
+    return found
+  })
+}
+
+function getSeasons() {
+  return Promise.resolve([])
+}
+
+function getEpisodes() {
+  return Promise.resolve([])
+}
+
+function getVoices(item) {
+  return getStreams(item).then(function (streams) {
+    return common.voicesOf(streams)
+  })
+}
+
+function getStreams(item) {
+  return ensure().then(function (films) {
+    var source = null
+
+    for (var i = 0; i < films.length; i++) {
+      if (films[i].id === item.id || films[i].identifier === item.id) source = films[i]
+    }
+
+    if (!source) return []
+
+    var streams = []
+
+    for (var j = 0; j < source.streams.length; j++) {
+      var stream = common.normalizeStream(PROVIDER, source, source.streams[j])
+
+      stream.itemId = source.id
+      stream.license = source.license
+      stream.licenseUrl = source.licenseUrl
+      stream.author = source.author
+      stream.pageUrl = source.sourceUrl
+      stream.ads = false
+      stream.monetization = false
+
+      streams.push(stream)
+    }
+
+    return streams
+  })
+}
+
+function resolveStream(stream) {
+  if (!stream || !stream.url) return Promise.reject(new Error('Нет адреса потока archive.org'))
+
+  if (!util.isHttps(stream.url)) return Promise.reject(new Error('archive.org: адрес не HTTPS'))
+
+  // archive.org direct links are stable; nothing to sign or refresh.
+  return Promise.resolve(util.assign({}, stream, {
+    provider: PROVIDER.id,
+    providerName: PROVIDER.name,
+    playbackMode: 'native_mp4',
+    pageUrl: stream.pageUrl || ''
+  }))
+}
+
+function healthCheck() {
+  var sample = curated()[0]
+
+  if (!sample) {
+    return Promise.resolve({ ok: false, status: 'error', detail: 'Список архивов пуст', ms: 0 })
+  }
+
+  var started = util.now()
+
+  return http.json(archive.metadataUrl(sample.identifier), {
+    timeout: 8000,
+    retries: 0
+  }).then(function (result) {
+    var film = archive.toFilm(sample.identifier, result.data)
+    var ok = film.versions.length > 0
+
+    return {
+      ok: ok,
+      status: ok ? 'ok' : 'error',
+      detail: ok
+        ? 'archive.org metadata доступен · ' + film.title + ' · ' + film.versions.length + ' качеств'
+        : 'metadata получен, но MP4 не найдены',
+      ms: Math.round(util.now() - started)
+    }
+  }).catch(function (error) {
+    return {
+      ok: false,
+      status: error.code === 'cors' ? 'unknown' : 'error',
+      detail: 'archive.org недоступен: ' + (error.message || error),
+      ms: Math.round(util.now() - started)
+    }
+  })
+}
+
+function destroy() {
+  state.films = null
+
+  return Promise.resolve(true)
+}
+
+module.exports = {
+  id: PROVIDER.id,
+  name: PROVIDER.name,
+  description: PROVIDER.description,
+  kind: PROVIDER.kind,
+  enabled: PROVIDER.enabled,
+  status: PROVIDER.status,
+  init: init,
+  load: load,
+  ensure: ensure,
+  list: list,
+  items: items,
+  search: search,
+  getSeasons: getSeasons,
+  getEpisodes: getEpisodes,
+  getVoices: getVoices,
+  getStreams: getStreams,
+  resolveStream: resolveStream,
+  healthCheck: healthCheck,
+  destroy: destroy,
+  buildItem: buildItem,
+  curated: curated,
+  schema: catalogSchema,
   state: function () {
     return {
-      source: state.source,
+      films: list().length,
+      curated: curated().length,
       at: state.at,
-      error: state.error,
-      count: items().length
+      error: state.error
     }
   }
 }
     });
 
-    __define("data/catalog", function (module) {
-        module.exports = {"schema":1,"updated":"2026-12-13","title":"TVSMART Открытый каталог","license_note":"Все фильмы распространяются по свободным лицензиям Creative Commons. Права принадлежат авторам, указанным в карточке. TVSMART не является правообладателем и не размещает видео у себя.","items":[{"id":"open-bbb-720","title":"Big Buck Bunny","original_title":"Big Buck Bunny","year":2008,"type":"movie","runtime":597,"author":"Blender Foundation","license":"CC BY 3.0","license_url":"https://creativecommons.org/licenses/by/3.0/","source_url":"https://archive.org/details/BigBuckBunny_124","poster":"https://archive.org/services/img/BigBuckBunny_124","genres":["Анимация","Комедия"],"description":"Открытый короткометражный фильм Blender Foundation. Файл с суффиксом 720p на archive.org фактически отдаёт 640×360 (измерено в Chrome), поэтому качество указано честно.","streams":[{"id":"open-bbb-720-mp4","url":"https://archive.org/download/BigBuckBunny_124/Content/big_buck_bunny_720p_surround.mp4","type":"mp4","quality":"360p","voice":"Оригинал","voice_lang":"en","ads":false}]},{"id":"open-sintel-2k","title":"Sintel","original_title":"Sintel","year":2010,"type":"movie","runtime":888,"author":"Blender Foundation","license":"CC BY 3.0","license_url":"https://creativecommons.org/licenses/by/3.0/","source_url":"https://archive.org/details/Sintel","poster":"https://archive.org/services/img/Sintel","genres":["Анимация","Фэнтези"],"description":"Открытый фильм Blender Foundation о девушке и драконе. Файл 512 кбит/с; разрешение 564×240 измерено в Chrome.","streams":[{"id":"open-sintel-2k-mp4","url":"https://archive.org/download/Sintel/sintel-2048-stereo_512kb.mp4","type":"mp4","quality":"240p","voice":"Оригинал","voice_lang":"en","ads":false}]},{"id":"open-ed-512","title":"Elephants Dream","original_title":"Elephants Dream","year":2006,"type":"movie","runtime":654,"author":"Orange Open Movie Project","license":"CC BY 3.0 US","license_url":"https://creativecommons.org/licenses/by/3.0/us/","source_url":"https://archive.org/details/ElephantsDream","poster":"https://archive.org/services/img/ElephantsDream","genres":["Анимация","Фантастика"],"description":"Первый открытый фильм Blender Foundation. Версия 512 кбит/с; разрешение 426×240 измерено в Chrome.","streams":[{"id":"open-ed-512-mp4","url":"https://archive.org/download/ElephantsDream/ed_1024_512kb.mp4","type":"mp4","quality":"240p","voice":"Оригинал","voice_lang":"en","ads":false}]},{"id":"open-tos-720","title":"Tears of Steel","original_title":"Tears of Steel","year":2012,"type":"movie","runtime":734,"author":"Blender Foundation","license":"CC BY 3.0","license_url":"https://creativecommons.org/licenses/by/3.0/","source_url":"https://archive.org/details/Tears-of-Steel","poster":"https://archive.org/services/img/Tears-of-Steel","genres":["Фантастика","Боевик"],"description":"Открытый научно-фантастический фильм Blender Foundation с живыми актёрами и компьютерной графикой. Файл 720p; фактическое разрешение 862×360 измерено в Chrome.","streams":[{"id":"open-tos-720-mp4","url":"https://archive.org/download/Tears-of-Steel/tears_of_steel_720p.mp4","type":"mp4","quality":"360p","voice":"Оригинал","voice_lang":"en","ads":false}]},{"id":"open-caminandes-1","title":"Caminandes 1: Llama Drama","original_title":"Caminandes 1: Llama Drama","year":2013,"type":"movie","runtime":90,"author":"Pablo Vázquez / Blender Foundation","license":"CC BY 3.0","license_url":"https://creativecommons.org/licenses/by/3.0/","source_url":"https://archive.org/details/Caminandes1LlamaDrama","poster":"https://archive.org/services/img/Caminandes1LlamaDrama","genres":["Анимация","Комедия"],"description":"Первая короткометражка о ламе Коро. Файл 1080p с archive.org.","streams":[{"id":"open-caminandes-1-mp4","url":"https://archive.org/download/Caminandes1LlamaDrama/01_llama_drama_1080p.mp4","type":"mp4","quality":"1080p","voice":"Оригинал","voice_lang":"en","ads":false}]},{"id":"open-caminandes-2","title":"Caminandes 2: Gran Dillama","original_title":"Caminandes 2: Gran Dillama","year":2013,"type":"movie","runtime":146,"author":"Pablo Vázquez / Blender Foundation","license":"CC BY 3.0","license_url":"https://creativecommons.org/licenses/by/3.0/","source_url":"https://archive.org/details/Caminandes2GranDillama","poster":"https://archive.org/services/img/Caminandes2GranDillama","genres":["Анимация","Комедия"],"description":"Вторая короткометражка о ламе Коро. Файл 1080p с archive.org.","streams":[{"id":"open-caminandes-2-mp4","url":"https://archive.org/download/Caminandes2GranDillama/02_gran_dillama_1080p.mp4","type":"mp4","quality":"1080p","voice":"Оригинал","voice_lang":"en","ads":false}]},{"id":"open-caminandes-3","title":"Caminandes 3: Llamigos","original_title":"Caminandes 3: Llamigos","year":2016,"type":"movie","runtime":150,"author":"Blender Foundation","license":"CC BY 3.0","license_url":"https://creativecommons.org/licenses/by/3.0/","source_url":"https://archive.org/details/CaminandesLlamigos","poster":"https://archive.org/services/img/CaminandesLlamigos","genres":["Анимация","Комедия"],"description":"Третья короткометражка о ламе Коро. Файл 1080p с archive.org.","streams":[{"id":"open-caminandes-3-mp4","url":"https://archive.org/download/CaminandesLlamigos/Caminandes_%20Llamigos-1080p.mp4","type":"mp4","quality":"1080p","voice":"Оригинал","voice_lang":"en","ads":false}]},{"id":"open-cosmos-laundromat","title":"Cosmos Laundromat: First Cycle","original_title":"Cosmos Laundromat: First Cycle","year":2015,"type":"movie","runtime":731,"author":"Blender Foundation","license":"CC BY 4.0","license_url":"https://creativecommons.org/licenses/by/4.0/","source_url":"https://archive.org/details/CosmosLaundromatFirstCycle","poster":"https://archive.org/services/img/CosmosLaundromatFirstCycle","genres":["Анимация","Фантастика"],"description":"Пилотный эпизод открытого проекта Blender Foundation. Файл 1080p; кадр 1920×804 (широкоэкранный) измерен в Chrome.","streams":[{"id":"open-cosmos-laundromat-mp4","url":"https://archive.org/download/CosmosLaundromatFirstCycle/Cosmos%20Laundromat%20-%20First%20Cycle%20(1080p).mp4","type":"mp4","quality":"1080p","voice":"Оригинал","voice_lang":"en","ads":false}]},{"id":"open-bbb-hls","title":"Big Buck Bunny (HLS, 5 качеств)","original_title":"Big Buck Bunny","year":2008,"type":"movie","runtime":634,"author":"Blender Foundation / Mux","license":"CC BY 3.0","license_url":"https://creativecommons.org/licenses/by/3.0/","source_url":"https://test-streams.mux.dev/","poster":"https://archive.org/services/img/BigBuckBunny_124","genres":["Анимация","Комедия"],"description":"Публичный HLS-поток Mux. Список качеств читается из master-манифеста при открытии карточки.","hls":true,"streams":[{"id":"open-bbb-hls-master","url":"https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8","type":"hls","quality":"auto","voice":"Оригинал","voice_lang":"en","ads":false}]}]};
+    __define("data/sources/archives", function (module) {
+        module.exports = {"schema":1,"note":"Кураторский список полнометражных фильмов Internet Archive. Проверено вручную: страница archive.org, лицензия, продолжительность, наличие MP4. Импортёр tools/import-archive.js заново сверяет метаданные и не публикует запись, если файл или лицензия не подтверждены.","updated":"2026-12-13","archives":[{"identifier":"Sita_Sings_the_Blues","id":"sita-sings-the-blues","title":"Сита поёт блюз","original_title":"Sita Sings the Blues","year":2008,"author":"Nina Paley","license":"CC0 1.0","license_url":"https://creativecommons.org/publicdomain/zero/1.0/","rights_note":"Фильм передан в общественное достояние (CC0). Отдельные музыкальные произведения в саундтреке имеют более строгие лицензии и разрешены только в контексте фильма. TVSMART не монетизирует этот источник.","language":"en","genres":["Анимация","Музыка","Драма"],"description":"Анимационный фильм Нины Пэйли: древнеиндийский эпос «Рамаяна» в параллели с современной историей расставания, под джазовые записи Аннет Хэншоу 1920-х годов.","min_duration":4800,"expect_height":720},{"identifier":"night_of_the_living_dead_ipod","id":"night-of-the-living-dead","title":"Ночь живых мертвецов","original_title":"Night of the Living Dead","year":1968,"author":"George A. Romero","license":"Public Domain","license_url":"https://creativecommons.org/licenses/publicdomain/","rights_note":"Общественное достояние: копирайт не был продлён из-за отсутствия уведомления. Оригинальная версия 1968 года.","language":"en","genres":["Ужасы","Триллер"],"description":"Классический фильм ужасов Джорджа Ромеро, с которого начался современный зомби-жанр. Группа людей укрывается в доме от оживших мертвецов.","min_duration":5400,"expect_height":480},{"identifier":"battleship-potemkin-1925-by-sergei-m.-eisenstein","id":"battleship-potemkin","title":"Броненосец Потёмкин","original_title":"Броненосец Потёмкин","year":1925,"author":"Сергей Эйзенштейн","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","rights_note":"Немое кино 1925 года, общественное достояние. Восстановленная версия с русскими интертитрами.","language":"ru","genres":["Драма","История","Немое кино"],"description":"Немой фильм Сергея Эйзенштейна о восстании матросов броненосца «Потёмкин» в 1905 году. Одна из вершин мирового кино.","min_duration":3900,"expect_height":1000},{"identifier":"storm-over-asia-1928-by-vsevolod-pudovkin","id":"storm-over-asia","title":"Потомок Чингисхана","original_title":"Потомок Чингисхана","year":1928,"author":"Всеволод Пудовкин","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","rights_note":"Немое кино 1928 года, общественное достояние.","language":"ru","genres":["Драма","История","Немое кино"],"description":"Немой фильм Всеволода Пудовкина о монгольском охотнике, которого британские интервенты пытаются сделать марионеточным правителем.","min_duration":6000,"expect_height":1000},{"identifier":"ivan-the-terrible-part-ii-1958-by-sergei-eisenstein","id":"ivan-the-terrible-part-ii","title":"Иван Грозный. Часть II","original_title":"Иван Грозный. Часть II","year":1958,"author":"Сергей Эйзенштейн","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","rights_note":"Фильм вышел в 1958 году (вторая серия снята в 1946-м, выпущена позже). Общественное достояние по данным archive.org.","language":"ru","genres":["Драма","История"],"description":"Вторая часть исторической эпопеи Сергея Эйзенштейна об Иване Грозном, снятая в 1946 году и выпущенная в 1958-м.","min_duration":4400,"expect_height":1000},{"identifier":"the-club-of-the-big-deed-1927","id":"club-of-the-big-deed","title":"С.В.Д. (Союз великого дела)","original_title":"С.В.Д.","year":1927,"author":"Григорий Козинцев, Леонид Трауберг","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","rights_note":"Немой фильм 1927 года, общественное достояние.","language":"ru","genres":["Драма","История","Немое кино"],"description":"Немая историко-революционная драма о восстании декабристов на Сенатской площади (фильм ФЭКС, 1927).","min_duration":3900,"expect_height":480},{"identifier":"safety-last-1923-tmdb22596","id":"safety-last","title":"Безопасность прежде всего","original_title":"Safety Last!","year":1923,"author":"Fred C. Newmeyer, Sam Taylor","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","rights_note":"Немая комедия 1923 года, общественное достояние.","language":"en","genres":["Комедия","Немое кино"],"description":"Немая комедия с Гарольдом Ллойдом, знаменитая сценой с часами на фасаде небоскрёба.","min_duration":4200,"expect_height":1000},{"identifier":"WhiteZombie1932","id":"white-zombie","title":"Белый зомби","original_title":"White Zombie","year":1932,"author":"Victor Halperin","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","rights_note":"Фильм 1932 года, общественное достояние по данным archive.org.","language":"en","genres":["Ужасы"],"description":"Первый полнометражный зомби-фильм с Белой Лугоши в роли колдуна-зомбиста.","min_duration":3600,"expect_height":432},{"identifier":"the-dragon-painter-1919","id":"dragon-painter","title":"Художник драконов","original_title":"The Dragon Painter","year":1919,"author":"William Worthington","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","rights_note":"Немой фильм 1919 года, общественное достояние.","language":"en","genres":["Драма","Немое кино"],"description":"Немая драма с Сессу Хаякавой о молодом художнике, который считает себя драконом.","min_duration":3300,"expect_height":480},{"identifier":"snow-white-1916_202507","id":"snow-white-1916","title":"Белоснежка","original_title":"Snow White","year":1916,"author":"J. Searle Dawley","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","rights_note":"Немой фильм 1916 года, общественное достояние.","language":"en","genres":["Фэнтези","Немое кино"],"description":"Одна из первых экранизаций сказки братьев Гримм, снятая в 1916 году.","min_duration":3300,"expect_height":440},{"identifier":"JoylessStreet","id":"joyless-street","title":"Безрадостный переулок","original_title":"Die freudlose Gasse","year":1925,"author":"G. W. Pabst","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","rights_note":"Немой фильм 1925 года, общественное достояние.","language":"de","genres":["Драма","Немое кино"],"description":"Немая драма Георга Пабста о Вене после Первой мировой войны, одна из первых больших ролей Греты Гарбо.","min_duration":3300,"expect_height":480},{"identifier":"the-man-from-beyond-1922","id":"man-from-beyond","title":"Человек из ниоткуда","original_title":"The Man from Beyond","year":1922,"author":"Burton L. King","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","rights_note":"Немой фильм 1922 года, общественное достояние.","language":"en","genres":["Фантастика","Немое кино"],"description":"Немая фантастическая драма с Гарри Гудини, замороженным во льдах на сто лет.","min_duration":3300,"expect_height":1000},{"identifier":"blood-on-the-sun-1945_202310","id":"blood-on-the-sun","title":"Кровь на солнце","original_title":"Blood on the Sun","year":1945,"author":"Frank Lloyd","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","rights_note":"Фильм 1945 года, общественное достояние по данным archive.org.","language":"en","genres":["Боевик","Драма"],"description":"Шпионская драма с Джеймсом Кэгни о борьбе с японскими милитаристами накануне Второй мировой войны.","min_duration":5400,"expect_height":1000},{"identifier":"the-stranger-1946","id":"the-stranger-1946","title":"Чужестранец","original_title":"The Stranger","year":1946,"author":"Orson Welles","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","rights_note":"Фильм 1946 года, общественное достояние по данным archive.org.","language":"en","genres":["Триллер","Драма"],"description":"Фильм нуар Орсона Уэллса об охотнике за нацистами, который выслеживает беглого военного преступника.","min_duration":5400,"expect_height":480},{"identifier":"detour_ipod","id":"detour","title":"Объезд","original_title":"Detour","year":1945,"author":"Edgar G. Ulmer","license":"Public Domain","license_url":"https://creativecommons.org/licenses/publicdomain/","rights_note":"Фильм 1945 года, общественное достояние.","language":"en","genres":["Нуар","Триллер"],"description":"Один из самых мрачных фильмов нуар: пианист, автостоп и путь в никуда.","min_duration":3900,"expect_height":480},{"identifier":"TheGeneral1926","id":"the-general-1926","title":"Генерал","original_title":"The General","year":1926,"author":"Buster Keaton, Clyde Bruckman","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","rights_note":"Немая комедия 1926 года, общественное достояние.","language":"en","genres":["Комедия","Боевик","Немое кино"],"description":"Классическая немая комедия Бастера Китона о машинисте, который в одиночку преследует захвативших его поезд.","min_duration":4400,"expect_height":720},{"identifier":"HisGirlFriday1940","id":"his-girl-friday","title":"Его девушка пятница","original_title":"His Girl Friday","year":1940,"author":"Howard Hawks","license":"CC BY-NC-ND 3.0","license_url":"https://creativecommons.org/licenses/by-nc-nd/3.0/","rights_note":"Лицензия разрешает некоммерческий просмотр без изменений. TVSMART не монетизирует источник и не создаёт производных материалов; реклама к этому источнику не подключается.","language":"en","genres":["Комедия","Драма"],"description":"Эксцентричная комедия Говарда Хоукса с Кэри Грантом и Розалинд Расселл в новостной редакции.","min_duration":5400,"expect_height":240},{"identifier":"der.-hund.-von.-baskerville.-1929","id":"hund-von-baskerville","title":"Собака Баскервилей","original_title":"Der Hund von Baskerville","year":1929,"author":"Richard Oswald","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","rights_note":"Немой фильм 1929 года, общественное достояние.","language":"de","genres":["Детектив","Ужасы","Немое кино"],"description":"Немецкая немая экранизация повести о Шерлоке Холмсе «Собака Баскервилей».","min_duration":3600,"expect_height":1000},{"identifier":"caveof-1","id":"cave-of-the-silken-web","title":"Пещера шёлковой паутины","original_title":"Cave of the Silken Web","year":1927,"author":"Dan Duyu","license":"Public Domain Mark 1.0","license_url":"https://creativecommons.org/publicdomain/mark/1.0/","rights_note":"Немой фильм 1927 года, общественное достояние по данным archive.org.","language":"en","genres":["Фэнтези","Приключения","Немое кино"],"description":"Китайский немой фантастический фильм 1927 года по мотивам «Путешествия на Запад».","min_duration":3300,"expect_height":1000},{"identifier":"A.Shriek.in.the.Night","id":"a-shriek-in-the-night","title":"Крик в ночи","original_title":"A Shriek in the Night","year":1933,"author":"Albert Ray","license":"CC BY 3.0","license_url":"https://creativecommons.org/licenses/by/3.0/","rights_note":"Лицензия CC BY 3.0 требует указания авторства; TVSMART указывает автора и ссылку на страницу источника.","language":"en","genres":["Детектив","Триллер"],"description":"Детективная история 1933 года о серии загадочных убийств в высотном доме.","min_duration":3600,"expect_height":480}]};
+    });
+
+    __define("src/online/providers/vk", function (module, exports, require) {
+/**
+ * TVSMART Online - VK Видео provider.
+ *
+ * WHAT IS REAL HERE (verified 2026-12-13)
+ * ---------------------------------------
+ * With VK's anonymous token (no user login), `video.get` for a public group
+ * returns real films with `files.mp4_2160 … mp4_144` and `files.hls`, plus an
+ * official `player` embed URL. Tested end to end:
+ *
+ *   - the MP4 URL answered HTTP 206 video/mp4;
+ *   - the official embed played the whole "Бриллиантовая рука" (5659 s,
+ *     1280×720) and seeking to 300 s worked.
+ *
+ * BUT the token endpoint and api.vk.com send no CORS headers, so a Lampa page
+ * cannot call them. This provider therefore reads a static index built at
+ * release time by `tools/build-vk-index.js` (see the commentary there) from
+ * GitHub Pages, which does allow cross-origin reads.
+ *
+ * The index stores the stable (owner_id, id, hash) triple. Playback uses the
+ * official VK embed, which is the only mode that is legal, stable and does not
+ * depend on a short-lived signed MP4 URL. A manual public VK URL is also
+ * accepted, so the user is never forced to type a file link.
+ */
+'use strict'
+
+var util = require("src/online/core/util")
+var http = require("src/online/core/http")
+var vkApi = require("src/online/core/vk-api")
+var store = require("src/online/core/store")
+var matcher = require("src/online/core/matcher")
+var common = require("src/online/providers/common")
+
+var BUNDLED = require("data/sources/vk-index")
+var REMOTE_URL = 'https://luxx777-collab.github.io/tvsmart/data/sources/vk-index.json'
+
+var PROVIDER = {
+  id: 'vk',
+  name: 'VK Видео',
+  description: 'Фильмы официальных сообществ VK в официальном плеере VK (индекс из публичного API)',
+  kind: 'vk',
+  enabled: true,
+  status: 'ready'
+}
+
+var state = {
+  items: null,
+  updated: '',
+  remote: false,
+  error: ''
+}
+
+/* ------------------------------------------------------------------ */
+/* Index                                                              */
+/* ------------------------------------------------------------------ */
+
+function sanitize(list) {
+  var out = []
+
+  for (var i = 0; i < (list || []).length; i++) {
+    var item = list[i]
+
+    if (!item || !item.owner_id || !item.id) continue
+    if (!Number(item.duration)) continue
+    if (item.enabled === false) continue
+
+    out.push(item)
+  }
+
+  return out
+}
+
+function bundled() {
+  return sanitize((BUNDLED && BUNDLED.items) || [])
+}
+
+function load() {
+  if (state.items) return Promise.resolve(state.items)
+
+  var fallback = bundled()
+
+  return http.json(REMOTE_URL, { timeout: 9000, retries: 0 }).then(function (result) {
+    var remote = sanitize(result && result.data && result.data.items)
+
+    if (remote.length) {
+      state.items = remote
+      state.updated = result.data.updated || ''
+      state.remote = true
+      state.error = ''
+
+      store.diagPush('vk', 'индекс с GitHub Pages: ' + remote.length + ' записей')
+
+      return remote
+    }
+
+    state.items = fallback
+    state.remote = false
+    state.error = 'сеть вернула пустой индекс'
+
+    return fallback
+  }).catch(function (error) {
+    state.items = fallback
+    state.remote = false
+    state.error = error && error.message ? error.message : String(error)
+
+    store.diagPush('vk', 'индекс недоступен (' + state.error + '), встроенная копия: ' + fallback.length)
+
+    return fallback
+  })
+}
+
+function items() {
+  return state.items || bundled()
+}
+
+/* ------------------------------------------------------------------ */
+/* Item mapping                                                       */
+/* ------------------------------------------------------------------ */
+
+function toItem(record) {
+  if (!record || !record.owner_id || !record.id) return null
+
+  var externalId = record.owner_id + '_' + record.id
+  var embed = record.embed_url || vkApi.embedUrl(record.owner_id, record.id, record.hash)
+
+  var item = common.normalizeItem(PROVIDER, {
+    id: 'vk-' + record.owner_id + '-' + record.id,
+    title: record.title || ('VK Видео ' + externalId),
+    original_title: record.original_title || '',
+    year: Number(record.year) || 0,
+    type: 'movie',
+    runtime: Number(record.duration) || 0,
+    author: record.author || '',
+    license: '',
+    licenseUrl: '',
+    sourceUrl: record.page_url || vkApi.pageUrl(record.owner_id, record.id),
+    poster: record.poster || '',
+    description: record.official
+      ? 'Официальная запись сообщества VK. Просмотр — в официальном плеере VK.'
+      : 'Публичная видеозапись VK. Просмотр — в официальном плеере VK.',
+    genres: [],
+    external_id: 'vk:' + externalId,
+    playbackMode: 'vk_embed',
+    streams: []
+  })
+
+  item.owner_id = String(record.owner_id)
+  item.video_id = String(record.id)
+  item.accessHash = record.hash || ''
+  item.externalVideoId = externalId
+  item.embedUrl = embed
+  item.pageUrl = item.sourceUrl
+  item.official = record.official === true
+  item.height = Number(record.height) || 0
+  item.duration = Number(record.duration) || 0
+
+  return item
+}
+
+/**
+ * Build a playable item from a parsed public VK URL. Used by the manual path
+ * and by the sources list, so the user never has to type a file address.
+ */
+function itemFromUrl(url, options) {
+  options = options || {}
+
+  var parsed = vkApi.parse(url)
+
+  if (!parsed) return null
+
+  var known = null
+
+  for (var i = 0; i < items().length; i++) {
+    if (String(items()[i].owner_id) === parsed.owner_id && String(items()[i].id) === parsed.video_id) {
+      known = items()[i]
+      break
+    }
+  }
+
+  if (known) return toItem(known)
+
+  var title = options.title || ('VK Видео ' + parsed.canonical_key.replace(/^vk:/, ''))
+
+  var item = common.normalizeItem(PROVIDER, {
+    id: 'vk-' + parsed.owner_id + '-' + parsed.video_id,
+    title: title,
+    original_title: '',
+    year: '',
+    type: 'movie',
+    runtime: 0,
+    author: '',
+    license: '',
+    licenseUrl: '',
+    sourceUrl: parsed.page_url,
+    poster: '',
+    description: 'Публичная видеозапись VK. Просмотр — в официальном плеере VK.',
+    genres: [],
+    external_id: parsed.canonical_key,
+    playbackMode: 'vk_embed',
+    streams: []
+  })
+
+  item.owner_id = parsed.owner_id
+  item.video_id = parsed.video_id
+  item.accessHash = parsed.access_hash
+  item.externalVideoId = parsed.owner_id + '_' + parsed.video_id
+  item.embedUrl = parsed.embed_url
+  item.pageUrl = parsed.page_url
+  item.manual = true
+
+  return item
+}
+
+/* ------------------------------------------------------------------ */
+/* Search                                                             */
+/* ------------------------------------------------------------------ */
+
+function search(query) {
+  if (!util.isObject(query)) return Promise.resolve([])
+
+  return load().then(function (all) {
+    var list = []
+
+    for (var i = 0; i < all.length; i++) {
+      var item = toItem(all[i])
+
+      if (item) list.push(item)
+    }
+
+    var results = matcher.matchAll(query, list)
+    var found = []
+
+    for (var r = 0; r < results.length; r++) {
+      if (!results[r].match.confident) continue
+
+      results[r].item.match = {
+        score: results[r].match.score,
+        method: results[r].match.method,
+        reasons: results[r].match.reasons
+      }
+
+      found.push(results[r].item)
+    }
+
+    return found
+  })
+}
+
+/* ------------------------------------------------------------------ */
+/* Streams                                                            */
+/* ------------------------------------------------------------------ */
+
+function getSeasons() {
+  // VK group videos are individual films; there is no season object in the
+  // index. An empty array here is the honest answer, not a fake season 1.
+  return Promise.resolve([])
+}
+
+function getEpisodes() {
+  return Promise.resolve([])
+}
+
+function getVoices(item) {
+  return getStreams(item).then(function (streams) {
+    return common.voicesOf(streams)
+  })
+}
+
+function getStreams(item) {
+  if (!item) return Promise.resolve([])
+
+  var owner = item.owner_id
+  var video = item.video_id
+
+  if (!owner || !video) {
+    var parsed = vkApi.parse(item.sourceUrl || item.url || item.external_id || '')
+
+    if (parsed) {
+      owner = parsed.owner_id
+      video = parsed.video_id
+    }
+  }
+
+  if (!owner || !video) return Promise.resolve([])
+
+  var hash = item.accessHash || ''
+
+  var stream = common.normalizeStream(PROVIDER, item, {
+    id: 'vk-embed-' + owner + '-' + video,
+    embedUrl: vkApi.embedUrl(owner, video, hash),
+    pageUrl: vkApi.pageUrl(owner, video),
+    playbackMode: 'vk_embed',
+    type: 'embed',
+    quality: 'auto',
+    voice: 'Оригинал',
+    voiceId: 'original',
+    original: true,
+    ads: true, // VK shows its own advertising; TVSMART never removes it.
+    externalVideoId: owner + '_' + video,
+    note: 'Официальный плеер VK. Прямой подписанный файл не сохраняется и не передаётся в обход плеера.'
+  })
+
+  stream.itemId = item.id
+  stream.ownerId = String(owner)
+  stream.videoId = String(video)
+  stream.accessHash = hash
+
+  return Promise.resolve([stream])
+}
+
+function resolveStream(stream) {
+  if (!stream) return Promise.reject(new Error('VK: нет потока'))
+
+  var owner = stream.ownerId
+  var video = stream.videoId
+  var hash = stream.accessHash || ''
+
+  if (!owner || !video) {
+    var parsed = vkApi.parse(stream.externalVideoId || stream.pageUrl || stream.url || '')
+
+    if (!parsed) return Promise.reject(new Error('VK: не удалось разобрать публичную ссылку'))
+
+    owner = parsed.owner_id
+    video = parsed.video_id
+    hash = hash || parsed.access_hash
+  }
+
+  var embed = vkApi.embedUrl(owner, video, hash)
+
+  if (!vkApi.isVkHost(util.hostOf(embed))) {
+    return Promise.reject(new Error('VK: embed-адрес не принадлежит домену VK'))
+  }
+
+  return Promise.resolve(util.assign({}, stream, {
+    embedUrl: embed,
+    pageUrl: vkApi.pageUrl(owner, video),
+    playbackMode: 'vk_embed'
+  }))
+}
+
+/* ------------------------------------------------------------------ */
+/* Health and state                                                   */
+/* ------------------------------------------------------------------ */
+
+function init() {
+  return load().then(function () { return true }).catch(function () { return true })
+}
+
+function list() {
+  var all = items()
+  var out = []
+
+  for (var i = 0; i < all.length; i++) {
+    var item = toItem(all[i])
+
+    if (item) out.push(item)
+  }
+
+  return out
+}
+
+function healthCheck() {
+  return new Promise(function (resolve) {
+    var started = util.now()
+    var all = items()
+
+    if (!all.length) {
+      resolve({ ok: false, status: 'empty', detail: 'Индекс VK пуст: нет подтверждённых записей', ms: 0 })
+      return
+    }
+
+    http.text(vkApi.pageUrl(all[0].owner_id, all[0].id), { timeout: 6000, retries: 0 }).then(function (result) {
+      resolve({
+        ok: true,
+        status: 'ok',
+        detail: 'vk.com отвечает (HTTP ' + (result.meta.status || 0) + '), записей в индексе: ' + all.length,
+        ms: Math.round(util.now() - started)
+      })
+    }).catch(function (error) {
+      resolve({
+        ok: false,
+        status: error.code === 'cors' || error.code === 'timeout' ? 'unknown' : 'error',
+        detail: 'vk.com: ' + (error.message || error) + ' · записей: ' + all.length,
+        ms: Math.round(util.now() - started)
+      })
+    })
+  })
+}
+
+function destroy() {
+  state.items = null
+
+  return Promise.resolve(true)
+}
+
+function groups() {
+  return (BUNDLED && BUNDLED.groups) || []
+}
+
+function catalogState() {
+  var all = items()
+
+  return {
+    updated: state.updated || (BUNDLED && BUNDLED.updated) || '',
+    count: all.length,
+    remote: state.remote,
+    error: state.error
+  }
+}
+
+module.exports = {
+  id: PROVIDER.id,
+  name: PROVIDER.name,
+  description: PROVIDER.description,
+  kind: PROVIDER.kind,
+  enabled: PROVIDER.enabled,
+  status: PROVIDER.status,
+  init: init,
+  list: list,
+  search: search,
+  getSeasons: getSeasons,
+  getEpisodes: getEpisodes,
+  getVoices: getVoices,
+  getStreams: getStreams,
+  resolveStream: resolveStream,
+  healthCheck: healthCheck,
+  destroy: destroy,
+  itemFromUrl: itemFromUrl,
+  groups: groups,
+  catalogState: catalogState,
+  load: load
+}
+    });
+
+    __define("data/sources/vk-index", function (module) {
+        module.exports = {"schema":1,"note":"Индекс VK Видео, собранный tools/build-vk-index.js из публичного API VK с анонимным токеном. Содержит только метаданные и публичные координаты записи (owner_id, id, hash); временные MP4/HLS-адреса не публикуются. Просмотр — в официальном встроенном плеере VK.","provider":"vk","updated":"2026-12-13","built_at":"2026-12-13T17:11:12.092Z","counts":{"total":75,"groups":4},"items":[{"owner_id":"-20286388","id":"456241121","hash":"a9955d5af8a4707c","title":"Айболит-66","original_title":"","year":1966,"duration":5882,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-82.userapi.com/s/v1/ig2/IAhGKhaKD_wY9ivqb55qn4_duT3nPDrUmdRYl4O4KxhHFJGWLoeiEFVPVEH6HXLMCT3M8ChEiuOUhn-9jKR_5oDIjuvRvA.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241121","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241121&hash=a9955d5af8a4707c"},{"owner_id":"-20286388","id":"456241146","hash":"8e922e6e5421917f","title":"Акселератка","original_title":"","year":1987,"duration":4980,"type":"movie","height":720,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-46.userapi.com/s/v1/ig2/ME3Qn0bDQbYzrw5-lQOKZKxSYlbCMXLx6BMGq1JA81L0otlf772k9BDpGCbo_TEFY31_jXJAjSYgjGRjTlDMX_wO.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241146","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241146&hash=8e922e6e5421917f"},{"owner_id":"-20286388","id":"456240925","hash":"5cbb4a42e7f2de76","title":"Анна Каренина. Фильм 1","original_title":"","year":2017,"duration":5018,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-2.userapi.com/s/v1/ig2/XBEybs0gOELX9DbiTt_DVlgL8ela0D64ZhPJkr8Y5HUQmUfKmtM-w1bzbCnVgkiY7Sv-eHBBGQ4Jeh8tM5MRoxKwS-KYqA.jpg?quality=95&size=2048x1151","page_url":"https://vk.com/video-20286388_456240925","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240925&hash=5cbb4a42e7f2de76"},{"owner_id":"-20286388","id":"456240924","hash":"25d2239765f930ff","title":"Анна Каренина. Фильм 2","original_title":"","year":2017,"duration":4978,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-53.userapi.com/s/v1/ig2/PnPUorZiQsGpgGjLG3JFxwI8vF4EE752jnE6pm56wcSS-ASnXVFFK0eeWSeZ6bNZPW-P0JUZYPpPqIH5anPHE7ks.jpg?quality=95&size=2048x1151","page_url":"https://vk.com/video-20286388_456240924","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240924&hash=25d2239765f930ff"},{"owner_id":"-20286388","id":"456240923","hash":"f34c7c58adb225ed","title":"Анна Каренина. Фильм 3","original_title":"","year":2017,"duration":5490,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-66.userapi.com/s/v1/ig2/PZpsZK2sFrr2zrp220qsZ2UDClmvxX_jcOYYQdqONoXV07dtq2VTVSqAN1a_sZChHmQFFdHV0vScGzZ3HFd95Sz0.jpg?quality=95&size=2048x1151","page_url":"https://vk.com/video-20286388_456240923","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240923&hash=f34c7c58adb225ed"},{"owner_id":"-20286388","id":"456240922","hash":"2765875a9e3169b8","title":"Анна Каренина. Фильм 4","original_title":"","year":2017,"duration":5316,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-82.userapi.com/s/v1/ig2/6qTt65LKLcK0R7C8WrpTGUa04yWQGHOh5yKxWrD8Ts-m7yMTtBLCFYX5laLNekRw9v0n1RgiiWaBb34Kjei5T6Wh.jpg?quality=95&size=2048x1151","page_url":"https://vk.com/video-20286388_456240922","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240922&hash=2765875a9e3169b8"},{"owner_id":"-20286388","id":"456241011","hash":"47220a134e742927","title":"Анна Павлова","original_title":"","year":0,"duration":9120,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-8.userapi.com/s/v1/ig2/AeU9YNDrZzvTCZMRddKMhQyhUIDT95pb5YPhJrQwSnonndhw53Ma4nIgBoj5tZ5O4r7KsA-X9odWSbeRV_mKQe4Ai-hNNw.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241011","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241011&hash=47220a134e742927"},{"owner_id":"-20286388","id":"456241128","hash":"7987d0a99fa67597","title":"Валентин и Валентина","original_title":"","year":1985,"duration":5273,"type":"movie","height":720,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-56.userapi.com/s/v1/ig2/AtjLPkutAWamrrRuIbOJC1uiZckeQuoyrIHv_UjRhEAYLsLe2TGPLfjA6iyMkqr3izaO8jSlL2HzYIwiI68JCLqz.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241128","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241128&hash=7987d0a99fa67597"},{"owner_id":"-20286388","id":"456241083","hash":"bd5ff01697b8fb1d","title":"Взлёт","original_title":"","year":1979,"duration":8259,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-70.userapi.com/s/v1/ig2/qywYfgoHJxpXGxoBjzj5hz8ISdU5qEzinyO_TV3rrndmiHNa1CkS1riuVd8Jfn7-IWxd3qPQNeVsKWrpVFuFYmBg.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241083","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241083&hash=bd5ff01697b8fb1d"},{"owner_id":"-20286388","id":"456241119","hash":"eb127f418ac799f5","title":"Вий","original_title":"","year":1967,"duration":4402,"type":"movie","height":1080,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-72.userapi.com/s/v1/ig2/xXDuyjzVytRZ4KxN9Y6nasz9aDC84IXRR3rzY6c2e3YdGRWvRWTbvCZl9MaOcxVE67QwoGwZ2hu-x1okRtw16qTfHOuZDQ.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241119","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241119&hash=eb127f418ac799f5"},{"owner_id":"-20286388","id":"456240984","hash":"36b3c54ed2dd286c","title":"Вкус хлеба, фильм 1-й и 2-й","original_title":"","year":1979,"duration":9029,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-49.userapi.com/s/v1/ig2/7hozcGhcweJiGnxCXh-BYUR1WwsneZ6PLjJU3gjNr3f8SVWgtLFAtpYaE3Qi5j3q4voCnmc7JOkKLQ3aj6I0de70CIh93A.jpg?quality=95&size=1920x1094","page_url":"https://vk.com/video-20286388_456240984","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240984&hash=36b3c54ed2dd286c"},{"owner_id":"-20286388","id":"456240992","hash":"41237e7912c76edc","title":"Вкус хлеба, фильм 3-й и 4-й","original_title":"","year":1979,"duration":9073,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-49.userapi.com/s/v1/ig2/jafz140YfjiAnF3PPM7aHIN9piciH7i8CgVz2-_X6lNZ4YMQ_k256ggBwmu-lWxRdIHleEVQrUioOG-g85p9Y4lgmYstsg.jpg?quality=95&size=1920x1094","page_url":"https://vk.com/video-20286388_456240992","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240992&hash=41237e7912c76edc"},{"owner_id":"-20286388","id":"456241087","hash":"e76bfe11a57f5971","title":"Внимание, черепаха!","original_title":"","year":1969,"duration":5120,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-45.userapi.com/s/v1/ig2/LGHJDPyuJUkykJr6o8qpKFzqbwRvbQ2UOGSivcm0w2bGTaG5FJqDxuWw2_dHOjn6CYEGuC9qqd2hLtJ0-2uesMttJ_n7cw.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241087","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241087&hash=e76bfe11a57f5971"},{"owner_id":"-20286388","id":"456240932","hash":"4ac5a2cbeee54ece","title":"Восемнадцатый год","original_title":"","year":1958,"duration":6474,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-63.userapi.com/s/v1/ig2/uNLvhdlb2KZ0aYJ26PQPWaAoWM8Bxqcqa4E7Qz4QILKrDn9VlyYRsJhW4mkZL_SiWgaYOxKuV8QqQs_nz4lIGTnRzHDwSA.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456240932","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240932&hash=4ac5a2cbeee54ece"},{"owner_id":"-20286388","id":"456241124","hash":"355a1df4fb4120c5","title":"Время, вперед!","original_title":"","year":1965,"duration":4316,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-8.userapi.com/s/v1/ig2/Z-iZH0EhwdsmjvFp_hTbtZ0qt8t0Q1P8GRmrGX7bovboUBOOFNYn1YJxZHXsWfrMSTaUkJ5O0redTZNSVHspMxvq.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241124","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241124&hash=355a1df4fb4120c5"},{"owner_id":"-20286388","id":"456241123","hash":"28b8969cdae0e096","title":"Время, вперед!","original_title":"","year":1965,"duration":4900,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-69.userapi.com/s/v1/ig2/33PXdBDbkX-9qKyDP_hWhVLzmo7mDMtPILQ0o65DKyIak4V0y5eiRQhQWBtgn9meIUas4tAlC4qcKbvLFbYR2tKY.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241123","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241123&hash=28b8969cdae0e096"},{"owner_id":"-20286388","id":"456241099","hash":"802bbf7f949a3672","title":"Гори, гори, моя звезда","original_title":"","year":1969,"duration":5642,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-66.userapi.com/s/v1/ig2/mdJh3ILrsyNtoVWaUgc40Se65Y7NfLLHj4GnRtucPCzoI8UhPBT0FQ6bZn0yTUL6yWRAVyzs16Ea29wThlWy2eQf.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241099","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241099&hash=802bbf7f949a3672"},{"owner_id":"-20286388","id":"456241100","hash":"20a0f21c1acd5475","title":"Гранатовый браслет","original_title":"","year":1964,"duration":5407,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-8.userapi.com/s/v1/ig2/nxVWFl7IDm0Ac8za_ATuOEOBs2cxD4tSSRL4xh88-pZ3hrEAfHalC6ctNzsLcQXxZKe218UVAR7DDcMNrYgpwXNT.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241100","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241100&hash=20a0f21c1acd5475"},{"owner_id":"-20286388","id":"456241039","hash":"9bc68c524a5b67b6","title":"Дайте жалобную книгу","original_title":"","year":1964,"duration":5373,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-64.userapi.com/s/v1/ig2/QEn_16Bklsxji3FAJv2nJs80-SqhXCIoOcVotpSDr6QJFSUeaLBYHvR0w5SX8Y-_0LPn5wHVpwpE3uP0Ce1xyiWM4J9K4Q.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241039","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241039&hash=9bc68c524a5b67b6"},{"owner_id":"-20286388","id":"456240962","hash":"6bdc02e85752a4e7","title":"Дворянское гнездо","original_title":"","year":1969,"duration":6588,"type":"movie","height":480,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-55.userapi.com/s/v1/ig2/SQ-TACi0MdZbDFAlzROY-oq1amOMLon1uC0cFgxQPZRI_UevkqJDjFYbOvyxT3nbwG7Lir_TriTnF33rpUCpuW3V5fmJZg.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456240962","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240962&hash=6bdc02e85752a4e7"},{"owner_id":"-20286388","id":"456241103","hash":"e0b41a7e664cf9eb","title":"Деловые люди","original_title":"","year":1962,"duration":5026,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-15.userapi.com/s/v1/ig2/dy52nE2Kww7zeDT6SGatOehaLchsAjTqoeqR46yldmUIGb1xenpxHWFwLcysCc3Iib4ds5EkAbItKfUO8XzEEHn7uHO9MQ.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241103","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241103&hash=e0b41a7e664cf9eb"},{"owner_id":"-20286388","id":"456241138","hash":"fdb2d2bad4f6bdc8","title":"Дети Дон-Кихота","original_title":"","year":1966,"duration":4432,"type":"movie","height":1080,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-53.userapi.com/s/v1/ig2/yETjPCEZdyjNJVI0RrIJOXtElFHL27ws8px4EMWIPUe8xXGFPhISsG7g6bTtzNPseDTASxEeylL0G7QQ3c3S22Xon_qgIw.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241138","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241138&hash=fdb2d2bad4f6bdc8"},{"owner_id":"-20286388","id":"456240987","hash":"c289f0a2afbcda49","title":"Дни Турбиных","original_title":"","year":1976,"duration":3795,"type":"movie","height":480,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-67.userapi.com/s/v1/ig2/6ZO36twVi9_0L54yNCmvuPM8rHv02fRXXZUOj944MT1K5uybFYvOA-C1Wh4tVUViRx1aK4MJ_uZE4EhnDxp26SF85FY6Pg.jpg?quality=95&size=2048x1152","page_url":"https://vk.com/video-20286388_456240987","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240987&hash=c289f0a2afbcda49"},{"owner_id":"-20286388","id":"456240986","hash":"e2384d77ff863c0f","title":"Дни Турбиных","original_title":"","year":1976,"duration":4416,"type":"movie","height":480,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-37.userapi.com/s/v1/ig2/BkwCSMl0tOKRIq1foGHz-IujPqCJjYVWsofjAdhJwRgZ8I0EDiXSMO_mcSjzf8cBpLejP9xvFcNafo30HtExVjD4.jpg?quality=95&size=2048x1152","page_url":"https://vk.com/video-20286388_456240986","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240986&hash=e2384d77ff863c0f"},{"owner_id":"-20286388","id":"456240985","hash":"d8a3f9036c868859","title":"Дни Турбиных","original_title":"","year":1976,"duration":4534,"type":"movie","height":480,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-47.userapi.com/s/v1/ig2/u6gr_bHvFtDvCGCRjjlcQvkBsnagqqxoWT-IuXNGBjUu-Gws0g00acsLwj_FjHpdGd8cqZQ8mGaxhor0Z6EFJAux.jpg?quality=95&size=2048x1152","page_url":"https://vk.com/video-20286388_456240985","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240985&hash=d8a3f9036c868859"},{"owner_id":"-20286388","id":"456241137","hash":"2e2f7de448fa0b6d","title":"Друг мой, Колька!","original_title":"","year":1961,"duration":4983,"type":"movie","height":720,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-39.userapi.com/s/v1/ig2/h3azovGCoq1o0j1DK_jTkgrmOF8d4F_8hWI-agW-ggLnfKkq0DBH64bYoofEpRzZCBO_b6YkJVV5BWpd1D6juLs6SxSu0w.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241137","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241137&hash=2e2f7de448fa0b6d"},{"owner_id":"-20286388","id":"456241064","hash":"752b8b1afae3ffad","title":"Дядя Ваня","original_title":"","year":1970,"duration":6165,"type":"movie","height":1080,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-64.userapi.com/s/v1/ig2/RDvXFz0hDIWwC0ezsm1FIHaYzE7LwzVo6G1MPiwvleVJP6vrbj4mslCZIR9O5MJIfq6Ie_VjNEbAAWBKOHR-r3CjWrIc_Q.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241064","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241064&hash=752b8b1afae3ffad"},{"owner_id":"-20286388","id":"456241049","hash":"dda6dfcf87ba1e06","title":"Еще раз про любовь","original_title":"","year":1968,"duration":5730,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-66.userapi.com/s/v1/ig2/HtKuqti1m2h-HY7KDcfv4luxxbqZ70euMYdbY8tN5l1EuSzPS3bgj3IcIhFDiLCmqsN3jW065grzU7g1UsfKuAOI.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241049","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241049&hash=dda6dfcf87ba1e06"},{"owner_id":"-20286388","id":"456240995","hash":"3340d6cd60b7c144","title":"Забытая мелодия для флейты","original_title":"","year":1987,"duration":7943,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-9.userapi.com/s/v1/ig2/ysvUFpI0jYFtWPxlCsnH85yHRdAVslJCnA3T1zhERyq2AM4LB4SrmsLChooA-jOI2uFI2mbVZNUQz04dH9Drhoj-.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456240995","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240995&hash=3340d6cd60b7c144"},{"owner_id":"-20286388","id":"456241091","hash":"5cdf7939556a0e10","title":"Земля Санникова","original_title":"","year":1973,"duration":5605,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-66.userapi.com/s/v1/ig2/cC9twtBPmuBXgo4ECDy8pceWEuG-Y6N49FgF4-J9WsE_suqvhEaNCvKRuWMQ57vSCi1q2U8miHHAhG9cMvPcmp1ObJqgzw.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241091","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241091&hash=5cdf7939556a0e10"},{"owner_id":"-20286388","id":"456241013","hash":"baa3fda3249aa645","title":"Иваново детство","original_title":"","year":1962,"duration":5725,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-8.userapi.com/s/v1/ig2/C7rVypgASH0Nu9ovLBaS-QlvRGtq4q22lKvLA5mnbuv9-EqMsgel9Av2SNgLNbYnf3EszcaOkO3XQ76SK__45xNQ9GZvwg.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241013","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241013&hash=baa3fda3249aa645"},{"owner_id":"-20286388","id":"456241069","hash":"6a8741cccfe8fcbb","title":"История Аси Клячиной, которая любила, да не вышла замуж","original_title":"","year":0,"duration":5872,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-66.userapi.com/s/v1/ig2/R1mud_aeQp6DX8BszH86q9sQfWVbTKcXhqDoNRHL-eDntYQJNkd1lfcMcVfzteZTVOdl27FqFzl7g4K81T8x9UMomot71w.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241069","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241069&hash=6a8741cccfe8fcbb"},{"owner_id":"-20286388","id":"456241120","hash":"da0275ee1eba04a8","title":"Июльский дождь","original_title":"","year":1966,"duration":6484,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-15.userapi.com/s/v1/ig2/zh5LLpuV-gegC3_LKXau-h__yI6E9Cw-ZBWWTZKtBUkyOnnVMr241mQlQYce1eLU1yfNLi9UEY2YMOth6BzyPKAa.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241120","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241120&hash=da0275ee1eba04a8"},{"owner_id":"-20286388","id":"456241136","hash":"1729af917bd9b59b","title":"Казнены на рассвете","original_title":"","year":1964,"duration":4926,"type":"movie","height":720,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-69.userapi.com/s/v1/ig2/4ZaRYnHqvXY1r_MgYfsGg4BTE2aN4gmiIN7RpKDOFKl_01hWWb5Mfqcl_Lxq1-m4iG3kKCjBNA4BbOLtmIpcSp6x.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241136","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241136&hash=1729af917bd9b59b"},{"owner_id":"-20286388","id":"456240939","hash":"de34cd541fa19f14","title":"Капитанская дочка","original_title":"","year":1958,"duration":6290,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-64.userapi.com/s/v1/ig2/9QR13nMm6UioFbARFFJ9dM1BH99zmgGonn8SYdsPwQHfy7Fjop_3Jo8kjzgN0XUjC_jm0Aro_tQxAz8pqRmYNVl4GlhfFQ.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456240939","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240939&hash=de34cd541fa19f14"},{"owner_id":"-20286388","id":"456240965","hash":"b969e9af6481a513","title":"Карнавальная ночь","original_title":"","year":1956,"duration":4566,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-6.userapi.com/s/v1/ig2/MTQPQgj4p6odUhj3L-OMydeMH-Wnlnw8oWuQgJMC05If6df4EHl-1gcWMjDq-Npt7klFzBX0jGN5aciD9KwJ6WsGuCDnBA.jpg?quality=95&size=800x450","page_url":"https://vk.com/video-20286388_456240965","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240965&hash=b969e9af6481a513"},{"owner_id":"-20286388","id":"456241116","hash":"051aa566090da30a","title":"Красная палатка","original_title":"","year":1969,"duration":9416,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-16.userapi.com/s/v1/ig2/DWurvoomT1g04Uy5gRAQfjODu_1GyqBQrbfRWY4pjzoud4rc_rOkmkRJVxsy0Ql10vr3OREaEIZnoe49HqWIU19X.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241116","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241116&hash=051aa566090da30a"},{"owner_id":"-20286388","id":"456240967","hash":"5c6c597a8e4d3aed","title":"Красные колокола: Мексика в огне","original_title":"","year":1982,"duration":7980,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-70.userapi.com/s/v1/ig2/63ylf4SC5-nunfZ0sxmXp9RY1ABUbG8mcFkzpBYZGfX8U1tvS2dcuwvQu8GqPXoOcWh0Y5Rha6_co_XlTvWw1LxJrLIyfA.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456240967","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240967&hash=5c6c597a8e4d3aed"},{"owner_id":"-20286388","id":"456240972","hash":"5a058ddb5ef6c060","title":"Красные колокола: Я видел рождение нового мира","original_title":"","year":1982,"duration":8230,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-37.userapi.com/s/v1/ig2/cWpSVwyrZXp3L0KGI_TalvRWvG73uGnR_QiKfo0qsf5xYgnQo0ZZWM9A37KSTQ93brOZKl0w7skbq3B6I9WXeJiem6uqJQ.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456240972","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240972&hash=5a058ddb5ef6c060"},{"owner_id":"-20286388","id":"456241135","hash":"014a96fb07b8c76a","title":"Крепкий орешек","original_title":"","year":1967,"duration":4425,"type":"movie","height":720,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-83.userapi.com/s/v1/ig2/ZLbBgjLkQCaFjzJot9sZQomcG2O8MxvE0Qd2HTKBAjLzVwAhQouWZPmrqr9jZ81Y4vZFTv5egsyXca5giODkmkCd9gFd_w.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241135","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241135&hash=014a96fb07b8c76a"},{"owner_id":"-20286388","id":"456240980","hash":"591f50af90b6126c","title":"Лунная радуга","original_title":"","year":1983,"duration":5358,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-39.userapi.com/s/v1/ig2/gFUhhFtBapSywBvJwh8OjtGEfMvchnuRBggPesaVe3gho3_7muT7emdqG3fWo5M7zJJu_rzLlhWfVvTZMcNe0ijj.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456240980","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240980&hash=591f50af90b6126c"},{"owner_id":"-20286388","id":"456241117","hash":"4a98913a33f0b691","title":"Неоконченная пьеса для механического пианино","original_title":"","year":1976,"duration":6094,"type":"movie","height":1080,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-64.userapi.com/s/v1/ig2/CyMzDg3Ax1IiI_g_v3BMnJFUJouav83NJfavu4QszX8LTjmlhCrEF753W93f7XUnI-VTHRzsj0TilxrmAgF881sF.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241117","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241117&hash=4a98913a33f0b691"},{"owner_id":"-20286388","id":"456241035","hash":"372f0cfba1468d65","title":"Несколько дней из жизни И.И. Обломова","original_title":"","year":1979,"duration":8456,"type":"movie","height":1080,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-2.userapi.com/s/v1/ig2/5LBTrH4Ejw9OXnpf8p8OMGg9QFO303e7S4fI6ZG0sTnlxZVwpGOBzujQVibSV8e4TcG3K0g0nvNtLFenE1cGEvVLziPzQw.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241035","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241035&hash=372f0cfba1468d65"},{"owner_id":"-20286388","id":"456240819","hash":"a7d66e387cad3d09","title":"Операция \"Ы\" и другие приключения Шурика","original_title":"","year":1965,"duration":5437,"type":"movie","height":1080,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-77.userapi.com/s/v1/ig2/S71gR-WLmq8h-GEzFx6tY_KCpSTnpc57cdEfMMz98jpYSM6MLYNgQxO9ze52JHQd04iOUWB0vh0q5iKmC06VGDbo.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456240819","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240819&hash=a7d66e387cad3d09"},{"owner_id":"-20286388","id":"456241122","hash":"12b444758cac4bbb","title":"Пакет","original_title":"","year":1965,"duration":4072,"type":"movie","height":480,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-8.userapi.com/s/v1/ig2/OzueYgqW7uSO3oDBdG7GHPLtsjKY-bXJn39rxIAyK1CQCeHXFrKQ7E_wpl7aQ9k5lNkfKWXlCTkA112X7nv-MqGX.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241122","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241122&hash=12b444758cac4bbb"},{"owner_id":"-20286388","id":"456241062","hash":"a5d822d6a69d8734","title":"Первый учитель","original_title":"","year":1965,"duration":5954,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-77.userapi.com/s/v1/ig2/J4ME0uyaXGPOF4DDolrFr8CASAE-wl9LlsP0S8y1PBcFvReVV_1hmn4hVvABrYtaYPCN5ErO2gR0X_OmyDWN0RKI.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241062","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241062&hash=a5d822d6a69d8734"},{"owner_id":"-20286388","id":"456241070","hash":"8b18a84016196c7c","title":"По прозвищу","original_title":"","year":1990,"duration":5251,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-77.vkuserphoto.ru/s/v1/ig2/rXimFFt1TLeofTKlCM5i_g-5hI4j9GTtIJUjK4WvH2SzA6GrF29Eb7cips-ce1Mca_c9EWsMBSYpljloMKQvInvB.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241070","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241070&hash=8b18a84016196c7c"},{"owner_id":"-20286388","id":"456241133","hash":"14c89531b2f8b986","title":"Похождения зубного врача","original_title":"","year":1965,"duration":4588,"type":"movie","height":1080,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-85.userapi.com/s/v1/ig2/w5_g4-mtsDujGgMFs2_87KQop6dg4aPq4OmsrspDaPqJqR6mW-46LoDk9g6Pf0v24ZzROti7tKjL6whQ6dpWeUEnaAuq4g.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241133","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241133&hash=14c89531b2f8b986"},{"owner_id":"-20286388","id":"456241052","hash":"67ee2c8fed31e898","title":"Председатель. Серия 1","original_title":"","year":1964,"duration":5624,"type":"movie","height":1440,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-52.userapi.com/s/v1/ig2/M_fBHk590tg5f0OsDc3bruITsPbP3k0xz6-_Mv6J6znNlAerjUoAVmnOe5-5Wpa_hKhh_4wukeT6_d6IyUXr95oH.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241052","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241052&hash=67ee2c8fed31e898"},{"owner_id":"-20286388","id":"456241055","hash":"36f11604d097428a","title":"Председатель. Серия 2","original_title":"","year":1964,"duration":4199,"type":"movie","height":1440,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-39.userapi.com/s/v1/ig2/hVK8uyM0tyi_DHseLcMp9cV3SHQHu_mIFFvVSNFPtfO2GuFFNdbcDC40jmbAspyxxpVXC_Z8OZlcYd8dDMsEgFNI.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241055","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241055&hash=36f11604d097428a"},{"owner_id":"-20286388","id":"456241111","hash":"55d9fe599c0800fd","title":"Причалы","original_title":"","year":1987,"duration":4790,"type":"movie","height":720,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-64.userapi.com/s/v1/ig2/1qZs6f_cg2GsEarSrnEDbE6_ZnTYwp-zIcAkKvREH5aSpdZ-gkeJsSh3Xe9vYfYnbidS-ipNdcmutw4SgVgVHvxB.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241111","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241111&hash=55d9fe599c0800fd"},{"owner_id":"-20286388","id":"456241067","hash":"3844e0240861fe91","title":"Романс о влюбленных","original_title":"","year":1974,"duration":7058,"type":"movie","height":1080,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-15.userapi.com/s/v1/ig2/7QZGd1b6T7aVkmGwOqq1yN9OEw9PDPm2lpLepd9f7Vt92bU-F9_nFMdjWnjgCRKmyETrF4IZWXaJjBs_yKceMDbkWZbWLg.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241067","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241067&hash=3844e0240861fe91"},{"owner_id":"-20286388","id":"456241132","hash":"5d6d721368463e3f","title":"Серёжа","original_title":"","year":1960,"duration":4551,"type":"movie","height":720,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-46.userapi.com/s/v1/ig2/xb9TEYbWtmU2llQHd_Spjcu8F5DiWBeLpfJ-VPQjA47FAyVRJJb-fxLi1_6tJ8q-_-ruOapeEcC-W765NaRy7gg2K9-irQ.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241132","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241132&hash=5d6d721368463e3f"},{"owner_id":"-20286388","id":"456240931","hash":"6ed46aed40d6d9f0","title":"Сёстры","original_title":"","year":1957,"duration":6351,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-55.userapi.com/s/v1/ig2/CKrS3-xTPP6KKGVpdq6_WCXa0hcNPQvXvhLrqphT-9BclUWkfcOPOxEjSW2PuZp7jKyhdXhtpnj6nxyckUES9gpo.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456240931","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240931&hash=6ed46aed40d6d9f0"},{"owner_id":"-20286388","id":"456241073","hash":"2214eeaad0f88993","title":"Сибириада 1 и","original_title":"","year":1977,"duration":8131,"type":"movie","height":1080,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-49.userapi.com/s/v1/ig2/uAymSrdk9JrfyL0O9Nth1KsEmOsQmX_ZJlQo8oZWFq0JzHxw8mQ6ndQNh0AWT9KRXVSiAw8j2rdjmUWh-M0-vXCZdKmgCQ.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241073","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241073&hash=2214eeaad0f88993"},{"owner_id":"-20286388","id":"456241078","hash":"650a0b898b3e7a06","title":"Сибириада 3 и","original_title":"","year":1977,"duration":8273,"type":"movie","height":1080,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-2.userapi.com/s/v1/ig2/an89KzGhuH64s_iCXyJ2bmUr3tO_C3xh2oeVpg05lnrvmwKBvlr4HCv0ElNBnq9r7-jjMDoSqQylfNIMt6PxjrOV.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241078","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241078&hash=650a0b898b3e7a06"},{"owner_id":"-20286388","id":"456240990","hash":"7a57d15a97096e2f","title":"Сталинград. Серия 1","original_title":"","year":1989,"duration":5456,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-38.userapi.com/s/v1/ig2/IC9pebicrzTXOk7a7lPWBJj_6rmyVn_UF26X8qvG6RbwAZ9mG6vAcDPcauAJy0aCgQ890qWx-l6kCvY5RSH6D7p5vTleFA.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456240990","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240990&hash=7a57d15a97096e2f"},{"owner_id":"-20286388","id":"456240991","hash":"c03d617b08d2d428","title":"Сталинград. Серия 2","original_title":"","year":1989,"duration":6141,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-37.userapi.com/s/v1/ig2/k4p3FBy2P1nO8ual1SHtDjDISU7tuCrgBcFe1NVQr65gRcmyKGAv-p36qThOd63Y0J-nwopXIyQ0TlxwPeRRMkTa.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456240991","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240991&hash=c03d617b08d2d428"},{"owner_id":"-20286388","id":"456241131","hash":"e5279483656ee4b9","title":"Старый Новый год","original_title":"","year":1980,"duration":4185,"type":"movie","height":720,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-53.userapi.com/s/v1/ig2/YBz894z1inWvFlEP8p9XSJldHf6uE9L4L-se65fAgi0upN4TCq1dawTjlP4VFTX2ciNccn_0kH70DGuTUhDzy2IA7r4CIg.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241131","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241131&hash=e5279483656ee4b9"},{"owner_id":"-20286388","id":"456241130","hash":"e4a07f39af5ef35e","title":"Старый Новый год","original_title":"","year":1980,"duration":3820,"type":"movie","height":720,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-51.userapi.com/s/v1/ig2/Ay_Yr20qqMGsgeTXp6A89A6xd-d7p4nLxJGqefp5SeOmCI7DchAAhMXNChIDVyvf-UO6CtwOkljUJ97WjfIiY5Ih.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241130","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241130&hash=e4a07f39af5ef35e"},{"owner_id":"-20286388","id":"456240998","hash":"779e21853cffd535","title":"Степь","original_title":"","year":1977,"duration":7936,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-85.userapi.com/s/v1/ig2/yO9E_TjT5sFYLSSdiY5Xm4KvDgS0iuP0HAkypAECJ98xv8wLVMfjTIafWI0b8Xq2d59VuqBzmyVbWenW_n14hY2o.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456240998","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240998&hash=779e21853cffd535"},{"owner_id":"-20286388","id":"456241129","hash":"78bd3085358ad6b0","title":"Стряпуха","original_title":"","year":1965,"duration":4025,"type":"movie","height":1080,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-49.userapi.com/s/v1/ig2/V-HxUPd5yNoADRTHQQEV64GPQUMjP_s3HcdJJjBuBN5ewnsYm65otM39gSdqrbAXRpZtHBJMtI6S4KCLAOQyQHBE.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241129","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241129&hash=78bd3085358ad6b0"},{"owner_id":"-20286388","id":"456240942","hash":"a37b4616127e38f2","title":"Суворов","original_title":"","year":1940,"duration":6477,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-49.userapi.com/s/v1/ig2/uSBa_Kuel1AER7wxqmkl5dDZxEEEDZ2sZn8O7N1ltDnnRMjGGBGDkSbOMLKoe0dRdWva9NOnep4QVzFQbStqkwcfcso7UQ.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456240942","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240942&hash=a37b4616127e38f2"},{"owner_id":"-20286388","id":"456241147","hash":"ede37437c3c06941","title":"Тегеран-43","original_title":"","year":1980,"duration":9075,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-49.userapi.com/s/v1/ig2/qjwB6ocZOkGDr2E1nP2BeZJ84z_2Wvpv_3w8S7xTyXYOO7Ljy56kFIsx5Z-Bcgj3_UWRFTay79MbFl4Pcx647kQf.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241147","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241147&hash=ede37437c3c06941"},{"owner_id":"-20286388","id":"456241150","hash":"250a930d6ca95dac","title":"Ты и я","original_title":"","year":1971,"duration":5781,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-49.userapi.com/s/v1/ig2/ljxYsOmVd-czd_rixRj6cKwuZJsLhEdSKLD6ucn2LOPWsfuFr13Z3i9BSU_vbZTfFOyjTreyI6v_gQl0ckhXDw2OgTnlZw.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241150","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241150&hash=250a930d6ca95dac"},{"owner_id":"-20286388","id":"456240999","hash":"f4f69c4d404af36b","title":"Укрощение огня","original_title":"","year":1972,"duration":9843,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-8.userapi.com/s/v1/ig2/Sa2gTGcDny4dexck08QAAnmWzqj8zmDpCmtNqvp8kfr9WGrxP8zjPTT69jQz4gnrE0vMDn_vhDEKKThb6n65hIRb.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456240999","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240999&hash=f4f69c4d404af36b"},{"owner_id":"-20286388","id":"456240933","hash":"1bfaa33e909552ca","title":"Хмурое утро","original_title":"","year":1959,"duration":6593,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-65.userapi.com/s/v1/ig2/ZdyMfM3VTyWSx-w5EYYUrGbDWB2TgT2j4M4CBzsbJd6h_j5y4MT1Ju_Dh0ZQ96U7hrN88uNF5XUG_I8PrltOHfxY.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456240933","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456240933&hash=1bfaa33e909552ca"},{"owner_id":"-20286388","id":"456241115","hash":"8251deb622b5c2d7","title":"Цветы от победителей","original_title":"","year":1999,"duration":6058,"type":"movie","height":2160,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-8.userapi.com/s/v1/ig2/Xnrop_Oyjw4oAbATbj_frCaH-qqtxPihXm9tsuWUQ377DocnTdSJPzEskl5ZWzTcYu8mBsnKxmYhBV313u63PxbFPUoAbQ.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241115","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241115&hash=8251deb622b5c2d7"},{"owner_id":"-20286388","id":"456241007","hash":"5dab37cd0817348a","title":"Цирк","original_title":"","year":1936,"duration":5336,"type":"movie","height":480,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-77.userapi.com/s/v1/ig2/9oqp1RQd5caWVSIT47S49VWcTUbJZLX0zIkADupR4gM9ldeaQzYfVjGWVOA95knn1cNNaIg4ixmlGrcw72mGM5ZD.jpg?quality=95&size=1920x1080","page_url":"https://vk.com/video-20286388_456241007","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241007&hash=5dab37cd0817348a"},{"owner_id":"-20286388","id":"456241145","hash":"de453f1e4b41340d","title":"Чайка","original_title":"","year":1970,"duration":5666,"type":"movie","height":720,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-87.userapi.com/s/v1/ig2/clNonwDkw0-HkzYop_3KtxWuZq9B3smD1GtvXMuTwmkLZTLCI8NLbaLCfBck43BeV1m85rTZGOla45HiLp9pMGD1jhUfyw.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241145","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241145&hash=de453f1e4b41340d"},{"owner_id":"-20286388","id":"456241144","hash":"4ceda78998cd0ddf","title":"Чайковский","original_title":"","year":1969,"duration":4344,"type":"movie","height":720,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-66.userapi.com/s/v1/ig2/qfT7fPZdd58mQppbg1_UdWwtBMn7zpP3IaFPq0ayKM6V0py9P_NYItnKKSLG_uk5faZuLdqEyI5z3A-eQuC-nW8RRhkbzQ.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241144","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241144&hash=4ceda78998cd0ddf"},{"owner_id":"-20286388","id":"456241142","hash":"a8ad14b051cb4802","title":"Чайковский","original_title":"","year":1969,"duration":4518,"type":"movie","height":720,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-62.userapi.com/s/v1/ig2/VqKeQXv_XBVV_CgnH3W1NLC0KmcAakZGzb-LktBd-8rGrKustsLj18HMEPTjAK5I6K0m52XThS-b6zJumKf1fy9o.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241142","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241142&hash=a8ad14b051cb4802"},{"owner_id":"-20286388","id":"456241141","hash":"d4e848a7373ba4ea","title":"Человек на своем месте","original_title":"","year":1972,"duration":5759,"type":"movie","height":720,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-50.userapi.com/s/v1/ig2/2Kzrn8Cm4ngdDJ5MZpGuZP6XKiKusGb6BTeBWpwzYezyWU6Vc9xKzcXNWgrl_RanfvukLqschjIphN9HrLIgQtUK3nBLxQ.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241141","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241141&hash=d4e848a7373ba4ea"},{"owner_id":"-20286388","id":"456241140","hash":"9ceca36ba976ce43","title":"Человек-невидимка","original_title":"","year":1984,"duration":5052,"type":"movie","height":720,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-52.userapi.com/s/v1/ig2/-qv2pHHFcCwwHQ7xb5Y_GBzNTXQp8zQSwH_qVXFZhioqY56Zgu86U85jrJ7Iyvw9OFlNuexlVpi5ZrsMfSZvN0Vh.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241140","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241140&hash=9ceca36ba976ce43"},{"owner_id":"-20286388","id":"456241126","hash":"f3db76f6dc8afa01","title":"Чистое небо","original_title":"","year":1961,"duration":6237,"type":"movie","height":480,"official":true,"author":"Мосфильм","group":"mosfilm_official","poster":"https://sun9-50.userapi.com/s/v1/ig2/zKCOgd6qBa7Im9cEe45Ul1GyTEKHTZxmIZjUSimGhNArtsePZoa74Xs5oQjgOvQa36ssWf2DVxvYM-cjYOFnw3VhWdFLSw.jpg?quality=95&size=1280x720","page_url":"https://vk.com/video-20286388_456241126","embed_url":"https://vk.com/video_ext.php?oid=-20286388&id=456241126&hash=f3db76f6dc8afa01"}]};
+    });
+
+    __define("src/online/providers/rutube", function (module, exports, require) {
+/**
+ * TVSMART Online - RUTUBE provider.
+ *
+ * WHAT IS REAL HERE (verified 2026-12-13)
+ * ---------------------------------------
+ * RUTUBE publishes a public API (`rutube.ru/api/search/video/`,
+ * `rutube.ru/api/video/<id>/`) with real full films and real season/episode
+ * numbers for serials. The official embed player (`rutube.ru/play/embed/<id>`)
+ * was opened in Chromium and actually played: `video.readyState === 4`,
+ * duration 5973 s for "Бриллиантовая рука", seeking to 600 s worked.
+ *
+ * BUT the API sends no `Access-Control-Allow-Origin`, so a plugin running in a
+ * Lampa page (GitHub Pages origin) cannot call it directly: the browser blocks
+ * the response. Node has no CORS, so `tools/build-rutube-index.js` harvests the
+ * API at build time into `data/sources/rutube-index.json`, which GitHub Pages
+ * serves with `Access-Control-Allow-Origin: *` (verified).
+ *
+ * So discovery is: static index (real IDs and durations) -> official iframe.
+ * There is no runtime scraping and no re-hosting of video.
+ *
+ * Playback is ALWAYS in RUTUBE's own iframe (playback/rutube-embed.js). The
+ * plugin never hands a RUTUBE page/embed URL to Lampa.Player.play as if it were
+ * an MP4.
+ */
+'use strict'
+
+var util = require("src/online/core/util")
+var http = require("src/online/core/http")
+var rutubeUrl = require("src/online/core/rutube-url")
+var rutubeTitle = require("src/online/core/rutube-title")
+var store = require("src/online/core/store")
+var matcher = require("src/online/core/matcher")
+var common = require("src/online/providers/common")
+
+// The bundled index is a fallback: the live copy from Pages is used when the
+// network allows it, exactly like the open catalog.
+var BUNDLED = require("data/sources/rutube-index")
+
+var REMOTE_URL = 'https://luxx777-collab.github.io/tvsmart/data/sources/rutube-index.json'
+
+var PROVIDER = {
+  id: 'rutube',
+  name: 'RUTUBE',
+  description: 'Фильмы и сериалы RUTUBE в официальном встроенном плеере (индекс из публичного API)',
+  kind: 'rutube',
+  enabled: true,
+  status: 'ready'
+}
+
+var state = {
+  items: null,
+  updated: '',
+  remote: false,
+  error: '',
+  at: 0
+}
+
+/* ------------------------------------------------------------------ */
+/* Index                                                              */
+/* ------------------------------------------------------------------ */
+
+function sanitize(list) {
+  var out = []
+
+  for (var i = 0; i < (list || []).length; i++) {
+    var item = list[i]
+
+    if (!item || !item.id) continue
+    if (!/^[a-f0-9]{32}$/i.test(String(item.id))) continue
+    if (!Number(item.duration)) continue
+    if (item.enabled === false) continue
+
+    out.push(item)
+  }
+
+  return out
+}
+
+function bundled() {
+  return sanitize((BUNDLED && BUNDLED.items) || [])
+}
+
+/**
+ * Load the index once: network copy first, bundled copy as fallback.
+ * A network failure is recorded but never hides the bundled records.
+ */
+function load() {
+  if (state.items) return Promise.resolve(state.items)
+
+  var fallback = bundled()
+
+  return http.json(REMOTE_URL, { timeout: 9000, retries: 0 }).then(function (result) {
+    var remote = sanitize(result && result.data && result.data.items)
+
+    if (remote.length) {
+      state.items = remote
+      state.updated = (result.data.updated || '')
+      state.remote = true
+      state.error = ''
+
+      store.diagPush('rutube', 'индекс с GitHub Pages: ' + remote.length + ' записей')
+
+      return remote
+    }
+
+    state.items = fallback
+    state.remote = false
+    state.error = 'сеть вернула пустой индекс'
+    store.diagPush('rutube', 'индекс: используется встроенная копия (' + fallback.length + ')')
+
+    return fallback
+  }).catch(function (error) {
+    state.items = fallback
+    state.remote = false
+    state.error = error && error.message ? error.message : String(error)
+    state.at = util.now()
+
+    store.diagPush('rutube', 'индекс недоступен (' + state.error + '), встроенная копия: ' + fallback.length)
+
+    return fallback
+  })
+}
+
+function items() {
+  return state.items || bundled()
+}
+
+/* ------------------------------------------------------------------ */
+/* Item mapping                                                       */
+/* ------------------------------------------------------------------ */
+
+/**
+ * A single film/episode record -> a normalised provider item.
+ *
+ * The public `identity` of a serial episode is stable: RUTUBE id. The
+ * `series_title` groups episodes so getSeasons/getEpisodes can build a real
+ * season list instead of returning empty arrays.
+ */
+function toItem(record) {
+  var id = rutubeUrl.normalizeId(record.id)
+
+  if (!id) return null
+
+  var isSerial = record.type === 'serial' && record.season > 0 && record.episode > 0
+
+  var item = common.normalizeItem(PROVIDER, {
+    id: 'rutube-' + id,
+    title: seriesName(record),
+    original_title: '',
+    year: Number(record.year) || 0,
+    type: isSerial ? 'serial' : 'movie',
+    runtime: Number(record.duration) || 0,
+    author: record.author || '',
+    license: '',
+    licenseUrl: '',
+    sourceUrl: rutubeUrl.pageUrl(id),
+    poster: record.poster || '',
+    description: record.official
+      ? 'Официальная запись RUTUBE. Просмотр — во встроенном плеере RUTUBE.'
+      : 'Публичная запись RUTUBE. Просмотр — во встроенном плеере RUTUBE.',
+    genres: [],
+    external_id: 'rutube:' + id,
+    playbackMode: 'rutube_embed',
+    streams: []
+  })
+
+  item.externalVideoId = id
+  item.embedUrl = rutubeUrl.embedUrl(id)
+  item.pageUrl = rutubeUrl.pageUrl(id)
+  item.official = record.official === true
+  item.seriesTitle = record.series_title || ''
+  item.seasonNumber = Number(record.season) || 0
+  item.episodeNumber = Number(record.episode) || 0
+  item.duration = Number(record.duration) || 0
+
+  return item
+}
+
+/**
+ * The series name for grouping. For a film this is just the film title.
+ * The RUTUBE uploaders write "Кухня, 1 сезон, 2 серия | START", so the title
+ * has to be reduced to "Кухня" before it can be matched to a Lampa card.
+ */
+function seriesName(record) {
+  if (record.type !== 'serial') return cleanName(record.title)
+
+  return cleanName(record.series_title || record.title)
+}
+
+function cleanName(text) {
+  return String(text || '')
+    .replace(/[\u00ab\u00bb\u201c\u201d]/g, '"')
+    .replace(/\s+/g, ' ')
+    .replace(/^\s+|\s+$/g, '')
+}
+
+/**
+ * A derived series item (one card per series) that owns several episodes.
+ * The card's external id is the first episode's id so a manual "open" still
+ * works, but every episode is reachable through getEpisodes().
+ */
+function seriesItems(all) {
+  var groups = {}
+  var order = []
+
+  for (var i = 0; i < all.length; i++) {
+    var record = all[i]
+
+    if (record.type !== 'serial') continue
+
+    var key = util.normalizeTitle(record.series_title || record.title)
+
+    if (!key) continue
+
+    if (!groups[key]) {
+      groups[key] = []
+      order.push(key)
+    }
+
+    groups[key].push(record)
+  }
+
+  var out = []
+
+  for (var k = 0; k < order.length; k++) {
+    var list = groups[order[k]]
+
+    // Numeric sort so 1,2,10,11 never becomes 1,10,11,2.
+    list.sort(function (a, b) {
+      if (a.season !== b.season) return a.season - b.season
+
+      return a.episode - b.episode
+    })
+
+    var first = list[0]
+    var item = toItem(first)
+
+    if (!item) continue
+
+    item.id = 'rutube-series-' + util.normalizeTitle(item.title).replace(/[^a-zа-я0-9]+/g, '-').replace(/^-+|-+$/g, '')
+    item.type = 'serial'
+    item.episodesTotal = list.length
+    item.seasonsTotal = countSeasons(list)
+    item.external_id = 'rutube-series:' + item.id
+    item.seriesTitle = first.series_title || first.title
+    item.sourceUrl = rutubeUrl.pageUrl(first.id)
+    item.embedUrl = ''
+    item.episodeRecords = list
+    item.streams = []
+
+    out.push(item)
+  }
+
+  return out
+}
+
+function countSeasons(list) {
+  var seen = {}
+
+  for (var i = 0; i < list.length; i++) seen[list[i].season] = true
+
+  return Object.keys(seen).length
+}
+
+/* ------------------------------------------------------------------ */
+/* Search                                                             */
+/* ------------------------------------------------------------------ */
+
+/**
+ * A series record often has no release year (RUTUBE does not publish one for
+ * an uploader's episode list). The generic matcher then subtracts a
+ * "year unknown" penalty and a correct series would never be confident.
+ *
+ * For series the rule is therefore explicit and still strict: the normalised
+ * series title must equal the card title exactly (or the matcher must already
+ * be confident). A similar title never passes. A *known* year on both sides
+ * that differs by more than one still rejects the record, so the remake of a
+ * same-named series is not confused with the original.
+ */
+function seriesConfident(query, item, verdict) {
+  if (verdict && verdict.confident) return verdict
+  if (verdict && (verdict.conflict || verdict.method === 'id-conflict')) return verdict
+
+  var wanted = []
+
+  if (query.original_title) wanted.push(util.normalizeTitle(query.original_title))
+  if (query.title) wanted.push(util.normalizeTitle(query.title))
+  if (query.name) wanted.push(util.normalizeTitle(query.name))
+
+  var names = matcher.titlesOf(item)
+  var queryYear = parseInt(matcher.normalizeYear(query.year), 10) || 0
+  var itemYear = parseInt(matcher.yearOf(item), 10) || 0
+
+  if (queryYear && itemYear && Math.abs(queryYear - itemYear) > 1) return verdict
+
+  for (var w = 0; w < wanted.length; w++) {
+    if (!wanted[w]) continue
+
+    for (var n = 0; n < names.length; n++) {
+      if (util.normalizeTitle(names[n].text) !== wanted[w]) continue
+
+      // A year difference of exactly one is normal (premiere vs release).
+      var score = queryYear && itemYear ? (queryYear === itemYear ? 90 : 85) : 88
+
+      return {
+        score: score,
+        method: 'series-title',
+        confident: true,
+        conflict: false,
+        partial: false,
+        reasons: ['название сериала совпало точно: "' + names[n].text + '"' +
+          (itemYear ? ', год ' + itemYear : ', год в источнике не указан')]
+      }
+    }
+  }
+
+  return verdict
+}
+
+/**
+ * Search the index. Films are matched strictly (confident only) so a card is
+ * never resolved to a look-alike. Series additionally match on the series
+ * title, because each episode's own title contains "1 сезон, 2 серия".
+ */
+function search(query) {
+  if (!util.isObject(query)) return Promise.resolve([])
+
+  return load().then(function (all) {
+    var films = []
+
+    for (var i = 0; i < all.length; i++) {
+      if (all[i].type === 'movie') {
+        var item = toItem(all[i])
+
+        if (item) films.push(item)
+      }
+    }
+
+    var found = []
+    var results = matcher.matchAll(query, films)
+
+    for (var r = 0; r < results.length; r++) {
+      if (!results[r].match.confident) continue
+
+      results[r].item.match = {
+        score: results[r].match.score,
+        method: results[r].match.method,
+        reasons: results[r].match.reasons
+      }
+
+      found.push(results[r].item)
+    }
+
+    var series = seriesItems(all)
+
+    for (var s = 0; s < series.length; s++) {
+      var verdict = seriesConfident(query, series[s], matcher.match(query, series[s]))
+
+      if (!verdict || !verdict.confident) continue
+
+      series[s].match = {
+        score: verdict.score,
+        method: verdict.method,
+        reasons: verdict.reasons
+      }
+
+      found.push(series[s])
+    }
+
+    // A film outranks a series only by score; on a tie the film is simpler to
+    // play, but both stay in the list for the user.
+    found.sort(function (a, b) {
+      return (b.match ? b.match.score : 0) - (a.match ? a.match.score : 0)
+    })
+
+    return found
+  })
+}
+
+/* ------------------------------------------------------------------ */
+/* Seasons and episodes                                               */
+/* ------------------------------------------------------------------ */
+
+function episodeRecordsOf(item) {
+  if (!item) return []
+
+  if (util.isArray(item.episodeRecords) && item.episodeRecords.length) return item.episodeRecords
+
+  var all = items()
+  var wanted = util.normalizeTitle(item.seriesTitle || item.title)
+
+  return all.filter(function (record) {
+    return record.type === 'serial' && util.normalizeTitle(record.series_title || record.title) === wanted
+  })
+}
+
+/**
+ * Real seasons from real episode records. Never invents a season.
+ * @returns {Promise<Array<{season:number, episodes:number}>>}
+ */
+function getSeasons(item) {
+  var records = episodeRecordsOf(item)
+
+  if (!records.length) return Promise.resolve([])
+
+  var map = {}
+
+  for (var i = 0; i < records.length; i++) {
+    var season = Number(records[i].season) || 1
+
+    if (!map[season]) map[season] = 0
+
+    map[season]++
+  }
+
+  var seasons = Object.keys(map).map(function (key) {
+    return { season: Number(key), episodes: map[key] }
+  })
+
+  seasons.sort(function (a, b) { return a.season - b.season })
+
+  return Promise.resolve(seasons)
+}
+
+/**
+ * Real episodes of one season, numerically sorted by RUTUBE's own episode
+ * number (not by array position, which changes between rebuilds).
+ *
+ * @param {object} item
+ * @param {number|object} season season number or {season}
+ * @returns {Promise<Array>}
+ */
+function getEpisodes(item, season) {
+  var records = episodeRecordsOf(item)
+
+  if (!records.length) return Promise.resolve([])
+
+  var wanted = Number(season && (typeof season === 'object' ? season.season : season)) || 0
+  var out = []
+
+  for (var i = 0; i < records.length; i++) {
+    var record = records[i]
+    var recordSeason = Number(record.season) || 1
+
+    if (wanted && recordSeason !== wanted) continue
+
+    var id = rutubeUrl.normalizeId(record.id)
+
+    if (!id) continue
+
+    out.push({
+      season: recordSeason,
+      episode: Number(record.episode) || 0,
+      title: cleanName(record.title),
+      externalVideoId: id,
+      embedUrl: rutubeUrl.embedUrl(id),
+      pageUrl: rutubeUrl.pageUrl(id),
+      duration: Number(record.duration) || 0,
+      voice: 'Оригинал',
+      voiceId: 'original',
+      quality: 'auto'
+    })
+  }
+
+  out.sort(function (a, b) {
+    if (a.season !== b.season) return a.season - b.season
+
+    return a.episode - b.episode
+  })
+
+  return Promise.resolve(out)
+}
+
+/* ------------------------------------------------------------------ */
+/* Streams                                                            */
+/* ------------------------------------------------------------------ */
+
+function getVoices(item) {
+  return getStreams(item).then(function (streams) {
+    return common.voicesOf(streams)
+  })
+}
+
+function getStreams(item, options) {
+  if (!item) return Promise.resolve([])
+
+  options = options || {}
+
+  // An episode request carries explicit coordinates; otherwise the card's
+  // own record is used.
+  var episodeId = options.episodeId || options.externalVideoId || ''
+  var id = rutubeUrl.normalizeId(episodeId || item.externalVideoId || item.external_id || item.sourceUrl || item.url || '')
+
+  if (!id && item.episodeRecords && item.episodeRecords.length) {
+    var wanted = Number(options.episode) || Number(item.episodeNumber) || 0
+    var wantedSeason = Number(options.season) || Number(item.seasonNumber) || 0
+
+    for (var i = 0; i < item.episodeRecords.length; i++) {
+      var record = item.episodeRecords[i]
+
+      if (wantedSeason && Number(record.season) !== wantedSeason) continue
+      if (wanted && Number(record.episode) !== wanted) continue
+
+      id = rutubeUrl.normalizeId(record.id)
+      break
+    }
+  }
+
+  if (!id) {
+    var parsed = rutubeUrl.parse(item.sourceUrl || item.pageUrl || item.url || '')
+
+    if (parsed) id = parsed.video_id
+  }
+
+  if (!id) return Promise.resolve([])
+
+  var stream = common.normalizeStream(PROVIDER, item, {
+    id: 'rutube-embed-' + id,
+    embedUrl: rutubeUrl.embedUrl(id),
+    pageUrl: rutubeUrl.pageUrl(id),
+    playbackMode: 'rutube_embed',
+    type: 'embed',
+    quality: 'auto',
+    voice: 'Оригинал',
+    voiceId: 'original',
+    original: true,
+    ads: true, // RUTUBE shows its own advertising; TVSMART never removes it.
+    externalVideoId: id,
+    season: Number(options.season) || item.seasonNumber || 0,
+    episode: Number(options.episode) || item.episodeNumber || 0,
+    note: 'Официальный плеер RUTUBE. Прямой видеофайл не запрашивается.'
+  })
+
+  stream.itemId = item.id
+  stream.externalVideoId = id
+
+  return Promise.resolve([stream])
+}
+
+function resolveStream(stream) {
+  if (!stream) return Promise.reject(new Error('RUTUBE: нет потока'))
+
+  var id = rutubeUrl.normalizeId(stream.externalVideoId || stream.external_video_id || '')
+
+  if (!id) {
+    var parsed = rutubeUrl.parse(stream.embedUrl || stream.pageUrl || stream.url || '')
+
+    if (!parsed) return Promise.reject(new Error('RUTUBE: не удалось разобрать публичную ссылку'))
+
+    id = parsed.video_id
+  }
+
+  var embed = rutubeUrl.embedUrl(id)
+
+  if (!rutubeUrl.isRutubeHost(util.hostOf(embed))) {
+    return Promise.reject(new Error('RUTUBE: embed-адрес не принадлежит домену RUTUBE'))
+  }
+
+  return Promise.resolve(util.assign({}, stream, {
+    embedUrl: embed,
+    pageUrl: rutubeUrl.pageUrl(id),
+    externalVideoId: id,
+    playbackMode: 'rutube_embed'
+  }))
+}
+
+/* ------------------------------------------------------------------ */
+/* Manual URL and health                                              */
+/* ------------------------------------------------------------------ */
+
+function itemFromUrl(url, options) {
+  options = options || {}
+
+  var parsed = rutubeUrl.parse(url)
+
+  if (!parsed) return null
+
+  var match = null
+
+  for (var i = 0; i < items().length; i++) {
+    if (String(items()[i].id) === parsed.video_id) {
+      match = items()[i]
+      break
+    }
+  }
+
+  if (match) return toItem(match)
+
+  var item = toItem({
+    id: parsed.video_id,
+    title: options.title || ('RUTUBE ' + parsed.video_id),
+    type: 'movie'
+  })
+
+  if (!item) return null
+
+  item.manual = true
+
+  return item
+}
+
+function init() {
+  return load().then(function () { return true }).catch(function () { return true })
+}
+
+function list() {
+  var all = items()
+  var out = []
+  var seenSeries = {}
+
+  for (var i = 0; i < all.length; i++) {
+    var item = toItem(all[i])
+
+    if (!item) continue
+
+    if (item.type === 'serial') {
+      var key = util.normalizeTitle(item.seriesTitle || item.title)
+
+      if (seenSeries[key]) continue
+
+      seenSeries[key] = true
+    }
+
+    out.push(item)
+  }
+
+  return out
+}
+
+function healthCheck() {
+  var url = rutubeUrl.pageUrl((items()[0] && items()[0].id) || '')
+
+  return new Promise(function (resolve) {
+    var started = util.now()
+
+    if (!items().length) {
+      resolve({ ok: false, status: 'empty', detail: 'Индекс RUTUBE пуст: нет подтверждённых записей', ms: 0 })
+      return
+    }
+
+    http.text(url, { timeout: 6000, retries: 0 }).then(function (result) {
+      resolve({
+        ok: true,
+        status: 'ok',
+        detail: 'rutube.ru отвечает (HTTP ' + (result.meta.status || 0) + '), записей в индексе: ' + items().length,
+        ms: Math.round(util.now() - started)
+      })
+    }).catch(function (error) {
+      resolve({
+        ok: false,
+        status: error.code === 'cors' || error.code === 'timeout' ? 'unknown' : 'error',
+        detail: 'rutube.ru: ' + (error.message || error) + ' · записей: ' + items().length,
+        ms: Math.round(util.now() - started)
+      })
+    })
+  })
+}
+
+function destroy() {
+  state.items = null
+
+  return Promise.resolve(true)
+}
+
+function catalogState() {
+  var all = items()
+  var movies = 0
+  var episodes = 0
+
+  for (var i = 0; i < all.length; i++) {
+    if (all[i].type === 'serial') episodes++
+    else movies++
+  }
+
+  return {
+    updated: state.updated || (BUNDLED && BUNDLED.updated) || '',
+    count: all.length,
+    movies: movies,
+    episodes: episodes,
+    remote: state.remote,
+    error: state.error
+  }
+}
+
+module.exports = {
+  id: PROVIDER.id,
+  name: PROVIDER.name,
+  description: PROVIDER.description,
+  kind: PROVIDER.kind,
+  enabled: PROVIDER.enabled,
+  status: PROVIDER.status,
+  init: init,
+  list: list,
+  search: search,
+  getSeasons: getSeasons,
+  getEpisodes: getEpisodes,
+  getVoices: getVoices,
+  getStreams: getStreams,
+  resolveStream: resolveStream,
+  healthCheck: healthCheck,
+  destroy: destroy,
+  itemFromUrl: itemFromUrl,
+  catalogState: catalogState,
+  load: load
+}
+    });
+
+    __define("data/sources/rutube-index", function (module) {
+        module.exports = {"schema":1,"note":"Индекс RUTUBE, собранный tools/build-rutube-index.js из официального публичного API rutube.ru/api. Содержит только метаданные и публичные ID; видео воспроизводится в официальном встроенном плеере RUTUBE. API не отдаёт CORS-заголовки, поэтому вызовы выполняются на этапе сборки, а плагин читает этот статический файл с GitHub Pages.","provider":"rutube","updated":"2026-12-13","built_at":"2026-12-13T17:07:22.980Z","counts":{"total":302,"movies":178,"episodes":124,"series":11},"items":[{"id":"bcd6c5d1b886b1531ddd957fd1102d89","title":"18+ Русский боевик.\"КАВКАЗСКИЙ ПЛЕННИК\".Хороший фильм.","original_title":"","year":0,"duration":5519,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Epic Pranks","poster":"https://pic.rtbcdn.ru/video/7f/8b/7f8b672c24f738aa685ac861e6aa6c1e.jpg","page_url":"https://rutube.ru/video/bcd6c5d1b886b1531ddd957fd1102d89/","embed_url":"https://rutube.ru/play/embed/bcd6c5d1b886b1531ddd957fd1102d89","origin":"Кавказская пленница"},{"id":"dfa206856673dcff546fc58458b87096","title":"Акула: Начало","original_title":"","year":2021,"duration":6336,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Звериный мир: удивительные открытия","poster":"https://pic.rtbcdn.ru/video/2025-04-17/f7/6f/f76f6a9bca19b7adb3a6a2c5905ff88e.jpg","page_url":"https://rutube.ru/video/dfa206856673dcff546fc58458b87096/","embed_url":"https://rutube.ru/play/embed/dfa206856673dcff546fc58458b87096","origin":"Начало"},{"id":"140b601c96e31025ae3d3d5924d8a8d3","title":"Апокалипсис Z: Начало конца","original_title":"","year":2024,"duration":7081,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-11-02/89/84/89844cc4959bcf78b1b3c9db0f0bf19f.jpg","page_url":"https://rutube.ru/video/140b601c96e31025ae3d3d5924d8a8d3/","embed_url":"https://rutube.ru/play/embed/140b601c96e31025ae3d3d5924d8a8d3","origin":"Начало"},{"id":"6ccfd23f96380fb166fcc004b2e122ed","title":"АУДИОКНИГА: РОМАН СЛУЖЕБНЫЙ: ЗАПРЕЩЕНО, НО... СЛУШАТЬ ЛЮБОВНЫЙ РОМАН","original_title":"","year":0,"duration":19221,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ЭКСКЛЮЗИВНЫЕ ЛЮБОВНЫЕ РОМАНЫ","poster":"https://pic.rtbcdn.ru/video/2026-01-15/86/10/86100fbe19789cb02ea539223930ace6.jpg","page_url":"https://rutube.ru/video/6ccfd23f96380fb166fcc004b2e122ed/","embed_url":"https://rutube.ru/play/embed/6ccfd23f96380fb166fcc004b2e122ed","origin":"Служебный роман"},{"id":"1a7baf7b3eb80925774b0174b1e2c0f9","title":"Бриллиантовая рука","original_title":"","year":1968,"duration":5973,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/e0/81/e081dd88129632333a2db734f0fc083e.jpg","page_url":"https://rutube.ru/video/1a7baf7b3eb80925774b0174b1e2c0f9/","embed_url":"https://rutube.ru/play/embed/1a7baf7b3eb80925774b0174b1e2c0f9","origin":"Кавказская пленница"},{"id":"a5d12ed358175b292d71cab1deb4004e","title":"Бэтмен: Начало","original_title":"Batman Begins","year":2005,"duration":8404,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/a7/57/a757c72e223b514ba1373600689841be.jpg","page_url":"https://rutube.ru/video/a5d12ed358175b292d71cab1deb4004e/","embed_url":"https://rutube.ru/play/embed/a5d12ed358175b292d71cab1deb4004e","origin":"Начало"},{"id":"48dd5b9abcc748861ff7625bc6daa433","title":"Бэтмен: Начало","original_title":"","year":2005,"duration":8403,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/e6/12/e612102ac973689c52d34ad1d0c20e88.jpg","page_url":"https://rutube.ru/video/48dd5b9abcc748861ff7625bc6daa433/","embed_url":"https://rutube.ru/play/embed/48dd5b9abcc748861ff7625bc6daa433","origin":"Начало"},{"id":"f5396244ecb176301a662002077a826e","title":"Бэтмен: Начало","original_title":"","year":2005,"duration":8403,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ТВОЙ КИНОТЕАТР | MOVIE TIME CINEMA","poster":"https://pic.rtbcdn.ru/video/2025-01-07/f5/e2/f5e2a9a10c45aa35b6da9b4f4b7f79af.jpg","page_url":"https://rutube.ru/video/f5396244ecb176301a662002077a826e/","embed_url":"https://rutube.ru/play/embed/f5396244ecb176301a662002077a826e","origin":"Начало"},{"id":"86438421a2e46c25f0c0baaa8fb63606","title":"Бэтмен: Начало","original_title":"","year":2005,"duration":8403,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ВСЕЛЕННАЯ DC | ФИЛЬМЫ, СЕРИАЛЫ, МУЛЬТФИЛЬМЫ","poster":"https://pic.rtbcdn.ru/video/2026-10-08/33/3a/333a222f7cda0d76e4fdc1658b3c8fd3.jpg","page_url":"https://rutube.ru/video/86438421a2e46c25f0c0baaa8fb63606/","embed_url":"https://rutube.ru/play/embed/86438421a2e46c25f0c0baaa8fb63606","origin":"Начало"},{"id":"91ef93c31120d220ca060ac5fc2ce312","title":"Ворон","original_title":"","year":1994,"duration":6113,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-09/9b/ca/9bca140cfc00a1c9b9b11dfd2499d7de.jpg","page_url":"https://rutube.ru/video/91ef93c31120d220ca060ac5fc2ce312/","embed_url":"https://rutube.ru/play/embed/91ef93c31120d220ca060ac5fc2ce312","origin":"Воронины"},{"id":"785f382fa2d505865757d2792f89d1d9","title":"Голубая лагуна","original_title":"","year":2012,"duration":5337,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-11-11/13/fa/13fa1505641056b82c0833dd1e68ae00.jpg","page_url":"https://rutube.ru/video/785f382fa2d505865757d2792f89d1d9/","embed_url":"https://rutube.ru/play/embed/785f382fa2d505865757d2792f89d1d9","origin":"Любовь и голуби"},{"id":"7ac9df1b7bc81d726262bc363bece056","title":"Дайте жалобную книгу","original_title":"","year":1964,"duration":5374,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/2026-05-22/e7/74/e77441287f6d2d76916cde6c107c726f.jpg","page_url":"https://rutube.ru/video/7ac9df1b7bc81d726262bc363bece056/","embed_url":"https://rutube.ru/play/embed/7ac9df1b7bc81d726262bc363bece056","origin":"Джентльмены удачи"},{"id":"9db8bbbc998beb5ee1b909ef3c8560c8","title":"ДЕРЕВЕНСКАЯ КОМЕДИЯ ДО СЛЁЗ! Стоит каждой минуты просмотра! Сериал","original_title":"","year":0,"duration":8556,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Стас. Телефон","poster":"https://pic.rtbcdn.ru/video/2026-07-04/21/f4/21f4e7c1890132838d2a03e3d83ce1e8.jpg","page_url":"https://rutube.ru/video/9db8bbbc998beb5ee1b909ef3c8560c8/","embed_url":"https://rutube.ru/play/embed/9db8bbbc998beb5ee1b909ef3c8560c8","origin":"Сваты"},{"id":"6705d48da427975f50191bfed514e7bd","title":"Джейсон Стэйтем в фильме Гая Ричи- ОПЕРАЦИЯ ФОРТУНА","original_title":"","year":0,"duration":6821,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Из жизни Симки","poster":"https://pic.rtbcdn.ru/video/2026-07-09/22/1a/221a1c300cf3fee7d8270c48ff214ef4.jpg","page_url":"https://rutube.ru/video/6705d48da427975f50191bfed514e7bd/","embed_url":"https://rutube.ru/play/embed/6705d48da427975f50191bfed514e7bd","origin":"Операция Ы"},{"id":"8f50ed5a7841ff1418671a3c6b7440d4","title":"Джентльмены удачи","original_title":"","year":1971,"duration":5204,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/42/47/42473f488c765b1e576993ccb679a41f.jpg","page_url":"https://rutube.ru/video/8f50ed5a7841ff1418671a3c6b7440d4/","embed_url":"https://rutube.ru/play/embed/8f50ed5a7841ff1418671a3c6b7440d4","origin":"Джентльмены удачи"},{"id":"f878e03403dcf11ca6985878cbcdfb1a","title":"Джентльмены удачи","original_title":"","year":1971,"duration":4991,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные ария","poster":"https://pic.rtbcdn.ru/video/2026-10-07/bd/5c/bd5c4bd1e6203909743604449d36039a.jpg","page_url":"https://rutube.ru/video/f878e03403dcf11ca6985878cbcdfb1a/","embed_url":"https://rutube.ru/play/embed/f878e03403dcf11ca6985878cbcdfb1a","origin":"Джентльмены удачи"},{"id":"aa500e601054749b09c17de5a5332582","title":"Джентльмены удачи","original_title":"","year":0,"duration":4993,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мосфильм Тифлокомментарии","poster":"https://pic.rtbcdn.ru/video/a5/22/a522517861c5eb13894a6a0c89bcfdce.jpg","page_url":"https://rutube.ru/video/aa500e601054749b09c17de5a5332582/","embed_url":"https://rutube.ru/play/embed/aa500e601054749b09c17de5a5332582","origin":"Джентльмены удачи"},{"id":"955cdcd2721b70a3f7db00a09edb86c9","title":"Джентльмены удачи","original_title":"","year":0,"duration":6144,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мастер бытовых техник","poster":"https://pic.rtbcdn.ru/video/2026-10-07/79/a8/79a8e38a445c5a3cd6994ac477128edb.jpg","page_url":"https://rutube.ru/video/955cdcd2721b70a3f7db00a09edb86c9/","embed_url":"https://rutube.ru/play/embed/955cdcd2721b70a3f7db00a09edb86c9","origin":"Джентльмены удачи"},{"id":"a019d24fdfada57317e02260d54744ef","title":"ДОМАШНИЕ БУДНИ. ДИЛЕММА - НЕ ЗНАЮ, ЧТО И ДЕЛАТЬ? ВЛОГ. Воронина Лайф❤️","original_title":"","year":0,"duration":3096,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Воронина Лайф","poster":"https://pic.rtbcdn.ru/video/2026-12-01/ca/92/ca92232ce2cfe4155f2194e75d68bee3.jpg","page_url":"https://rutube.ru/video/a019d24fdfada57317e02260d54744ef/","embed_url":"https://rutube.ru/play/embed/a019d24fdfada57317e02260d54744ef","origin":"Воронины"},{"id":"2bcaeedd761d1b30ceda9c4e25da3301","title":"ДОМАШНИЙ ВЛОГ. Воронина Лайф❤️","original_title":"","year":0,"duration":3521,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Воронина Лайф","poster":"https://pic.rtbcdn.ru/video/2026-11-18/18/1e/181ec459624760689be9d8a55d604d43.jpg","page_url":"https://rutube.ru/video/2bcaeedd761d1b30ceda9c4e25da3301/","embed_url":"https://rutube.ru/play/embed/2bcaeedd761d1b30ceda9c4e25da3301","origin":"Воронины"},{"id":"0003ba66fe7d6d814ffdf79c2dc00940","title":"Екатерина Воронина","original_title":"","year":1957,"duration":5491,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Союздетфильм","poster":"https://pic.rtbcdn.ru/video/ab/2f/ab2f0be4d02e5be35aa56a84e8dd3979.jpg","page_url":"https://rutube.ru/video/0003ba66fe7d6d814ffdf79c2dc00940/","embed_url":"https://rutube.ru/play/embed/0003ba66fe7d6d814ffdf79c2dc00940","origin":"Воронины"},{"id":"56fcb44b30611241d9f089579591f719","title":"Зигзаг удачи","original_title":"","year":1968,"duration":4968,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/a0/95/a095e5950719722e83dde990dd0d152c.png","page_url":"https://rutube.ru/video/56fcb44b30611241d9f089579591f719/","embed_url":"https://rutube.ru/play/embed/56fcb44b30611241d9f089579591f719","origin":"Джентльмены удачи"},{"id":"de108b940b59e5e9d361077328ca9201","title":"Иван Васильевич меняет профессию","original_title":"","year":1973,"duration":5274,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/20/bf/20bf211ef9fc2f4fb098d2293a8c3f7e.jpg","page_url":"https://rutube.ru/video/de108b940b59e5e9d361077328ca9201/","embed_url":"https://rutube.ru/play/embed/de108b940b59e5e9d361077328ca9201","origin":"Джентльмены удачи"},{"id":"1c9beecd4ad2a30ef9294477e98658d7","title":"Интерны","original_title":"","year":0,"duration":3007,"type":"movie","season":0,"episode":2,"compilation":true,"official":false,"author":"maybe gli_ee","poster":"https://pic.rtbcdn.ru/video/2026-11-14/5e/0a/5e0a4117749301bd8e82d5e4e5cf50a7.jpg","page_url":"https://rutube.ru/video/1c9beecd4ad2a30ef9294477e98658d7/","embed_url":"https://rutube.ru/play/embed/1c9beecd4ad2a30ef9294477e98658d7","origin":"Интерны"},{"id":"1bc972393952c8949e8d42a3d53a8597","title":"ИНТЕРНЫ: 1 сезон","original_title":"22- @TNT_serials","year":0,"duration":4027,"type":"movie","season":0,"episode":24,"compilation":true,"official":false,"author":"Технический парк","poster":"https://pic.rtbcdn.ru/video/2026-10-08/ac/fc/acfcf5de5e0259fd1dd1fbefd3c31587.jpg","page_url":"https://rutube.ru/video/1bc972393952c8949e8d42a3d53a8597/","embed_url":"https://rutube.ru/play/embed/1bc972393952c8949e8d42a3d53a8597","origin":"Интерны"},{"id":"55f6c6efc51e702e6ef5dbe85512106a","title":"ИНТЕРНЫ: 2 сезон","original_title":"49- @TNT_serials","year":0,"duration":4182,"type":"movie","season":0,"episode":51,"compilation":true,"official":false,"author":"Электромеханик-герой","poster":"https://pic.rtbcdn.ru/video/2026-11-04/28/71/28713918648fe80b8d1512cf4a729311.jpg","page_url":"https://rutube.ru/video/55f6c6efc51e702e6ef5dbe85512106a/","embed_url":"https://rutube.ru/play/embed/55f6c6efc51e702e6ef5dbe85512106a","origin":"Интерны"},{"id":"feaa4f5ec26b54f5272625f7fec74a9f","title":"ИНТЕРНЫ: 2 сезон","original_title":"4- @TNT_serials","year":0,"duration":4179,"type":"movie","season":0,"episode":6,"compilation":true,"official":false,"author":"Бытовая акула","poster":"https://pic.rtbcdn.ru/video/2026-12-04/d0/19/d019882d1b75b1b8e7571cb8c7b274d8.jpg","page_url":"https://rutube.ru/video/feaa4f5ec26b54f5272625f7fec74a9f/","embed_url":"https://rutube.ru/play/embed/feaa4f5ec26b54f5272625f7fec74a9f","origin":"Интерны"},{"id":"47bab6c31c688ee0d6c64f96e07ef2e9","title":"ИНТЕРНЫ: 2 сезон","original_title":"16- @TNT_serials","year":0,"duration":4177,"type":"movie","season":0,"episode":18,"compilation":true,"official":false,"author":"Домашняя техника","poster":"https://pic.rtbcdn.ru/video/2026-10-08/03/66/036698c19b8a3532263a71319b6e8afa.jpg","page_url":"https://rutube.ru/video/47bab6c31c688ee0d6c64f96e07ef2e9/","embed_url":"https://rutube.ru/play/embed/47bab6c31c688ee0d6c64f96e07ef2e9","origin":"Интерны"},{"id":"fe7453a5a53f16ca0689da4a8d740344","title":"ИНТЕРНЫ: 2 сезон","original_title":"7- @TNT_serials","year":0,"duration":4014,"type":"movie","season":0,"episode":9,"compilation":true,"official":false,"author":"Ремонтный мистицизм","poster":"https://pic.rtbcdn.ru/video/2026-10-08/db/78/db785e3001586efdd1e1d365af42738c.jpg","page_url":"https://rutube.ru/video/fe7453a5a53f16ca0689da4a8d740344/","embed_url":"https://rutube.ru/play/embed/fe7453a5a53f16ca0689da4a8d740344","origin":"Интерны"},{"id":"d5c4ce2d727dce9fa3c4001422199333","title":"ИНТЕРНЫ: 2 сезон","original_title":"10- @TNT_serials","year":0,"duration":4223,"type":"movie","season":0,"episode":12,"compilation":true,"official":false,"author":"Комфорт в домашней обстановке","poster":"https://pic.rtbcdn.ru/video/2026-10-08/e9/5b/e95b452b7ae5500358dcc05953428d98.jpg","page_url":"https://rutube.ru/video/d5c4ce2d727dce9fa3c4001422199333/","embed_url":"https://rutube.ru/play/embed/d5c4ce2d727dce9fa3c4001422199333","origin":"Интерны"},{"id":"3b2c486b5d3b8cb8c6410604ac641c25","title":"ИНТЕРНЫ: 3 сезон","original_title":"","year":0,"duration":4107,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовая техника в услуге вашего автомобиля","poster":"https://pic.rtbcdn.ru/video/2026-11-03/f4/82/f4828f18ca18a79a4f003d9dfd75862a.jpg","page_url":"https://rutube.ru/video/3b2c486b5d3b8cb8c6410604ac641c25/","embed_url":"https://rutube.ru/play/embed/3b2c486b5d3b8cb8c6410604ac641c25","origin":"Интерны"},{"id":"28c71c854e6c2390e024ad971d0d4da4","title":"ИНТЕРНЫ: 3 сезон","original_title":"49- @TNT_serials","year":0,"duration":4116,"type":"movie","season":0,"episode":51,"compilation":true,"official":false,"author":"Герои ремонта","poster":"https://pic.rtbcdn.ru/video/2026-10-08/59/5e/595e7633ff9eee568461d6f90f3cb8dd.jpg","page_url":"https://rutube.ru/video/28c71c854e6c2390e024ad971d0d4da4/","embed_url":"https://rutube.ru/play/embed/28c71c854e6c2390e024ad971d0d4da4","origin":"Интерны"},{"id":"ea5099f11d1774dca7267180b4aa8651","title":"ИНТЕРНЫ: 3 сезон","original_title":"19- @TNT_serials","year":0,"duration":4116,"type":"movie","season":0,"episode":21,"compilation":true,"official":false,"author":"Ремонт бытовых устройств","poster":"https://pic.rtbcdn.ru/video/2026-10-08/6e/23/6e23302f7a6fa4bf3b11e3689bd39d75.jpg","page_url":"https://rutube.ru/video/ea5099f11d1774dca7267180b4aa8651/","embed_url":"https://rutube.ru/play/embed/ea5099f11d1774dca7267180b4aa8651","origin":"Интерны"},{"id":"fb78a02cb67f5b6383248775fa7dec8f","title":"ИНТЕРНЫ: 3 сезон","original_title":"16- @TNT_serials","year":0,"duration":4203,"type":"movie","season":0,"episode":18,"compilation":true,"official":false,"author":"Простой и быстрый ремонт","poster":"https://pic.rtbcdn.ru/video/2026-10-08/0c/80/0c80fb14f5401a298a73e06b2808bae1.jpg","page_url":"https://rutube.ru/video/fb78a02cb67f5b6383248775fa7dec8f/","embed_url":"https://rutube.ru/play/embed/fb78a02cb67f5b6383248775fa7dec8f","origin":"Интерны"},{"id":"aaf7db98908bb8b90a460a8595e2bebf","title":"ИНТЕРНЫ: 4 сезон","original_title":"37- @TNT_serials","year":0,"duration":4359,"type":"movie","season":0,"episode":39,"compilation":true,"official":false,"author":"Ремонтные герои","poster":"https://pic.rtbcdn.ru/video/2026-10-08/a9/71/a971fba0118aa8c60d6ec08c66bd2f5e.jpg","page_url":"https://rutube.ru/video/aaf7db98908bb8b90a460a8595e2bebf/","embed_url":"https://rutube.ru/play/embed/aaf7db98908bb8b90a460a8595e2bebf","origin":"Интерны"},{"id":"17465fc541700b94ebd5648423675100","title":"Интерстеллар","original_title":"Interstellar","year":2014,"duration":10144,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/74/a4/74a4ed2b725bb8fc28cf55cebf8af54e.jpg","page_url":"https://rutube.ru/video/17465fc541700b94ebd5648423675100/","embed_url":"https://rutube.ru/play/embed/17465fc541700b94ebd5648423675100","origin":"Интерстеллар"},{"id":"854ce20ade387f87041ca1e29e002448","title":"Интерстеллар","original_title":"","year":2014,"duration":10144,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/4b/0d/4b0d2743a399b56f8991b13be3ec2b74.jpg","page_url":"https://rutube.ru/video/854ce20ade387f87041ca1e29e002448/","embed_url":"https://rutube.ru/play/embed/854ce20ade387f87041ca1e29e002448","origin":"Интерстеллар"},{"id":"2f14b6a023091a7e8f0a817fea517942","title":"Интерстеллар","original_title":"","year":2014,"duration":10144,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"КИНОЧИЛЛ — фильмы и сериалы","poster":"https://pic.rtbcdn.ru/video/2026-01-04/7e/64/7e64309f1f4b81828abb8bdb74d81aa5.jpg","page_url":"https://rutube.ru/video/2f14b6a023091a7e8f0a817fea517942/","embed_url":"https://rutube.ru/play/embed/2f14b6a023091a7e8f0a817fea517942","origin":"Интерстеллар"},{"id":"615b673e86b6612a80155a60836d4637","title":"Интерстеллар","original_title":"","year":2014,"duration":10144,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ТВОЙ КИНОТЕАТР | MOVIE TIME CINEMA","poster":"https://pic.rtbcdn.ru/video/2024-11-29/65/8d/658de0c7f1f76acb15582070db9c0b77.jpg","page_url":"https://rutube.ru/video/615b673e86b6612a80155a60836d4637/","embed_url":"https://rutube.ru/play/embed/615b673e86b6612a80155a60836d4637","origin":"Интерстеллар"},{"id":"efc8d3d7de969a99b6f82e4062e5d0cc","title":"Интерстеллар","original_title":"","year":2014,"duration":10144,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотреть онлайн","poster":"https://pic.rtbcdn.ru/video/39/67/3967cb08dee43861bb67b247a75ec278.jpg","page_url":"https://rutube.ru/video/efc8d3d7de969a99b6f82e4062e5d0cc/","embed_url":"https://rutube.ru/play/embed/efc8d3d7de969a99b6f82e4062e5d0cc","origin":"Интерстеллар"},{"id":"9caf77252663bc0d7d20ef9e866618e8","title":"Интерстеллар","original_title":"","year":0,"duration":3639,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ASMR Fantasy","poster":"https://pic.rtbcdn.ru/video/eb/32/eb3241f96518991650648f8d4a5819b3.jpg","page_url":"https://rutube.ru/video/9caf77252663bc0d7d20ef9e866618e8/","embed_url":"https://rutube.ru/play/embed/9caf77252663bc0d7d20ef9e866618e8","origin":"Интерстеллар"},{"id":"993957d07ad13e2b7748b115aad405a6","title":"Интерстеллар","original_title":"Interstellar","year":2014,"duration":10144,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ПРАЙМ-ТАЙМ","poster":"https://pic.rtbcdn.ru/video/2025-01-08/a2/68/a26847fd52da12212b58a3da49c71c1c.jpg","page_url":"https://rutube.ru/video/993957d07ad13e2b7748b115aad405a6/","embed_url":"https://rutube.ru/play/embed/993957d07ad13e2b7748b115aad405a6","origin":"Интерстеллар"},{"id":"a1fd513cf71aedba0c9fa6bf6bd24ba4","title":"Интерстеллар","original_title":"","year":2014,"duration":10144,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотреть онлайн","poster":"https://pic.rtbcdn.ru/video/2025-01-06/a0/20/a02076e6cb6e28c0b38c5751d129c413.jpg","page_url":"https://rutube.ru/video/a1fd513cf71aedba0c9fa6bf6bd24ba4/","embed_url":"https://rutube.ru/play/embed/a1fd513cf71aedba0c9fa6bf6bd24ba4","origin":"Интерстеллар"},{"id":"2ca127b9ff2226a8d248a7aa1255bcde","title":"Интерстеллар - красивая Космическая музыка по мотивам фильма - Ambient Music","original_title":"","year":0,"duration":7590,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Аудиобиблиотека №1","poster":"https://pic.rtbcdn.ru/video/2025-01-30/c5/41/c541f45c347505e634858f4fe05c031e.jpg","page_url":"https://rutube.ru/video/2ca127b9ff2226a8d248a7aa1255bcde/","embed_url":"https://rutube.ru/play/embed/2ca127b9ff2226a8d248a7aa1255bcde","origin":"Интерстеллар"},{"id":"9950dfe315b5f3c1997f0cf9a4d8fa1e","title":"Интерстеллар – музыка и атмосфера","original_title":"","year":0,"duration":3637,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Fantasy atmosphere 💙","poster":"https://pic.rtbcdn.ru/video/2025-05-30/43/6e/436efb679750d87da92b7ca0b3dc65e6.jpg","page_url":"https://rutube.ru/video/9950dfe315b5f3c1997f0cf9a4d8fa1e/","embed_url":"https://rutube.ru/play/embed/9950dfe315b5f3c1997f0cf9a4d8fa1e","origin":"Интерстеллар"},{"id":"3cf0a3aa981fe62ac0ed1ad1b7970d31","title":"Интерстеллар другими глазами","original_title":"","year":0,"duration":8706,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Mr. Tube","poster":"https://pic.rtbcdn.ru/video/2025-02-16/70/e1/70e14c03c137ab1f572d594da36e2a94.jpg","page_url":"https://rutube.ru/video/3cf0a3aa981fe62ac0ed1ad1b7970d31/","embed_url":"https://rutube.ru/play/embed/3cf0a3aa981fe62ac0ed1ad1b7970d31","origin":"Интерстеллар"},{"id":"7c4efa87cc18739764b9435d39d81018","title":"Кавказская пленница","original_title":"","year":0,"duration":3318,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Танцы для развития женской эмоциональной выразительности","poster":"https://pic.rtbcdn.ru/video/f9/a4/f9a429a3d7ba4a70e157fe711e8799d9.jpg","page_url":"https://rutube.ru/video/7c4efa87cc18739764b9435d39d81018/","embed_url":"https://rutube.ru/play/embed/7c4efa87cc18739764b9435d39d81018","origin":"Кавказская пленница"},{"id":"2959f7a99504290930cc68951bd2f5ce","title":"Кавказская пленница, или Новые приключения Шурика","original_title":"","year":1966,"duration":4909,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/2b/5d/2b5d729e80b798262a487614acaf13f9.jpg","page_url":"https://rutube.ru/video/2959f7a99504290930cc68951bd2f5ce/","embed_url":"https://rutube.ru/play/embed/2959f7a99504290930cc68951bd2f5ce","origin":"Операция Ы"},{"id":"cb532b8ade9fab0ac6bcf78b5e02effb","title":"Кавказская пленница, или Новые приключения Шурика","original_title":"","year":1966,"duration":4870,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Экологический подход","poster":"https://pic.rtbcdn.ru/video/2026-06-25/0e/51/0e5192a853aa51079eae58c2107d2f5f.jpg","page_url":"https://rutube.ru/video/cb532b8ade9fab0ac6bcf78b5e02effb/","embed_url":"https://rutube.ru/play/embed/cb532b8ade9fab0ac6bcf78b5e02effb","origin":"Кавказская пленница"},{"id":"fc285cc5032329a03d0d7378b05f8640","title":"Кавказская пленница.","original_title":"","year":0,"duration":5735,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтный созвездие","poster":"https://pic.rtbcdn.ru/video/2026-11-10/b2/dc/b2dc7453da91554aa7986b5234e85985.jpg","page_url":"https://rutube.ru/video/fc285cc5032329a03d0d7378b05f8640/","embed_url":"https://rutube.ru/play/embed/fc285cc5032329a03d0d7378b05f8640","origin":"Кавказская пленница"},{"id":"9a0c6dccba255b0a4b6cf718fa415698","title":"КАК НАМ ВЫМОТАЛИ НЕРВЫ ПОКУПАТЕЛИ ДАЧИ... КАКИЕ ВОЗНИКЛИ СЛОЖНОСТИ??? Воронина Лайф❤️","original_title":"","year":0,"duration":3881,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Воронина Лайф","poster":"https://pic.rtbcdn.ru/video/2026-12-11/31/a0/31a0ec98cc81875ce7ded56cc0e80b57.jpg","page_url":"https://rutube.ru/video/9a0c6dccba255b0a4b6cf718fa415698/","embed_url":"https://rutube.ru/play/embed/9a0c6dccba255b0a4b6cf718fa415698","origin":"Воронины"},{"id":"267e6a0686abb811c1f236cb3d0c7a61","title":"Клим Жуков про","original_title":"","year":0,"duration":6150,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Дмитрий Пучков","poster":"https://pic.rtbcdn.ru/video/9a/d0/9ad0254fb1855e9d692813e6b6753997.jpg","page_url":"https://rutube.ru/video/267e6a0686abb811c1f236cb3d0c7a61/","embed_url":"https://rutube.ru/play/embed/267e6a0686abb811c1f236cb3d0c7a61","origin":"Интерстеллар"},{"id":"787acde47cd55ea477f6c143fdf5c773","title":"Комедия которую хочется советовать всем! - Сваты Искусство педагогики","original_title":"","year":0,"duration":8698,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовой специалист","poster":"https://pic.rtbcdn.ru/video/2026-10-09/92/45/924519ef683614df0fca502a74cec26b.jpg","page_url":"https://rutube.ru/video/787acde47cd55ea477f6c143fdf5c773/","embed_url":"https://rutube.ru/play/embed/787acde47cd55ea477f6c143fdf5c773","origin":"Сваты"},{"id":"70f1a21887e8e7c45aec78bfb86c188e","title":"Комедия от которой невозможно не смеяться - СВАТЫ 6","original_title":"","year":0,"duration":6066,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовая мастер","poster":"https://pic.rtbcdn.ru/video/2026-10-07/0f/fd/0ffd40912c0e9cf4aeaab1878ae1a1c4.jpg","page_url":"https://rutube.ru/video/70f1a21887e8e7c45aec78bfb86c188e/","embed_url":"https://rutube.ru/play/embed/70f1a21887e8e7c45aec78bfb86c188e","origin":"Сваты"},{"id":"02b7526317e153ef2fa9129f0fffa842","title":"Комедия покорила интернет! СВАТЫ. Кум-вор. Лучшие сериалы, фильмы HD","original_title":"","year":0,"duration":8634,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтный райский космический корабль-университет","poster":"https://pic.rtbcdn.ru/video/2026-10-07/f1/2a/f12ace97be346b67ad08f024704a5e98.jpg","page_url":"https://rutube.ru/video/02b7526317e153ef2fa9129f0fffa842/","embed_url":"https://rutube.ru/play/embed/02b7526317e153ef2fa9129f0fffa842","origin":"Сваты"},{"id":"58e2e9b16ee965569a912a8922c10a4c","title":"Кощей. Начало","original_title":"","year":0,"duration":5940,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤ ㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤㅤ ㅤㅤㅤㅤㅤㅤㅤㅤ","poster":"https://pic.rtbcdn.ru/video/a0/3b/a03b198a30f483b1129e0bc18d9cb81e.jpg","page_url":"https://rutube.ru/video/58e2e9b16ee965569a912a8922c10a4c/","embed_url":"https://rutube.ru/play/embed/58e2e9b16ee965569a912a8922c10a4c","origin":"Начало"},{"id":"6c89cb3b3bf99deaa8c05b66e057ceba","title":"кухня последняя битва","original_title":"","year":0,"duration":6418,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Жизненная сила эзотерики","poster":"https://pic.rtbcdn.ru/video/b9/c0/b9c06b8a3cb2fc2b1da1842901e5ef8a.jpg","page_url":"https://rutube.ru/video/6c89cb3b3bf99deaa8c05b66e057ceba/","embed_url":"https://rutube.ru/play/embed/6c89cb3b3bf99deaa8c05b66e057ceba","origin":"Кухня"},{"id":"2eb1e50e9c6445a8353487fd2d0bc569","title":"Кухня. Война за отель","original_title":"","year":0,"duration":7250,"type":"movie","season":0,"episode":0,"compilation":true,"official":false,"author":"Ремонт бытовой техники - качество на все случаи жизни","poster":"https://pic.rtbcdn.ru/video/2026-10-07/ae/6f/ae6f8496b139699832765e753ee1c393.jpg","page_url":"https://rutube.ru/video/2eb1e50e9c6445a8353487fd2d0bc569/","embed_url":"https://rutube.ru/play/embed/2eb1e50e9c6445a8353487fd2d0bc569","origin":"Кухня"},{"id":"c44411ec5b6ae3fc9410d0a174ce7e4e","title":"Кухня. Война за отель","original_title":"","year":0,"duration":5879,"type":"movie","season":0,"episode":0,"compilation":true,"official":false,"author":"Бытовая азарт","poster":"https://pic.rtbcdn.ru/video/2026-12-04/e0/13/e01373863c0739bef85ad8ed1abe6a4c.jpg","page_url":"https://rutube.ru/video/c44411ec5b6ae3fc9410d0a174ce7e4e/","embed_url":"https://rutube.ru/play/embed/c44411ec5b6ae3fc9410d0a174ce7e4e","origin":"Кухня"},{"id":"6828fe304770767d566b4ca0123db3e4","title":"Кухня. Война за отель","original_title":"","year":0,"duration":5785,"type":"movie","season":0,"episode":0,"compilation":true,"official":false,"author":"Электронная медсестра","poster":"https://pic.rtbcdn.ru/video/2026-10-08/a1/d1/a1d1c58f3a4e141de2397d58c9bf5a1f.jpg","page_url":"https://rutube.ru/video/6828fe304770767d566b4ca0123db3e4/","embed_url":"https://rutube.ru/play/embed/6828fe304770767d566b4ca0123db3e4","origin":"Кухня"},{"id":"cc6649b0fbd9554eb693f032c3ab5c92","title":"Легендарные Сваты! Семейная комедия, которую обожают миллионы","original_title":"","year":0,"duration":8796,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Уютное жилье","poster":"https://pic.rtbcdn.ru/video/2026-10-08/03/9f/039f17c99ccb5769ce4051d3351d63dd.jpg","page_url":"https://rutube.ru/video/cc6649b0fbd9554eb693f032c3ab5c92/","embed_url":"https://rutube.ru/play/embed/cc6649b0fbd9554eb693f032c3ab5c92","origin":"Сваты"},{"id":"20dd39d84ae60ae897cc11fabd83c6d4","title":"Лига выдающихся джентльменов","original_title":"The League of Extraordinary Gentlemen","year":2003,"duration":6607,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/ae/96/ae967a3688ae726d15f5ea01cc73c855.jpg","page_url":"https://rutube.ru/video/20dd39d84ae60ae897cc11fabd83c6d4/","embed_url":"https://rutube.ru/play/embed/20dd39d84ae60ae897cc11fabd83c6d4","origin":"Джентльмены удачи"},{"id":"68781d890618ea50933ec020fd5060bf","title":"Любовь и голуби","original_title":"","year":1984,"duration":6317,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/2024-11-25/30/c6/30c6653b1cf7f2ab43d774d84ee572e8.jpg","page_url":"https://rutube.ru/video/68781d890618ea50933ec020fd5060bf/","embed_url":"https://rutube.ru/play/embed/68781d890618ea50933ec020fd5060bf","origin":"Любовь и голуби"},{"id":"0fe97d15052836021e6e9fccdf583501","title":"Любовь и голуби","original_title":"","year":1984,"duration":6318,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Сэкономь время и деньги","poster":"https://pic.rtbcdn.ru/video/2026-10-06/85/f0/85f0f8e3c8bf2fdf6226a6d190c1bc7e.jpg","page_url":"https://rutube.ru/video/0fe97d15052836021e6e9fccdf583501/","embed_url":"https://rutube.ru/play/embed/0fe97d15052836021e6e9fccdf583501","origin":"Любовь и голуби"},{"id":"5b552a15dad2802ef4d3e092c0bd5046","title":"Любовь и голуби","original_title":"","year":1984,"duration":6284,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовая техника в мастерских","poster":"https://pic.rtbcdn.ru/video/2026-10-09/d7/5b/d75b44b6acbbb9f73d0b27256ac2b985.jpg","page_url":"https://rutube.ru/video/5b552a15dad2802ef4d3e092c0bd5046/","embed_url":"https://rutube.ru/play/embed/5b552a15dad2802ef4d3e092c0bd5046","origin":"Любовь и голуби"},{"id":"52367f2e471577bd3a788c600218082c","title":"Любовь и голуби","original_title":"","year":0,"duration":6051,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мосфильм Тифлокомментарии","poster":"https://pic.rtbcdn.ru/video/41/0f/410f94019e6565cb4d327defc974b3cd.jpg","page_url":"https://rutube.ru/video/52367f2e471577bd3a788c600218082c/","embed_url":"https://rutube.ru/play/embed/52367f2e471577bd3a788c600218082c","origin":"Любовь и голуби"},{"id":"e7f8031769f7f4b316ec65b11a758b7a","title":"Любовь и голуби","original_title":"","year":0,"duration":7142,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"#Cosmos","poster":"https://pic.rtbcdn.ru/video/2024-11-26/6c/93/6c935f30b3b320c38b7aaa3e4f9d6344.jpg","page_url":"https://rutube.ru/video/e7f8031769f7f4b316ec65b11a758b7a/","embed_url":"https://rutube.ru/play/embed/e7f8031769f7f4b316ec65b11a758b7a","origin":"Любовь и голуби"},{"id":"2a6080e9da64defa0c325a295cfc3637","title":"Любовь и голуби","original_title":"","year":0,"duration":5348,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Центральный Дом Культуры р.п.Качуг","poster":"https://pic.rtbcdn.ru/video/2026-04-22/27/34/27347f69b6110a26efc6aae22d1f894e.jpg","page_url":"https://rutube.ru/video/2a6080e9da64defa0c325a295cfc3637/","embed_url":"https://rutube.ru/play/embed/2a6080e9da64defa0c325a295cfc3637","origin":"Любовь и голуби"},{"id":"1eab57ff236f5cf5fcb2e32cfb11c115","title":"Любовь и голуби","original_title":"","year":0,"duration":6390,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Церковь \"Лоза\"","poster":"https://pic.rtbcdn.ru/video/36/36/36367006e953f4eb2eaa878d7b7afc56.jpg","page_url":"https://rutube.ru/video/1eab57ff236f5cf5fcb2e32cfb11c115/","embed_url":"https://rutube.ru/play/embed/1eab57ff236f5cf5fcb2e32cfb11c115","origin":"Любовь и голуби"},{"id":"58fe82c2fefe9e175b5b2075e90f9592","title":"Любовь и голуби. Владимир Гуркин. Радиоспектакль 1986год.","original_title":"","year":0,"duration":7172,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Радиотеатр Дома","poster":"https://pic.rtbcdn.ru/video/e7/36/e736f311d30c2fa933bfee6e82f830a2.jpg","page_url":"https://rutube.ru/video/58fe82c2fefe9e175b5b2075e90f9592/","embed_url":"https://rutube.ru/play/embed/58fe82c2fefe9e175b5b2075e90f9592","origin":"Любовь и голуби"},{"id":"8647d5dc1e3fda6368ac580538a30d5b","title":"ЛЮБОВЬ И ГОЛУБИ=2026","original_title":"","year":0,"duration":4616,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"МОЙ КАНАЛ","poster":"https://pic.rtbcdn.ru/video/2026-03-13/53/e9/53e9f85217e1c7b66ec3b165113754ba.jpg","page_url":"https://rutube.ru/video/8647d5dc1e3fda6368ac580538a30d5b/","embed_url":"https://rutube.ru/play/embed/8647d5dc1e3fda6368ac580538a30d5b","origin":"Любовь и голуби"},{"id":"d8379eca1404f28704ae2a08c5e43a74","title":"Люди Икс: Начало. Росомаха","original_title":"X-Men Origins: Wolverine","year":2009,"duration":6441,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/79/47/79471de8f4340f14a4d095eea0fb7b77.jpg","page_url":"https://rutube.ru/video/d8379eca1404f28704ae2a08c5e43a74/","embed_url":"https://rutube.ru/play/embed/d8379eca1404f28704ae2a08c5e43a74","origin":"Начало"},{"id":"845e5e13fc77aa8847d7f89899af1ca1","title":"Люди Икс: Начало. Росомаха","original_title":"","year":2009,"duration":6444,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-11-11/42/77/42770f9338df0b8b0fadc8a77cb43e4d.jpg","page_url":"https://rutube.ru/video/845e5e13fc77aa8847d7f89899af1ca1/","embed_url":"https://rutube.ru/play/embed/845e5e13fc77aa8847d7f89899af1ca1","origin":"Начало"},{"id":"63bd9ddb15147acea22ae2b68f6c680c","title":"Миссия: Красный","original_title":"Red One","year":2024,"duration":7475,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/2024-11-12/0d/af/0daf7adfe6bad5acd7f747aae0f45a55.jpg","page_url":"https://rutube.ru/video/63bd9ddb15147acea22ae2b68f6c680c/","embed_url":"https://rutube.ru/play/embed/63bd9ddb15147acea22ae2b68f6c680c","origin":"Операция Ы"},{"id":"8350999291556691af33ce7736ca989c","title":"МНОГО ИНТЕРЕСНОГО! РАЗНОЕ... Воронина Лайф❤️","original_title":"","year":0,"duration":5260,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Воронина Лайф","poster":"https://pic.rtbcdn.ru/video/2026-11-06/97/ec/97ec40c5c4e3d431e2fc0e8deb255424.jpg","page_url":"https://rutube.ru/video/8350999291556691af33ce7736ca989c/","embed_url":"https://rutube.ru/play/embed/8350999291556691af33ce7736ca989c","origin":"Воронины"},{"id":"84269be0c89fcaa525e9f4b5a878f5df","title":"Монстры на каникулах","original_title":"","year":2012,"duration":5491,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мультимейшин","poster":"https://pic.rtbcdn.ru/video/2025-07-14/90/74/9074c7b8106523cefb69fcf08f1603d2.jpg","page_url":"https://rutube.ru/video/84269be0c89fcaa525e9f4b5a878f5df/","embed_url":"https://rutube.ru/play/embed/84269be0c89fcaa525e9f4b5a878f5df","origin":"Отель Элеон"},{"id":"4eb84094d4af3073fc32631492f10c73","title":"Москва слезам не верит","original_title":"","year":1979,"duration":8898,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Uncharted Territory","poster":"https://pic.rtbcdn.ru/video/2025-05-07/7e/6a/7e6a30abfd835a95c35a49c12b170fb4.jpg","page_url":"https://rutube.ru/video/4eb84094d4af3073fc32631492f10c73/","embed_url":"https://rutube.ru/play/embed/4eb84094d4af3073fc32631492f10c73","origin":"Москва слезам не верит"},{"id":"993a315cc6dbb860b88d1b1171e85d3b","title":"Москва слезам не верит","original_title":"","year":1979,"duration":4895,"type":"movie","season":0,"episode":2,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/2026-01-19/3c/bc/3cbc2877e2fb4cc5e1ef8256e9a1c576.jpg","page_url":"https://rutube.ru/video/993a315cc6dbb860b88d1b1171e85d3b/","embed_url":"https://rutube.ru/play/embed/993a315cc6dbb860b88d1b1171e85d3b","origin":"Москва слезам не верит"},{"id":"d5cf927c22d30b4199a654079713a682","title":"Москва слезам не верит","original_title":"","year":0,"duration":8536,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мосфильм Тифлокомментарии","poster":"https://pic.rtbcdn.ru/video/96/15/96152749ade3182ff93054e1f18162a4.jpg","page_url":"https://rutube.ru/video/d5cf927c22d30b4199a654079713a682/","embed_url":"https://rutube.ru/play/embed/d5cf927c22d30b4199a654079713a682","origin":"Москва слезам не верит"},{"id":"f5582183f59349180df8e7f40e2d9700","title":"Москва слезам не верит","original_title":"","year":0,"duration":14583,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"КультПросвет","poster":"https://pic.rtbcdn.ru/video/2026-10-25/9c/db/9cdbd05d8b1453314d02e3bc789544d7.jpg","page_url":"https://rutube.ru/video/f5582183f59349180df8e7f40e2d9700/","embed_url":"https://rutube.ru/play/embed/f5582183f59349180df8e7f40e2d9700","origin":"Москва слезам не верит"},{"id":"8573bdb070834d0c5d517542a133222f","title":"Москва слезам не верит","original_title":"","year":1979,"duration":4887,"type":"movie","season":0,"episode":2,"compilation":false,"official":false,"author":"Ремонтный анализ","poster":"https://pic.rtbcdn.ru/video/2026-10-06/bb/e7/bbe7e587a6c3d75f5ff1c08fbd649351.jpg","page_url":"https://rutube.ru/video/8573bdb070834d0c5d517542a133222f/","embed_url":"https://rutube.ru/play/embed/8573bdb070834d0c5d517542a133222f","origin":"Москва слезам не верит"},{"id":"b42c04f9cb3a6eed94c14f4e248f5703","title":"МОСКВА СЛЕЗАМ НЕ ВЕРИТ ВСЕ СЕРИИ ПОДРЯД","original_title":"","year":0,"duration":3556,"type":"movie","season":0,"episode":2,"compilation":false,"official":false,"author":"channel49191279","poster":"https://pic.rtbcdn.ru/video/2024-11-25/39/66/3966e3d247dffd2be83814e1974be742.jpg","page_url":"https://rutube.ru/video/b42c04f9cb3a6eed94c14f4e248f5703/","embed_url":"https://rutube.ru/play/embed/b42c04f9cb3a6eed94c14f4e248f5703","origin":"Москва слезам не верит"},{"id":"58dd33fc12193c8ef3e8a4e3a22f65be","title":"Москва слезам не верит Год: Страна: СССР Жанр: мелодрама, комедия Режиссер: Владимир Меньшов","original_title":"","year":1979,"duration":8898,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Водяные авантюры","poster":"https://pic.rtbcdn.ru/video/2025-05-06/94/23/9423aa1616ce82a4e8806bc626c653bd.jpg","page_url":"https://rutube.ru/video/58dd33fc12193c8ef3e8a4e3a22f65be/","embed_url":"https://rutube.ru/play/embed/58dd33fc12193c8ef3e8a4e3a22f65be","origin":"Москва слезам не верит"},{"id":"9c2585100040e60a356406c57139792f","title":"МОСКВА СЛЕЗАМ НЕ ВЕРИТ СМОТРЕТЬ СЕРИАЛ В КАЧЕСТВЕ 1080","original_title":"","year":0,"duration":3556,"type":"movie","season":0,"episode":2,"compilation":false,"official":false,"author":"channel49225185","poster":"https://pic.rtbcdn.ru/video/2024-11-26/78/5c/785c770822289afedc0a4c639e14c76e.jpg","page_url":"https://rutube.ru/video/9c2585100040e60a356406c57139792f/","embed_url":"https://rutube.ru/play/embed/9c2585100040e60a356406c57139792f","origin":"Москва слезам не верит"},{"id":"57bc5afacae5955cde7c91ca87442db1","title":"Москва слезам не верит, , драма, реж Владимир Меньшов, г","original_title":"","year":1979,"duration":4011,"type":"movie","season":0,"episode":1,"compilation":false,"official":false,"author":"Уютная Сборка","poster":"https://pic.rtbcdn.ru/video/2026-09-21/58/6d/586de7afd6b2c91890be81baef71104f.jpg","page_url":"https://rutube.ru/video/57bc5afacae5955cde7c91ca87442db1/","embed_url":"https://rutube.ru/play/embed/57bc5afacae5955cde7c91ca87442db1","origin":"Москва слезам не верит"},{"id":"9b6b897c7efe6793519eccc777c53fb6","title":"Москва слезам не верит, , драма, реж Владимир Меньшов, г","original_title":"","year":1979,"duration":4887,"type":"movie","season":0,"episode":2,"compilation":false,"official":false,"author":"Ремонтная команда","poster":"https://pic.rtbcdn.ru/video/2026-10-07/ed/9d/ed9d1826131c4ed6b50451711367d117.jpg","page_url":"https://rutube.ru/video/9b6b897c7efe6793519eccc777c53fb6/","embed_url":"https://rutube.ru/play/embed/9b6b897c7efe6793519eccc777c53fb6","origin":"Москва слезам не верит"},{"id":"8c6be4a7b76b162723ef685f34e8326c","title":"Москва слезам не верит. Всё только начинается\" – премьера в кинотеатре","original_title":"","year":0,"duration":5039,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Непростая связь","poster":"https://pic.rtbcdn.ru/video/2025-09-03/90/0d/900d8473aa55aa171659d63a6816dc05.jpg","page_url":"https://rutube.ru/video/8c6be4a7b76b162723ef685f34e8326c/","embed_url":"https://rutube.ru/play/embed/8c6be4a7b76b162723ef685f34e8326c","origin":"Москва слезам не верит"},{"id":"a436364cc8a60829e5b7ab7c108e5529","title":"Мультфильм Удача","original_title":"Luck","year":2022,"duration":6326,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мультимейшин","poster":"https://pic.rtbcdn.ru/video/b2/ae/b2ae29999b56d616d9dee2a88dedbcd8.jpg","page_url":"https://rutube.ru/video/a436364cc8a60829e5b7ab7c108e5529/","embed_url":"https://rutube.ru/play/embed/a436364cc8a60829e5b7ab7c108e5529","origin":"Джентльмены удачи"},{"id":"1652cd924476f590ce6872387a23d868","title":"Назад в будущее","original_title":"Back to the Future","year":1985,"duration":6964,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/2025-07-08/4b/88/4b88b8cbd81adc973c9a4c36e71a85c3.jpg","page_url":"https://rutube.ru/video/1652cd924476f590ce6872387a23d868/","embed_url":"https://rutube.ru/play/embed/1652cd924476f590ce6872387a23d868","origin":"Начало"},{"id":"b50bdec402cc216d1f19fe3fff830dd6","title":"Начало","original_title":"Inception","year":2010,"duration":8888,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/36/3b/363b6350693a922b4895b2bcd43d3c06.jpg","page_url":"https://rutube.ru/video/b50bdec402cc216d1f19fe3fff830dd6/","embed_url":"https://rutube.ru/play/embed/b50bdec402cc216d1f19fe3fff830dd6","origin":"Начало"},{"id":"27c335dcbef386ff6adfd3fb392465c0","title":"Начало","original_title":"","year":2010,"duration":8888,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/8c/5a/8c5ab14dad5707a53427609405f28e18.jpg","page_url":"https://rutube.ru/video/27c335dcbef386ff6adfd3fb392465c0/","embed_url":"https://rutube.ru/play/embed/27c335dcbef386ff6adfd3fb392465c0","origin":"Начало"},{"id":"67ed74894dd6c24233391f97a0ddea09","title":"Начало","original_title":"","year":2010,"duration":8888,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"КИНОЧИЛЛ — фильмы и сериалы","poster":"https://pic.rtbcdn.ru/video/2026-01-04/e2/23/e22306b39272dc619472d3cf687404c7.jpg","page_url":"https://rutube.ru/video/67ed74894dd6c24233391f97a0ddea09/","embed_url":"https://rutube.ru/play/embed/67ed74894dd6c24233391f97a0ddea09","origin":"Начало"},{"id":"05493f15f7393c99dbdeee2745219e97","title":"Начало","original_title":"","year":0,"duration":5169,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Киностудия Ленфильм","poster":"https://pic.rtbcdn.ru/video/53/2d/532db42ef21543f9b3ec1f9426ec0128.jpg","page_url":"https://rutube.ru/video/05493f15f7393c99dbdeee2745219e97/","embed_url":"https://rutube.ru/play/embed/05493f15f7393c99dbdeee2745219e97","origin":"Начало"},{"id":"22069d5218190b46db29c5c9b71319ec","title":"Начало","original_title":"","year":2010,"duration":8888,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ясный Медведь","poster":"https://pic.rtbcdn.ru/video/8c/5a/8c5ab14dad5707a53427609405f28e18.jpg","page_url":"https://rutube.ru/video/22069d5218190b46db29c5c9b71319ec/","embed_url":"https://rutube.ru/play/embed/22069d5218190b46db29c5c9b71319ec","origin":"Начало"},{"id":"cf6d508deadb01d4a4ebd513a1c019dd","title":"Начало","original_title":"Inception","year":2010,"duration":8888,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ВИДЕОКАССЕТА","poster":"https://pic.rtbcdn.ru/video/2025-01-08/48/25/4825b1008b4266b9b16583327791cb69.jpg","page_url":"https://rutube.ru/video/cf6d508deadb01d4a4ebd513a1c019dd/","embed_url":"https://rutube.ru/play/embed/cf6d508deadb01d4a4ebd513a1c019dd","origin":"Начало"},{"id":"e58eb157799bca1872575ec5d3df8f66","title":"Начало","original_title":"","year":2010,"duration":8888,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ПРАЙМ-ТАЙМ","poster":"https://pic.rtbcdn.ru/video/9f/38/9f38e893dbbc2578495319004bdfee75.jpg","page_url":"https://rutube.ru/video/e58eb157799bca1872575ec5d3df8f66/","embed_url":"https://rutube.ru/play/embed/e58eb157799bca1872575ec5d3df8f66","origin":"Начало"},{"id":"d9eb86d827e81b4c915f366dfe1b446c","title":"Начало","original_title":"","year":2010,"duration":8888,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ТВОЙ КИНОТЕАТР | MOVIE TIME CINEMA","poster":"https://pic.rtbcdn.ru/video/2024-10-30/56/53/565343b715b5e2a7401fc8623a60f408.jpg","page_url":"https://rutube.ru/video/d9eb86d827e81b4c915f366dfe1b446c/","embed_url":"https://rutube.ru/play/embed/d9eb86d827e81b4c915f366dfe1b446c","origin":"Начало"},{"id":"49ceadeb6bedfd333cf34dc3285bb82b","title":"Начало времен","original_title":"Year One","year":2009,"duration":5813,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотреть онлайн","poster":"https://pic.rtbcdn.ru/video/2025-09-01/05/cb/05cb5a0ea4ca96c7332f903d90eb7aa2.jpg","page_url":"https://rutube.ru/video/49ceadeb6bedfd333cf34dc3285bb82b/","embed_url":"https://rutube.ru/play/embed/49ceadeb6bedfd333cf34dc3285bb82b","origin":"Начало"},{"id":"ebdf4f9151edd95a06265c5733c2b20f","title":"Начало времён","original_title":"","year":2009,"duration":5813,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-31/62/68/626819e493edb1c6321b6b478ec12b4c.jpg","page_url":"https://rutube.ru/video/ebdf4f9151edd95a06265c5733c2b20f/","embed_url":"https://rutube.ru/play/embed/ebdf4f9151edd95a06265c5733c2b20f","origin":"Начало"},{"id":"79d5c99cdbbda9367483d5c93b0250ce","title":"НАЧАЛО\" - Невыдуманная история. 1- .","original_title":"","year":0,"duration":11687,"type":"movie","season":0,"episode":5,"compilation":true,"official":false,"author":"Мастерство и Талант","poster":"https://pic.rtbcdn.ru/video/8a/5b/8a5bdec9a00418d6bef8c92bc068f8c0.jpg","page_url":"https://rutube.ru/video/79d5c99cdbbda9367483d5c93b0250ce/","embed_url":"https://rutube.ru/play/embed/79d5c99cdbbda9367483d5c93b0250ce","origin":"Начало"},{"id":"d3d389aee72290d0a1a714cb9c96d8c2","title":"НАЧАЛО\" - Невыдуманная история. 6- .","original_title":"","year":0,"duration":11872,"type":"movie","season":0,"episode":10,"compilation":true,"official":false,"author":"Тайна эзотерической души","poster":"https://pic.rtbcdn.ru/video/6d/36/6d36e77b1cedd7352d289c1e588e0e67.jpg","page_url":"https://rutube.ru/video/d3d389aee72290d0a1a714cb9c96d8c2/","embed_url":"https://rutube.ru/play/embed/d3d389aee72290d0a1a714cb9c96d8c2","origin":"Начало"},{"id":"8f229c21a41bdcf88650a01f3b93edb6","title":"Не могу сказать прощай","original_title":"","year":1982,"duration":5140,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киностудия Горького","poster":"https://pic.rtbcdn.ru/video/2025-01-16/bf/d0/bfd09b3c00e727708c1343f602f05a44.jpg","page_url":"https://rutube.ru/video/8f229c21a41bdcf88650a01f3b93edb6/","embed_url":"https://rutube.ru/play/embed/8f229c21a41bdcf88650a01f3b93edb6","origin":"Москва слезам не верит"},{"id":"6b3e5f4ac58c142d8ecaacbce0f10e56","title":"Не может быть","original_title":"","year":1975,"duration":5499,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/3b/97/3b97ff75acbfa0b14e98b9ed1306b962.jpg","page_url":"https://rutube.ru/video/6b3e5f4ac58c142d8ecaacbce0f10e56/","embed_url":"https://rutube.ru/play/embed/6b3e5f4ac58c142d8ecaacbce0f10e56","origin":"Москва слезам не верит"},{"id":"3469e3e8df1f7fe1a7422017607e7a3e","title":"Не смотрите наверх","original_title":"Don't Look Up","year":2021,"duration":8493,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/82/a5/82a523f17ad935cf7eb4f90990d97eaa.jpg","page_url":"https://rutube.ru/video/3469e3e8df1f7fe1a7422017607e7a3e/","embed_url":"https://rutube.ru/play/embed/3469e3e8df1f7fe1a7422017607e7a3e","origin":"Москва слезам не верит"},{"id":"5ee29127f8d7cc4770b8523c2af259bf","title":"НЕВЕРОЯТНАЯ КОМЕДИЯ ВЫСШЕГО КЛАССА! Бесподобный смешной фильм! 🎥 Сериал \"Сваты\" Лучшие Фильмы HD","original_title":"","year":0,"duration":8557,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные решения","poster":"https://pic.rtbcdn.ru/video/2026-10-08/48/24/4824aee74f73a161b1a26f9634d43283.jpg","page_url":"https://rutube.ru/video/5ee29127f8d7cc4770b8523c2af259bf/","embed_url":"https://rutube.ru/play/embed/5ee29127f8d7cc4770b8523c2af259bf","origin":"Сваты"},{"id":"45983c3b3524c43676013f5cbeebccc8","title":"Неожиданный \"Служебный роман","original_title":"","year":0,"duration":3018,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киновидеообъединение \"Крупный план\"","poster":"https://pic.rtbcdn.ru/video/2025-03-05/e5/52/e552eb1b3c19a86537cf32f58252dcd2.jpg","page_url":"https://rutube.ru/video/45983c3b3524c43676013f5cbeebccc8/","embed_url":"https://rutube.ru/play/embed/45983c3b3524c43676013f5cbeebccc8","origin":"Служебный роман"},{"id":"c626c1df7a57e6cb23d6ba99d7624d9e","title":"Неожиданный служебный роман\" - фильм о съемках и истории создания к/ф","original_title":"","year":0,"duration":3018,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Вячеслав Захарчук","poster":"https://pic.rtbcdn.ru/video/61/18/6118da83609951141bb22e90f152c2d0.jpg","page_url":"https://rutube.ru/video/c626c1df7a57e6cb23d6ba99d7624d9e/","embed_url":"https://rutube.ru/play/embed/c626c1df7a57e6cb23d6ba99d7624d9e","origin":"Служебный роман"},{"id":"fd962c47348c947b12339608b16e7e98","title":"НОВАЯ КАВКАЗСКАЯ ПЛЕННИЦА","original_title":"","year":2019,"duration":5435,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мир Прошивки","poster":"https://pic.rtbcdn.ru/video/2026-12-11/cf/0b/cf0b0c62a3aacad0ed7c44d7af10ec2c.jpg","page_url":"https://rutube.ru/video/fd962c47348c947b12339608b16e7e98/","embed_url":"https://rutube.ru/play/embed/fd962c47348c947b12339608b16e7e98","origin":"Кавказская пленница"},{"id":"2037e459745d59dad57a9d9bcd6d376d","title":"Новогодние Сваты","original_title":"","year":0,"duration":5771,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смелые решения","poster":"https://pic.rtbcdn.ru/video/51/7e/517eaf7cafdb633e3ef2976e81358d4c.jpg","page_url":"https://rutube.ru/video/2037e459745d59dad57a9d9bcd6d376d/","embed_url":"https://rutube.ru/play/embed/2037e459745d59dad57a9d9bcd6d376d","origin":"Сваты"},{"id":"b4da2af1fe2933d8359f8a845c6f1f04","title":"Он станет вашим любимым фильмом! Актёры в главной роли настоящие таланты! СВАТЫ - ГЕРОИ ПРИКЛЮЧЕНИЙ","original_title":"","year":0,"duration":17889,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Кулинарные находки от Людмилы","poster":"https://pic.rtbcdn.ru/video/0c/36/0c363eeef113ff197afeb53308f70e59.jpg","page_url":"https://rutube.ru/video/b4da2af1fe2933d8359f8a845c6f1f04/","embed_url":"https://rutube.ru/play/embed/b4da2af1fe2933d8359f8a845c6f1f04","origin":"Сваты"},{"id":"ea34f921b9024a8ca20dbcda32510f0f","title":"Операция","original_title":"","year":1996,"duration":6593,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные знания","poster":"https://pic.rtbcdn.ru/video/2026-10-07/18/c9/18c97ad485027c4be3cc9849b687f7e8.jpg","page_url":"https://rutube.ru/video/ea34f921b9024a8ca20dbcda32510f0f/","embed_url":"https://rutube.ru/play/embed/ea34f921b9024a8ca20dbcda32510f0f","origin":"Операция Ы"},{"id":"bab8a8f16fe0db7f1b8c89c1842e9e81","title":"Операция","original_title":"","year":2023,"duration":6755,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-09/17/d0/17d0f6fa907d1c958f1118f19c2c372b.jpg","page_url":"https://rutube.ru/video/bab8a8f16fe0db7f1b8c89c1842e9e81/","embed_url":"https://rutube.ru/play/embed/bab8a8f16fe0db7f1b8c89c1842e9e81","origin":"Операция Ы"},{"id":"88eb081e7ea9cd43c93c5915d3e7d736","title":"Операция","original_title":"Valkyrie","year":2008,"duration":7221,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/75/dc/75dc5af3df0f26272bec3e6a20a09796.jpg","page_url":"https://rutube.ru/video/88eb081e7ea9cd43c93c5915d3e7d736/","embed_url":"https://rutube.ru/play/embed/88eb081e7ea9cd43c93c5915d3e7d736","origin":"Операция Ы"},{"id":"ae79c0271f5bc65e61fa3167c5ee009f","title":"Операция \"Дезертир\".","original_title":"","year":0,"duration":3033,"type":"movie","season":0,"episode":1,"compilation":false,"official":true,"author":"НТВ","poster":"https://pic.rtbcdn.ru/video/2026-05-13/a9/38/a9389ead1119bd2a205150fdd30647e9.jpg","page_url":"https://rutube.ru/video/ae79c0271f5bc65e61fa3167c5ee009f/","embed_url":"https://rutube.ru/play/embed/ae79c0271f5bc65e61fa3167c5ee009f","origin":"Операция Ы"},{"id":"bc724f1dc20d50f689da89fb2156eded","title":"Операция \"Мёртвый снег\" 2","original_title":"","year":2014,"duration":6041,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-11-20/8f/f3/8ff34154f455b6cb76421d6ddea1c001.jpg","page_url":"https://rutube.ru/video/bc724f1dc20d50f689da89fb2156eded/","embed_url":"https://rutube.ru/play/embed/bc724f1dc20d50f689da89fb2156eded","origin":"Операция Ы"},{"id":"fcb693c38528938caa3b70101b7c58bf","title":"Операция \"Ы\" и другие приключения Шурика","original_title":"","year":1965,"duration":5743,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/ff/bd/ffbd828e5fe5e3c6a1349ed3110c2c8c.jpg","page_url":"https://rutube.ru/video/fcb693c38528938caa3b70101b7c58bf/","embed_url":"https://rutube.ru/play/embed/fcb693c38528938caa3b70101b7c58bf","origin":"Операция Ы"},{"id":"c18ed13dc35cbbb290683ec4b97b217d","title":"Операция \"Ы\" и другие приключения Шурика","original_title":"","year":0,"duration":5439,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мосфильм Тифлокомментарии","poster":"https://pic.rtbcdn.ru/video/fc/f5/fcf51ff6916328be2449ff90d4f60b6b.jpg","page_url":"https://rutube.ru/video/c18ed13dc35cbbb290683ec4b97b217d/","embed_url":"https://rutube.ru/play/embed/c18ed13dc35cbbb290683ec4b97b217d","origin":"Операция Ы"},{"id":"815886a6c23658142c6b19b9a57189e0","title":"Операция \"Ы\" и другие приключения Шурика","original_title":"","year":1965,"duration":5564,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные преображения","poster":"https://pic.rtbcdn.ru/video/2026-11-03/c2/0c/c20cc4a691a74704a0a41fbd7c56311d.jpg","page_url":"https://rutube.ru/video/815886a6c23658142c6b19b9a57189e0/","embed_url":"https://rutube.ru/play/embed/815886a6c23658142c6b19b9a57189e0","origin":"Операция Ы"},{"id":"38aa4892b9a5e24e639790f31475980b","title":"Операция Ы","original_title":"","year":0,"duration":5674,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мелочи для дома: мини-структуры","poster":"https://pic.rtbcdn.ru/video/2025-03-09/6b/21/6b21d62a10a91a3bbd4f3f5dcc7d727d.jpg","page_url":"https://rutube.ru/video/38aa4892b9a5e24e639790f31475980b/","embed_url":"https://rutube.ru/play/embed/38aa4892b9a5e24e639790f31475980b","origin":"Операция Ы"},{"id":"a5c3e7a232182f4c114bddbe777a7eea","title":"Освобождение. Фильм 1-й. Огненная дуга","original_title":"","year":1968,"duration":5508,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/2026-05-06/f8/48/f8483da9908d1c9362bebe9fdee8da7a.jpg","page_url":"https://rutube.ru/video/a5c3e7a232182f4c114bddbe777a7eea/","embed_url":"https://rutube.ru/play/embed/a5c3e7a232182f4c114bddbe777a7eea","origin":"Операция Ы"},{"id":"7979f128783c43c9407664027f4a7600","title":"ОЧЕНЬ СМЕШНАЯ КОМЕДИЯ в своё время взорвала интернет! \"Сваты 6\" Сериалы, Фильмы","original_title":"","year":0,"duration":8955,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовая профессионал","poster":"https://pic.rtbcdn.ru/video/2026-10-07/5a/77/5a77dfabbc462c9e3b34cd0f48b59b4b.jpg","page_url":"https://rutube.ru/video/7979f128783c43c9407664027f4a7600/","embed_url":"https://rutube.ru/play/embed/7979f128783c43c9407664027f4a7600","origin":"Сваты"},{"id":"017b99a09056f87390d4c8fc9136ca0a","title":"Племянница","original_title":"","year":1974,"duration":4810,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-11-10/e3/9a/e39a7d6be0d820fa883defa1d867ed4d.jpg","page_url":"https://rutube.ru/video/017b99a09056f87390d4c8fc9136ca0a/","embed_url":"https://rutube.ru/play/embed/017b99a09056f87390d4c8fc9136ca0a","origin":"Кавказская пленница"},{"id":"5685f8a8296d261c9fd937e9f9e5bca2","title":"ПРАЗДНИЧНАЯ ПРОГРАММА","original_title":"","year":0,"duration":4468,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ловозерский ЦРДК","poster":"https://pic.rtbcdn.ru/video/2025-03-15/84/ba/84ba1b80e428de2fc4290f564fc807a7.jpg","page_url":"https://rutube.ru/video/5685f8a8296d261c9fd937e9f9e5bca2/","embed_url":"https://rutube.ru/play/embed/5685f8a8296d261c9fd937e9f9e5bca2","origin":"Любовь и голуби"},{"id":"93b49927008657dcc63eb60b96b24d93","title":"продолжение сваты сезон 7 все серии","original_title":"","year":0,"duration":14036,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Stories of the Ancient Era","poster":"https://pic.rtbcdn.ru/video/2026-09-08/f6/46/f646ba43bf327ae16fcd9ebe1ee24982.jpg","page_url":"https://rutube.ru/video/93b49927008657dcc63eb60b96b24d93/","embed_url":"https://rutube.ru/play/embed/93b49927008657dcc63eb60b96b24d93","origin":"Сваты"},{"id":"91ae7724c02efe21442a97602a5f3a02","title":"Роман с камнем","original_title":"Romancing the Stone","year":1984,"duration":6346,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/0e/24/0e24e3ebb01ddc1c89d67ca6d5e31d94.jpg","page_url":"https://rutube.ru/video/91ae7724c02efe21442a97602a5f3a02/","embed_url":"https://rutube.ru/play/embed/91ae7724c02efe21442a97602a5f3a02","origin":"Служебный роман"},{"id":"dd65280ef351d0702216af1285878000","title":"Роман с камнем","original_title":"","year":1984,"duration":6348,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотреть онлайн","poster":"https://pic.rtbcdn.ru/video/2024-10-21/b6/09/b6094dfdbe898e409df54f25bb088e9d.jpg","page_url":"https://rutube.ru/video/dd65280ef351d0702216af1285878000/","embed_url":"https://rutube.ru/play/embed/dd65280ef351d0702216af1285878000","origin":"Служебный роман"},{"id":"729b5f6f1bf6bb20ce234eeac753d7cd","title":"Самая обаятельная и привлекательная","original_title":"","year":1985,"duration":5030,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/15/76/1576aa6d3ab9c63c6f9cdd88d5c939fe.jpg","page_url":"https://rutube.ru/video/729b5f6f1bf6bb20ce234eeac753d7cd/","embed_url":"https://rutube.ru/play/embed/729b5f6f1bf6bb20ce234eeac753d7cd","origin":"Служебный роман"},{"id":"b893ac1d6e58ec3c3ce1640d3cc5df7d","title":"Сваты 1 сезон","original_title":"","year":0,"duration":4167,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Эфирна","poster":"https://pic.rtbcdn.ru/video/2026-06-16/05/ef/05ef173b57fdd38fc9614335bedacf6a.jpg","page_url":"https://rutube.ru/video/b893ac1d6e58ec3c3ce1640d3cc5df7d/","embed_url":"https://rutube.ru/play/embed/b893ac1d6e58ec3c3ce1640d3cc5df7d","origin":"Сваты"},{"id":"617b9d9daa86c30b6478e92b9038262b","title":"Сваты 3","original_title":"","year":0,"duration":3007,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Домашний механик","poster":"https://pic.rtbcdn.ru/video/2026-10-08/14/73/147336dd6c846b43ac591224b3f4005a.jpg","page_url":"https://rutube.ru/video/617b9d9daa86c30b6478e92b9038262b/","embed_url":"https://rutube.ru/play/embed/617b9d9daa86c30b6478e92b9038262b","origin":"Сваты"},{"id":"68f593ae1b24e3cbad65cc985c63c8a8","title":"Сваты 4","original_title":"","year":0,"duration":3175,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мастер-техник по ремонту бытовой электроники","poster":"https://pic.rtbcdn.ru/video/2026-10-07/5e/8f/5e8f8405e66c218b43fa38a5ebc59a02.jpg","page_url":"https://rutube.ru/video/68f593ae1b24e3cbad65cc985c63c8a8/","embed_url":"https://rutube.ru/play/embed/68f593ae1b24e3cbad65cc985c63c8a8","origin":"Сваты"},{"id":"7b1295147f951cde9d685f136b312b47","title":"Сваты 4","original_title":"","year":0,"duration":3184,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовая энтузиастка","poster":"https://pic.rtbcdn.ru/video/2026-10-07/60/1e/601e5a5f693ae318dec0d6ad6a0ffea2.jpg","page_url":"https://rutube.ru/video/7b1295147f951cde9d685f136b312b47/","embed_url":"https://rutube.ru/play/embed/7b1295147f951cde9d685f136b312b47","origin":"Сваты"},{"id":"a72d56fb2e550a01459bec9c17056940","title":"Сваты 4","original_title":"","year":0,"duration":3018,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтный лабиринт","poster":"https://pic.rtbcdn.ru/video/2026-10-07/36/d2/36d28a77bde543678d14fe715dd2c532.jpg","page_url":"https://rutube.ru/video/a72d56fb2e550a01459bec9c17056940/","embed_url":"https://rutube.ru/play/embed/a72d56fb2e550a01459bec9c17056940","origin":"Сваты"},{"id":"72cb948bcbb878a5b304e371c224f413","title":"Сваты 5","original_title":"","year":0,"duration":3114,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные герои-умельницы","poster":"https://pic.rtbcdn.ru/video/2026-12-04/02/f3/02f330aeacca822bafcc56c552bce61c.jpg","page_url":"https://rutube.ru/video/72cb948bcbb878a5b304e371c224f413/","embed_url":"https://rutube.ru/play/embed/72cb948bcbb878a5b304e371c224f413","origin":"Сваты"},{"id":"ffeab714360348e707d2887a957ee52c","title":"Сваты 5","original_title":"","year":0,"duration":3151,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтный агент","poster":"https://pic.rtbcdn.ru/video/2026-10-07/26/6d/266da5b00f7fc15cfeaf3e2bcc421ad9.jpg","page_url":"https://rutube.ru/video/ffeab714360348e707d2887a957ee52c/","embed_url":"https://rutube.ru/play/embed/ffeab714360348e707d2887a957ee52c","origin":"Сваты"},{"id":"fe648be448120f01aab727d4ff19c3db","title":"Сваты 5","original_title":"","year":0,"duration":3010,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтный концерт","poster":"https://pic.rtbcdn.ru/video/2026-10-07/7a/39/7a39675cc19c977a0e32e893a9ff87da.jpg","page_url":"https://rutube.ru/video/fe648be448120f01aab727d4ff19c3db/","embed_url":"https://rutube.ru/play/embed/fe648be448120f01aab727d4ff19c3db","origin":"Сваты"},{"id":"00c091a6173bc20923a21eca49d0b72b","title":"Сваты 5","original_title":"","year":0,"duration":3124,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтный анализ","poster":"https://pic.rtbcdn.ru/video/2026-10-07/af/6b/af6b87bd9c55c8d5805fa105553055c8.jpg","page_url":"https://rutube.ru/video/00c091a6173bc20923a21eca49d0b72b/","embed_url":"https://rutube.ru/play/embed/00c091a6173bc20923a21eca49d0b72b","origin":"Сваты"},{"id":"888a730e590d35d8bb3906aa9c051ead","title":"Сваты 5","original_title":"","year":0,"duration":3129,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Технический фольклор","poster":"https://pic.rtbcdn.ru/video/2026-10-08/45/26/4526e34bb5450ab1294a5096e599dbc4.jpg","page_url":"https://rutube.ru/video/888a730e590d35d8bb3906aa9c051ead/","embed_url":"https://rutube.ru/play/embed/888a730e590d35d8bb3906aa9c051ead","origin":"Сваты"},{"id":"18080c1f4e5c94b741261e179d65a536","title":"Сваты 5","original_title":"","year":0,"duration":3138,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные костюмы","poster":"https://pic.rtbcdn.ru/video/2026-11-03/ce/04/ce047cb7f3be9481fa5b73982967469a.jpg","page_url":"https://rutube.ru/video/18080c1f4e5c94b741261e179d65a536/","embed_url":"https://rutube.ru/play/embed/18080c1f4e5c94b741261e179d65a536","origin":"Сваты"},{"id":"d58f5fad05f1c36764ca7c4207b6ee87","title":"Сваты 5","original_title":"","year":0,"duration":3130,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовая техника - ремонт с умом","poster":"https://pic.rtbcdn.ru/video/2026-10-07/c6/eb/c6ebf9a92fa23422547c44b02583e848.jpg","page_url":"https://rutube.ru/video/d58f5fad05f1c36764ca7c4207b6ee87/","embed_url":"https://rutube.ru/play/embed/d58f5fad05f1c36764ca7c4207b6ee87","origin":"Сваты"},{"id":"dda500125e68c795267c1e87e8605c30","title":"Сваты 6","original_title":"","year":0,"duration":3142,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Быстрый ремонт","poster":"https://pic.rtbcdn.ru/video/2026-10-07/b0/33/b0334c5379a8faadfbe56f2b25736e0b.jpg","page_url":"https://rutube.ru/video/dda500125e68c795267c1e87e8605c30/","embed_url":"https://rutube.ru/play/embed/dda500125e68c795267c1e87e8605c30","origin":"Сваты"},{"id":"19b1e4567561621a70e47ef596e6dcda","title":"Сваты 6","original_title":"","year":0,"duration":3530,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные чудеса","poster":"https://pic.rtbcdn.ru/video/2026-10-06/cc/56/cc56cc17f963766ce3e335de9ba0a76b.jpg","page_url":"https://rutube.ru/video/19b1e4567561621a70e47ef596e6dcda/","embed_url":"https://rutube.ru/play/embed/19b1e4567561621a70e47ef596e6dcda","origin":"Сваты"},{"id":"b7b5b24ee96826c9efdf11c021b51c83","title":"Сваты 6","original_title":"","year":0,"duration":3146,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Домашняя ремонтная работа","poster":"https://pic.rtbcdn.ru/video/2026-10-06/f0/05/f005e37779befade5f7d0567f422b953.jpg","page_url":"https://rutube.ru/video/b7b5b24ee96826c9efdf11c021b51c83/","embed_url":"https://rutube.ru/play/embed/b7b5b24ee96826c9efdf11c021b51c83","origin":"Сваты"},{"id":"94b7248194ca0bea62eebd2fd2a80cbf","title":"Сваты 6","original_title":"","year":0,"duration":3147,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Специалисты по ремонту","poster":"https://pic.rtbcdn.ru/video/2026-10-07/5f/fc/5ffc79f939118d5eaa078886c117fb75.jpg","page_url":"https://rutube.ru/video/94b7248194ca0bea62eebd2fd2a80cbf/","embed_url":"https://rutube.ru/play/embed/94b7248194ca0bea62eebd2fd2a80cbf","origin":"Сваты"},{"id":"16375595aa31563320c294ac044b6131","title":"Сваты Опять За Своё! Иван Будько И Митяй Устроили Такое, Что Валюха Не Простит","original_title":"","year":0,"duration":8609,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные самураи","poster":"https://pic.rtbcdn.ru/video/2026-10-10/43/1a/431a665b9cba48dff9c3f3446c0c71a8.jpg","page_url":"https://rutube.ru/video/16375595aa31563320c294ac044b6131/","embed_url":"https://rutube.ru/play/embed/16375595aa31563320c294ac044b6131","origin":"Сваты"},{"id":"476940a5a846ad0e0f6d709ff05aeb86","title":"Сваты\" — сериал, который смотрят снова и снова! Лучшая семейная комедия","original_title":"","year":0,"duration":8720,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Умная Симка","poster":"https://pic.rtbcdn.ru/video/2026-07-04/d3/22/d32264ae9040d0b55e1b58c74a7bf0b0.jpg","page_url":"https://rutube.ru/video/476940a5a846ad0e0f6d709ff05aeb86/","embed_url":"https://rutube.ru/play/embed/476940a5a846ad0e0f6d709ff05aeb86","origin":"Сваты"},{"id":"c33377218ac48becc6cb81188c41ac0a","title":"Сериал \"Сваты\" 2","original_title":"","year":0,"duration":3419,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные ария","poster":"https://pic.rtbcdn.ru/video/2026-10-06/36/82/36824071857710b0b22b5dc5f7effd4f.jpg","page_url":"https://rutube.ru/video/c33377218ac48becc6cb81188c41ac0a/","embed_url":"https://rutube.ru/play/embed/c33377218ac48becc6cb81188c41ac0a","origin":"Сваты"},{"id":"9874e8b958cf1e55da7ac945b41b801b","title":"Сериал \"Сваты\" 2","original_title":"","year":0,"duration":3436,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мастер бытовых умений","poster":"https://pic.rtbcdn.ru/video/2026-10-09/62/7d/627daf1a1be1853d47d571e4c83c1973.jpg","page_url":"https://rutube.ru/video/9874e8b958cf1e55da7ac945b41b801b/","embed_url":"https://rutube.ru/play/embed/9874e8b958cf1e55da7ac945b41b801b","origin":"Сваты"},{"id":"e6505d274e81583fb59a4190515397ab","title":"Сериал Сваты 4","original_title":"","year":0,"duration":3162,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Профессиональные ремонтники","poster":"https://pic.rtbcdn.ru/video/2026-10-06/b0/13/b013f04e35324081d0a8aac3674f7a3f.jpg","page_url":"https://rutube.ru/video/e6505d274e81583fb59a4190515397ab/","embed_url":"https://rutube.ru/play/embed/e6505d274e81583fb59a4190515397ab","origin":"Сваты"},{"id":"9b8a20607f7a35bde58aaf51fd9d8348","title":"Служебный роман","original_title":"","year":1977,"duration":5040,"type":"movie","season":0,"episode":1,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/96/95/96959752e2a8bb42ce5155db9bed5f1c.jpg","page_url":"https://rutube.ru/video/9b8a20607f7a35bde58aaf51fd9d8348/","embed_url":"https://rutube.ru/play/embed/9b8a20607f7a35bde58aaf51fd9d8348","origin":"Служебный роман"},{"id":"45fd0c7752add6e3cad61521a8869dac","title":"Служебный роман","original_title":"","year":1977,"duration":4020,"type":"movie","season":0,"episode":2,"compilation":false,"official":true,"author":"Киноконцерн \"Мосфильм\"","poster":"https://pic.rtbcdn.ru/video/76/d6/76d62cae5ce68e0fd7e1b038dd9f1fd7.jpg","page_url":"https://rutube.ru/video/45fd0c7752add6e3cad61521a8869dac/","embed_url":"https://rutube.ru/play/embed/45fd0c7752add6e3cad61521a8869dac","origin":"Служебный роман"},{"id":"87ae7337d8fe09f7d9fb3b55b796ba0c","title":"Служебный роман","original_title":"","year":0,"duration":9019,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мосфильм Тифлокомментарии","poster":"https://pic.rtbcdn.ru/video/e4/38/e43809031f4ea9b6c14555b029dfbf10.jpg","page_url":"https://rutube.ru/video/87ae7337d8fe09f7d9fb3b55b796ba0c/","embed_url":"https://rutube.ru/play/embed/87ae7337d8fe09f7d9fb3b55b796ba0c","origin":"Служебный роман"},{"id":"50541832b3031cfc4d2d96fc37758257","title":"Служебный роман - Наше время","original_title":"","year":0,"duration":5239,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мистические леса","poster":"https://pic.rtbcdn.ru/video/92/3e/923eb207f897ca66f2b749769d48f366.jpg","page_url":"https://rutube.ru/video/50541832b3031cfc4d2d96fc37758257/","embed_url":"https://rutube.ru/play/embed/50541832b3031cfc4d2d96fc37758257","origin":"Служебный роман"},{"id":"13277c238de059a1b10f7a070b04ba32","title":"Служебный роман год","original_title":"","year":1977,"duration":5230,"type":"movie","season":0,"episode":1,"compilation":false,"official":false,"author":"Домашний гениус","poster":"https://pic.rtbcdn.ru/video/2026-10-08/6f/85/6f85a0d5ae28a1ce2332e66ce5f5bd2d.jpg","page_url":"https://rutube.ru/video/13277c238de059a1b10f7a070b04ba32/","embed_url":"https://rutube.ru/play/embed/13277c238de059a1b10f7a070b04ba32","origin":"Служебный роман"},{"id":"d776bb08dc92b82dfed4539af972d343","title":"Служебный роман\" - лицемерный и мерзкий фильм?","original_title":"","year":0,"duration":6424,"type":"movie","season":0,"episode":0,"compilation":false,"official":true,"author":"Дмитрий Пучков","poster":"https://pic.rtbcdn.ru/video/00/a7/00a7822e43492cb178399d775500cc3d.jpg","page_url":"https://rutube.ru/video/d776bb08dc92b82dfed4539af972d343/","embed_url":"https://rutube.ru/play/embed/d776bb08dc92b82dfed4539af972d343","origin":"Служебный роман"},{"id":"dc1776a5fb2590dfdd697280667f4d79","title":"СМЕШНАЯ ДОМАШНЯЯ КОМЕДИЯ! \"Лето у Сватов\" КОМЕДИИ, НОВИНКИ КИНО","original_title":"","year":0,"duration":8690,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Пироги с грабом и болгарским перцем","poster":"https://pic.rtbcdn.ru/video/ff/60/ff607bdbd2345739fc263cfba205eb47.jpg","page_url":"https://rutube.ru/video/dc1776a5fb2590dfdd697280667f4d79/","embed_url":"https://rutube.ru/play/embed/dc1776a5fb2590dfdd697280667f4d79","origin":"Сваты"},{"id":"a9face27d5ce5afb57efd2dbfaa03a13","title":"Смешная комедия до слёз! \"Сваты 4\" Русские фильмы HD","original_title":"","year":0,"duration":8890,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовой специалист","poster":"https://pic.rtbcdn.ru/video/2026-10-07/c9/fa/c9faa9ac52046ce0f473f43e79c71cac.jpg","page_url":"https://rutube.ru/video/a9face27d5ce5afb57efd2dbfaa03a13/","embed_url":"https://rutube.ru/play/embed/a9face27d5ce5afb57efd2dbfaa03a13","origin":"Сваты"},{"id":"0eac1ea14590cf5ed75b4f493fdbb184","title":"СМЕШНАЯ НОВОГОДНЯЯ КОМЕДИЯ: Отличный фильм","original_title":"","year":0,"duration":6323,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Технический мастерша","poster":"https://pic.rtbcdn.ru/video/2026-10-07/3f/77/3f77452452a4dac709f776aedcabf2ca.jpg","page_url":"https://rutube.ru/video/0eac1ea14590cf5ed75b4f493fdbb184/","embed_url":"https://rutube.ru/play/embed/0eac1ea14590cf5ed75b4f493fdbb184","origin":"Сваты"},{"id":"eeef5e15618da12dfa093a6a9ed15d0d","title":"Темный рыцарь","original_title":"The Dark Knight","year":2008,"duration":9132,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/1a/99/1a9953fefa5c722099499648fb29bf70.jpg","page_url":"https://rutube.ru/video/eeef5e15618da12dfa093a6a9ed15d0d/","embed_url":"https://rutube.ru/play/embed/eeef5e15618da12dfa093a6a9ed15d0d","origin":"Начало"},{"id":"74fb252e6f3a0e6eaedb0909dc6eaf29","title":"Тёмный рыцарь","original_title":"","year":2008,"duration":9133,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/9b/fa/9bfab28a0bd98c7c6cccbff5d46f40de.jpg","page_url":"https://rutube.ru/video/74fb252e6f3a0e6eaedb0909dc6eaf29/","embed_url":"https://rutube.ru/play/embed/74fb252e6f3a0e6eaedb0909dc6eaf29","origin":"Начало"},{"id":"fcb89a6c65332f3d89dec5a55637d3e0","title":"ТОР 4 ОБЗОР - ЛЮБОВЬ И ГОЛУБИ","original_title":"","year":0,"duration":3126,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Nikilangelo","poster":"https://pic.rtbcdn.ru/video/db/66/db66ec8d511fce756bec3b3c6813c785.jpg","page_url":"https://rutube.ru/video/fcb89a6c65332f3d89dec5a55637d3e0/","embed_url":"https://rutube.ru/play/embed/fcb89a6c65332f3d89dec5a55637d3e0","origin":"Любовь и голуби"},{"id":"0b951bc725ff5b20a0ce41ef7a6b721a","title":"Трансформеры: Начало","original_title":"Transformers One","year":2024,"duration":6243,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/2024-10-29/aa/2f/aa2f7f934cc1706c18c1013be8fc3f6d.jpg","page_url":"https://rutube.ru/video/0b951bc725ff5b20a0ce41ef7a6b721a/","embed_url":"https://rutube.ru/play/embed/0b951bc725ff5b20a0ce41ef7a6b721a","origin":"Начало"},{"id":"f3af729f43d8ac41d1172747eb3adfbe","title":"Трансформеры: Начало","original_title":"","year":2024,"duration":6255,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мультимейшин","poster":"https://pic.rtbcdn.ru/video/2024-10-30/ac/e4/ace4aef112bd99f6a0f6ee70c27e94b9.jpg","page_url":"https://rutube.ru/video/f3af729f43d8ac41d1172747eb3adfbe/","embed_url":"https://rutube.ru/play/embed/f3af729f43d8ac41d1172747eb3adfbe","origin":"Начало"},{"id":"85cb75984434974a970835752e2852bb","title":"Трансформеры: Начало","original_title":"","year":2024,"duration":6255,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ТВОЙ КИНОТЕАТР | MOVIE TIME CINEMA","poster":"https://pic.rtbcdn.ru/video/2024-10-30/cb/8b/cb8b0b8b738f1213a8015722d534cfd5.jpg","page_url":"https://rutube.ru/video/85cb75984434974a970835752e2852bb/","embed_url":"https://rutube.ru/play/embed/85cb75984434974a970835752e2852bb","origin":"Начало"},{"id":"13027f33fae675ee131648f6e51b59a4","title":"Трансформеры: Начало","original_title":"","year":2024,"duration":6242,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"КИНОЧИЛЛ — фильмы и сериалы","poster":"https://pic.rtbcdn.ru/video/2025-10-11/bb/f8/bbf8f52f16a91b8f56e22c8db1be352d.jpg","page_url":"https://rutube.ru/video/13027f33fae675ee131648f6e51b59a4/","embed_url":"https://rutube.ru/play/embed/13027f33fae675ee131648f6e51b59a4","origin":"Начало"},{"id":"8a412fbd2420ec29700753ea2297168f","title":"Трансформеры: Начало","original_title":"","year":2024,"duration":6255,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Мультач — лучшие мультфильмы","poster":"https://pic.rtbcdn.ru/video/2026-10-10/6e/05/6e05e8774acfe8ab4eeaf6cd47e27adb.jpg","page_url":"https://rutube.ru/video/8a412fbd2420ec29700753ea2297168f/","embed_url":"https://rutube.ru/play/embed/8a412fbd2420ec29700753ea2297168f","origin":"Начало"},{"id":"be7480e2c7439e70c20136225d4ec3ba","title":"УГАРНАЯ КОМЕДИЯ СДЕЛАЕТ ВАШ ВЕЧЕР! Возращение Женьки. Лучшие фильмы. Комедии. Новинки","original_title":"","year":0,"duration":23224,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Расшифровка символов","poster":"https://pic.rtbcdn.ru/video/af/a5/afa5ac81d870c1706d033d2f0c29e7fc.jpg","page_url":"https://rutube.ru/video/be7480e2c7439e70c20136225d4ec3ba/","embed_url":"https://rutube.ru/play/embed/be7480e2c7439e70c20136225d4ec3ba","origin":"Сваты"},{"id":"bb31709c21e8f99c1b4718eb28e56145","title":"Фильм Кухня в Париже - комедия","original_title":"","year":2014,"duration":6146,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовая техника в кругу друзей -","poster":"https://pic.rtbcdn.ru/video/2026-10-07/f4/48/f448cb077fb5b94b89b66b176629a921.jpg","page_url":"https://rutube.ru/video/bb31709c21e8f99c1b4718eb28e56145/","embed_url":"https://rutube.ru/play/embed/bb31709c21e8f99c1b4718eb28e56145","origin":"Кухня"},{"id":"476d54d0641be5dadd90167b338cfa5b","title":"Фильм Кухня. Последняя битва","original_title":"","year":0,"duration":6609,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные самураи","poster":"https://pic.rtbcdn.ru/video/2026-10-07/03/8d/038d2283c69a627bd2ffd5c7b78e0f14.jpg","page_url":"https://rutube.ru/video/476d54d0641be5dadd90167b338cfa5b/","embed_url":"https://rutube.ru/play/embed/476d54d0641be5dadd90167b338cfa5b","origin":"Кухня"},{"id":"f1138999e44cec17efba03382ed9939f","title":"Фильм Отель \"Белград\" - комедия, мелодрама","original_title":"","year":0,"duration":6318,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Особые ремонты","poster":"https://pic.rtbcdn.ru/video/2026-10-07/88/e3/88e32b9e2ef211ea8f7d772b86315adf.jpg","page_url":"https://rutube.ru/video/f1138999e44cec17efba03382ed9939f/","embed_url":"https://rutube.ru/play/embed/f1138999e44cec17efba03382ed9939f","origin":"Отель Элеон"},{"id":"770ff68623c764ff610922431e083bf1","title":"Шикарная комедия входит во все мировые топы! Сваты. Лучшие фильмы","original_title":"","year":0,"duration":8736,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Ремонтные легенды","poster":"https://pic.rtbcdn.ru/video/2026-10-09/1e/6f/1e6ff2a3901624706fe35a88f73a000e.jpg","page_url":"https://rutube.ru/video/770ff68623c764ff610922431e083bf1/","embed_url":"https://rutube.ru/play/embed/770ff68623c764ff610922431e083bf1","origin":"Сваты"},{"id":"abc25c2c4c93fd6d93b1b118efaaba43","title":"Шикарная комедия смотри скорее! не пропусти! - СВАТЫ","original_title":"","year":0,"duration":5921,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Бытовая техника - ремонт с любительским рвением","poster":"https://pic.rtbcdn.ru/video/2026-10-08/04/59/0459baabafd0f596d04dd0e211943f3c.jpg","page_url":"https://rutube.ru/video/abc25c2c4c93fd6d93b1b118efaaba43/","embed_url":"https://rutube.ru/play/embed/abc25c2c4c93fd6d93b1b118efaaba43","origin":"Сваты"},{"id":"b69bf7786e8a32dd428119d656188536","title":"Экскурсия по квартире героев сериала \"Воронины года","original_title":"","year":2016,"duration":3196,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Доступные цены","poster":"https://pic.rtbcdn.ru/video/2026-11-12/60/ed/60ed947442e521b2efa513c1f79cc81f.jpg","page_url":"https://rutube.ru/video/b69bf7786e8a32dd428119d656188536/","embed_url":"https://rutube.ru/play/embed/b69bf7786e8a32dd428119d656188536","origin":"Воронины"},{"id":"fc94306c60d690a9ddd138a56ecc60b6","title":"Эль Камино: Во все тяжкие. Фильм","original_title":"","year":2019,"duration":7362,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/a8/dc/a8dc0a6bb78b38efc9be4786ac7dba20.jpg","page_url":"https://rutube.ru/video/fc94306c60d690a9ddd138a56ecc60b6/","embed_url":"https://rutube.ru/play/embed/fc94306c60d690a9ddd138a56ecc60b6","origin":"Во все тяжкие"},{"id":"b50b849cf6d0aa1090d992055d324fae","title":"Я – начало","original_title":"I Origins","year":2014,"duration":6475,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/a1/3d/a13d6f6c178cf9ea7e6e39d3f8d8a934.jpg","page_url":"https://rutube.ru/video/b50b849cf6d0aa1090d992055d324fae/","embed_url":"https://rutube.ru/play/embed/b50b849cf6d0aa1090d992055d324fae","origin":"Начало"},{"id":"3b65d47b25134257c7b49885664e0800","title":"Я — начало","original_title":"","year":2014,"duration":6487,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-11-11/04/41/04418265d375b92698b5755fcb42204c.jpg","page_url":"https://rutube.ru/video/3b65d47b25134257c7b49885664e0800/","embed_url":"https://rutube.ru/play/embed/3b65d47b25134257c7b49885664e0800","origin":"Начало"},{"id":"0bb5e4cbcae4807c78ff4f6e9dcd4410","title":"King’s Man: Начало","original_title":"The King's Man","year":2021,"duration":7838,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Смотри кино!","poster":"https://pic.rtbcdn.ru/video/2d/24/2d24bcbc1bb982de0f5cfe78fe4eec17.jpg","page_url":"https://rutube.ru/video/0bb5e4cbcae4807c78ff4f6e9dcd4410/","embed_url":"https://rutube.ru/play/embed/0bb5e4cbcae4807c78ff4f6e9dcd4410","origin":"Начало"},{"id":"19c5d45a01a57fdf2c19875f664a73d6","title":"Kingsman: Начало","original_title":"","year":2021,"duration":7847,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"ТВОЙ КИНОТЕАТР | MOVIE TIME CINEMA","poster":"https://pic.rtbcdn.ru/video/2026-04-17/21/0e/210e575fb28308d09ca37ec3af08c56e.jpg","page_url":"https://rutube.ru/video/19c5d45a01a57fdf2c19875f664a73d6/","embed_url":"https://rutube.ru/play/embed/19c5d45a01a57fdf2c19875f664a73d6","origin":"Начало"},{"id":"01806cb6c28bb9cacd0a0de56d64aa6d","title":"Kingsman: Начало","original_title":"","year":2021,"duration":7808,"type":"movie","season":0,"episode":0,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-11-18/12/53/125331fd6c935cc5294b4f1e3e54dfba.jpg","page_url":"https://rutube.ru/video/01806cb6c28bb9cacd0a0de56d64aa6d/","embed_url":"https://rutube.ru/play/embed/01806cb6c28bb9cacd0a0de56d64aa6d","origin":"Начало"},{"id":"c122b6d3f69a3e34ea22d0427dc40174","title":"Во все тяжкие","original_title":"","year":2008,"duration":3487,"type":"serial","season":1,"episode":1,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/db/7a/db7ace7e6e53fe444609fef9ebced3f2.jpg","page_url":"https://rutube.ru/video/c122b6d3f69a3e34ea22d0427dc40174/","embed_url":"https://rutube.ru/play/embed/c122b6d3f69a3e34ea22d0427dc40174","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"8826689d8ac37b03eefaa5cedcf7904a","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":3487,"type":"serial","season":1,"episode":1,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/73/9a/739a9a8ae5fdcf34600e251959d96b8e.jpg","page_url":"https://rutube.ru/video/8826689d8ac37b03eefaa5cedcf7904a/","embed_url":"https://rutube.ru/play/embed/8826689d8ac37b03eefaa5cedcf7904a","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"451d239b2c513d511c13ddb7a05b518b","title":"Во все тяжкие","original_title":"","year":2008,"duration":3487,"type":"serial","season":1,"episode":1,"compilation":false,"official":false,"author":"КИНОЧИЛЛ — фильмы и сериалы","poster":"https://pic.rtbcdn.ru/video/2025-02-15/8d/7c/8d7c01ee7ad666eed78ea22059273e3a.jpg","page_url":"https://rutube.ru/video/451d239b2c513d511c13ddb7a05b518b/","embed_url":"https://rutube.ru/play/embed/451d239b2c513d511c13ddb7a05b518b","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"5e6d33a1256efd8d5c2469352b09f367","title":"Во все тяжкие","original_title":"","year":2008,"duration":2893,"type":"serial","season":1,"episode":2,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/b9/fe/b9fef0d4e11cfbdb9542e4c094cf00c6.jpg","page_url":"https://rutube.ru/video/5e6d33a1256efd8d5c2469352b09f367/","embed_url":"https://rutube.ru/play/embed/5e6d33a1256efd8d5c2469352b09f367","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"b491249847c4ee2002d70954bd0c2289","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2893,"type":"serial","season":1,"episode":2,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/65/b7/65b7edbc21a08a98e0bbcb979258b268.jpg","page_url":"https://rutube.ru/video/b491249847c4ee2002d70954bd0c2289/","embed_url":"https://rutube.ru/play/embed/b491249847c4ee2002d70954bd0c2289","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"791ebc0708bfd76a373b2c118dad2c60","title":"Во все тяжкие","original_title":"","year":2008,"duration":2892,"type":"serial","season":1,"episode":3,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/e9/8e/e98e26d2d1caeece066aee34a0c6d2ae.jpg","page_url":"https://rutube.ru/video/791ebc0708bfd76a373b2c118dad2c60/","embed_url":"https://rutube.ru/play/embed/791ebc0708bfd76a373b2c118dad2c60","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"34c6162505598fabe6b9b3ccac6aa32d","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2892,"type":"serial","season":1,"episode":3,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/cf/a7/cfa759523d449de409a820b1ea8c003e.jpg","page_url":"https://rutube.ru/video/34c6162505598fabe6b9b3ccac6aa32d/","embed_url":"https://rutube.ru/play/embed/34c6162505598fabe6b9b3ccac6aa32d","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"ebc187b6360f1029b95d9bc2423dbaf7","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2896,"type":"serial","season":1,"episode":4,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/71/1a/711ab3e2367da09ec63a82a1de2c2642.jpg","page_url":"https://rutube.ru/video/ebc187b6360f1029b95d9bc2423dbaf7/","embed_url":"https://rutube.ru/play/embed/ebc187b6360f1029b95d9bc2423dbaf7","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"8a9d88f53b8cc59915ec40277f9d0e35","title":"Во все тяжкие","original_title":"","year":2008,"duration":2896,"type":"serial","season":1,"episode":4,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/5a/4d/5a4d24216e91644852b90bff288c156f.jpg","page_url":"https://rutube.ru/video/8a9d88f53b8cc59915ec40277f9d0e35/","embed_url":"https://rutube.ru/play/embed/8a9d88f53b8cc59915ec40277f9d0e35","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"64306c960ce28021264b4bcd3ded0ba9","title":"Во все тяжкие","original_title":"","year":2008,"duration":2892,"type":"serial","season":1,"episode":5,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/f1/56/f156e1bffcf4f5374cda6947d0f9307d.jpg","page_url":"https://rutube.ru/video/64306c960ce28021264b4bcd3ded0ba9/","embed_url":"https://rutube.ru/play/embed/64306c960ce28021264b4bcd3ded0ba9","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"0d9b541270813da1aaf5b82a7146b7b9","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2892,"type":"serial","season":1,"episode":5,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/a1/7c/a17c7f3b30b2bfa1e4a06e6473e1c071.jpg","page_url":"https://rutube.ru/video/0d9b541270813da1aaf5b82a7146b7b9/","embed_url":"https://rutube.ru/play/embed/0d9b541270813da1aaf5b82a7146b7b9","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"fa91524ab9ba807c6b2b3b1eb50061ed","title":"Во все тяжкие","original_title":"","year":2008,"duration":2885,"type":"serial","season":1,"episode":6,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/ce/77/ce772a90129d47cd0f2616640a91e586.jpg","page_url":"https://rutube.ru/video/fa91524ab9ba807c6b2b3b1eb50061ed/","embed_url":"https://rutube.ru/play/embed/fa91524ab9ba807c6b2b3b1eb50061ed","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"2c1c84a53788c7fbd2af14c8b27322ec","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2863,"type":"serial","season":1,"episode":7,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/81/05/8105b32c8fee9515b85e9a14ea05cced.jpg","page_url":"https://rutube.ru/video/2c1c84a53788c7fbd2af14c8b27322ec/","embed_url":"https://rutube.ru/play/embed/2c1c84a53788c7fbd2af14c8b27322ec","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"328bfd35a3651a097d2432b40b8752e6","title":"Во все тяжкие","original_title":"","year":2009,"duration":2836,"type":"serial","season":2,"episode":1,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/2f/ec/2fec8ca3115fe4cdae632baf99f1a5fb.jpg","page_url":"https://rutube.ru/video/328bfd35a3651a097d2432b40b8752e6/","embed_url":"https://rutube.ru/play/embed/328bfd35a3651a097d2432b40b8752e6","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"452eea5cf4a8dcfc064321eee73e019b","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2836,"type":"serial","season":2,"episode":1,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/ca/3c/ca3ccebd368d9b362ab8bb3a7fcfbe25.jpg","page_url":"https://rutube.ru/video/452eea5cf4a8dcfc064321eee73e019b/","embed_url":"https://rutube.ru/play/embed/452eea5cf4a8dcfc064321eee73e019b","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"83b3e4359aa4dc7790c0527c6d10b428","title":"Во все тяжкие","original_title":"","year":2009,"duration":2878,"type":"serial","season":2,"episode":2,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/cd/e2/cde2f0c01ccb58d5293661bd430a544f.jpg","page_url":"https://rutube.ru/video/83b3e4359aa4dc7790c0527c6d10b428/","embed_url":"https://rutube.ru/play/embed/83b3e4359aa4dc7790c0527c6d10b428","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"1fc7d31de9d89302918e1d7a0286cbd0","title":"Во все тяжкие","original_title":"","year":2009,"duration":2845,"type":"serial","season":2,"episode":4,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/19/0b/190bf5e5f467b6ad15457aadf91d89e7.jpg","page_url":"https://rutube.ru/video/1fc7d31de9d89302918e1d7a0286cbd0/","embed_url":"https://rutube.ru/play/embed/1fc7d31de9d89302918e1d7a0286cbd0","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"9e2053235f88bc82dc0555d7a009c37b","title":"Во все тяжкие","original_title":"","year":2009,"duration":2836,"type":"serial","season":2,"episode":5,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/56/04/5604c06cc92a504afda5b554c3e24132.jpg","page_url":"https://rutube.ru/video/9e2053235f88bc82dc0555d7a009c37b/","embed_url":"https://rutube.ru/play/embed/9e2053235f88bc82dc0555d7a009c37b","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"df102e1d459d04b61b04ff412c20cc1e","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2835,"type":"serial","season":2,"episode":5,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/db/52/db52666bf2c9c16ca9641cbf1547757f.jpg","page_url":"https://rutube.ru/video/df102e1d459d04b61b04ff412c20cc1e/","embed_url":"https://rutube.ru/play/embed/df102e1d459d04b61b04ff412c20cc1e","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"dd7b9f9e4890312541c60c44ac15589c","title":"Во все тяжкие","original_title":"","year":2009,"duration":2843,"type":"serial","season":2,"episode":6,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/35/59/35598e4d13dbefd77bb080e69c2a187b.jpg","page_url":"https://rutube.ru/video/dd7b9f9e4890312541c60c44ac15589c/","embed_url":"https://rutube.ru/play/embed/dd7b9f9e4890312541c60c44ac15589c","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"14b3da024551e9eaea5b617c23a1961e","title":"Во все тяжкие","original_title":"","year":2009,"duration":2842,"type":"serial","season":2,"episode":7,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/f8/19/f819d476e3dc36a7eed71356137239cf.jpg","page_url":"https://rutube.ru/video/14b3da024551e9eaea5b617c23a1961e/","embed_url":"https://rutube.ru/play/embed/14b3da024551e9eaea5b617c23a1961e","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"2eb0122c17c784975128d5de361ba2ba","title":"Во все тяжкие","original_title":"","year":2009,"duration":2842,"type":"serial","season":2,"episode":8,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/06/dc/06dcd77c65145abdae7e82ff9e531fa5.jpg","page_url":"https://rutube.ru/video/2eb0122c17c784975128d5de361ba2ba/","embed_url":"https://rutube.ru/play/embed/2eb0122c17c784975128d5de361ba2ba","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"31d30f21f9d0d530056f5810b6ddb230","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2842,"type":"serial","season":2,"episode":8,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/2c/87/2c8760e7bc205a909c42dda3fa90525b.jpg","page_url":"https://rutube.ru/video/31d30f21f9d0d530056f5810b6ddb230/","embed_url":"https://rutube.ru/play/embed/31d30f21f9d0d530056f5810b6ddb230","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"a887de593a184e93b50b60e0ac7eab55","title":"Во все тяжкие","original_title":"","year":2009,"duration":2842,"type":"serial","season":2,"episode":11,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/85/d5/85d5a75577971f3814b6c4d4ea1a033f.jpg","page_url":"https://rutube.ru/video/a887de593a184e93b50b60e0ac7eab55/","embed_url":"https://rutube.ru/play/embed/a887de593a184e93b50b60e0ac7eab55","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"0df442f3dfaa5b09879aee87be81b570","title":"Во все тяжкие","original_title":"","year":2010,"duration":2833,"type":"serial","season":3,"episode":1,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/5b/dc/5bdca6282d94352e57a819e96434b6e8.jpg","page_url":"https://rutube.ru/video/0df442f3dfaa5b09879aee87be81b570/","embed_url":"https://rutube.ru/play/embed/0df442f3dfaa5b09879aee87be81b570","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"5938bd2634f6b3880c742399804c7c25","title":"Во все тяжкие","original_title":"","year":2010,"duration":2833,"type":"serial","season":3,"episode":2,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/ee/7d/ee7d96dfe2162cbfda5004fb8511db36.jpg","page_url":"https://rutube.ru/video/5938bd2634f6b3880c742399804c7c25/","embed_url":"https://rutube.ru/play/embed/5938bd2634f6b3880c742399804c7c25","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"5e380f68ece5853aa1486578a886275b","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2834,"type":"serial","season":3,"episode":3,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/51/1a/511a76ac455c9360c0b7b53bccb8b1b7.jpg","page_url":"https://rutube.ru/video/5e380f68ece5853aa1486578a886275b/","embed_url":"https://rutube.ru/play/embed/5e380f68ece5853aa1486578a886275b","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"d75b6afe030822f3f4b5f82d40a9bfb2","title":"Во все тяжкие","original_title":"","year":2010,"duration":2834,"type":"serial","season":3,"episode":5,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/41/6e/416e839e308914956240e2e5b16e569d.jpg","page_url":"https://rutube.ru/video/d75b6afe030822f3f4b5f82d40a9bfb2/","embed_url":"https://rutube.ru/play/embed/d75b6afe030822f3f4b5f82d40a9bfb2","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"7d5ccfa2a457cea6873dad3f0b452231","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2834,"type":"serial","season":3,"episode":6,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/b4/f3/b4f39109c92ffa18c6b466361802a806.jpg","page_url":"https://rutube.ru/video/7d5ccfa2a457cea6873dad3f0b452231/","embed_url":"https://rutube.ru/play/embed/7d5ccfa2a457cea6873dad3f0b452231","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"7eb4bced80f260870e1bcc73f3bde9e4","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2834,"type":"serial","season":3,"episode":7,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/1f/bf/1fbfd01ca2e7475bdc3a32af6464141a.jpg","page_url":"https://rutube.ru/video/7eb4bced80f260870e1bcc73f3bde9e4/","embed_url":"https://rutube.ru/play/embed/7eb4bced80f260870e1bcc73f3bde9e4","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"6929dc696a787a22e97da7861ef98aec","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2834,"type":"serial","season":3,"episode":10,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/43/63/4363bbaa2b8457ba883a0c927f76669b.jpg","page_url":"https://rutube.ru/video/6929dc696a787a22e97da7861ef98aec/","embed_url":"https://rutube.ru/play/embed/6929dc696a787a22e97da7861ef98aec","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"b17237916b7de765191a90692c4db795","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2832,"type":"serial","season":4,"episode":1,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/d4/05/d40559020590738cd1ccb42eb94e9ce2.jpg","page_url":"https://rutube.ru/video/b17237916b7de765191a90692c4db795/","embed_url":"https://rutube.ru/play/embed/b17237916b7de765191a90692c4db795","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"6520ec9a1a0b8293553841b67259ff78","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2759,"type":"serial","season":4,"episode":2,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/d3/ed/d3ed95354d077c6e9890304a6b1fd1ec.jpg","page_url":"https://rutube.ru/video/6520ec9a1a0b8293553841b67259ff78/","embed_url":"https://rutube.ru/play/embed/6520ec9a1a0b8293553841b67259ff78","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"96ad9463a433f3e30e337ab5e07b94b6","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2774,"type":"serial","season":4,"episode":3,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/b3/b2/b3b2f8950ec19ec8e4a283e93bfd07bf.jpg","page_url":"https://rutube.ru/video/96ad9463a433f3e30e337ab5e07b94b6/","embed_url":"https://rutube.ru/play/embed/96ad9463a433f3e30e337ab5e07b94b6","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"0aa05dc64f7b565a46726363617741a1","title":"Во все тяжкие","original_title":"","year":2012,"duration":2609,"type":"serial","season":5,"episode":1,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/f9/9d/f99d980d73d58acefdfd9725b3640b9e.jpg","page_url":"https://rutube.ru/video/0aa05dc64f7b565a46726363617741a1/","embed_url":"https://rutube.ru/play/embed/0aa05dc64f7b565a46726363617741a1","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"144760fedb895fd10bb26b8f200b2480","title":"Во все тяжкие","original_title":"Breaking Bad","year":0,"duration":2609,"type":"serial","season":5,"episode":1,"compilation":false,"official":false,"author":"Сериал Во все тяжкие / Breaking Bad","poster":"https://pic.rtbcdn.ru/video/7d/31/7d31039cc3ea36168ce41993c3148a79.jpg","page_url":"https://rutube.ru/video/144760fedb895fd10bb26b8f200b2480/","embed_url":"https://rutube.ru/play/embed/144760fedb895fd10bb26b8f200b2480","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"db99e765d05a24e8eb443abcb5eb4d29","title":"Во все тяжкие","original_title":"","year":2012,"duration":2868,"type":"serial","season":5,"episode":3,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/29/6d/296d288edcc9c1cc33b9a679db35d860.jpg","page_url":"https://rutube.ru/video/db99e765d05a24e8eb443abcb5eb4d29/","embed_url":"https://rutube.ru/play/embed/db99e765d05a24e8eb443abcb5eb4d29","origin":"Во все тяжкие","series_title":"Во все тяжкие"},{"id":"e7acddd775300734ce56cb36a91fa610","title":"Во все тяжкие \"Бизнес","original_title":"","year":2008,"duration":2863,"type":"serial","season":1,"episode":7,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/38/f5/38f5e456871f8ec7fe5447a5eabe78f2.jpg","page_url":"https://rutube.ru/video/e7acddd775300734ce56cb36a91fa610/","embed_url":"https://rutube.ru/play/embed/e7acddd775300734ce56cb36a91fa610","origin":"Во все тяжкие","series_title":"Во все тяжкие \"Бизнес"},{"id":"508645430eab89f768f2da1febfeb569","title":"Во все тяжкие \"Я.П.Т.","original_title":"","year":0,"duration":2834,"type":"serial","season":3,"episode":3,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-17/84/ff/84ff7628bed36675242f468c1b02c3ee.jpg","page_url":"https://rutube.ru/video/508645430eab89f768f2da1febfeb569/","embed_url":"https://rutube.ru/play/embed/508645430eab89f768f2da1febfeb569","origin":"Во все тяжкие","series_title":"Во все тяжкие \"Я.П.Т."},{"id":"ebb35cb1fc6002c954ae04d1a4f07917","title":"Гранд","original_title":"","year":0,"duration":1706,"type":"serial","season":1,"episode":1,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-11-10/ff/fc/fffc034a37a615998d9e8be5f6491944.jpg","page_url":"https://rutube.ru/video/ebb35cb1fc6002c954ae04d1a4f07917/","embed_url":"https://rutube.ru/play/embed/ebb35cb1fc6002c954ae04d1a4f07917","origin":"Отель Элеон","series_title":"Гранд"},{"id":"117b02b35df581b9e0d6884355b64336","title":"Джентльмены","original_title":"","year":2024,"duration":4028,"type":"serial","season":1,"episode":1,"compilation":false,"official":false,"author":"Фильмач — фильмы и сериалы онлайн","poster":"https://pic.rtbcdn.ru/video/2026-10-01/01/c0/01c0a3b6279547585b103613f15b8d8b.jpg","page_url":"https://rutube.ru/video/117b02b35df581b9e0d6884355b64336/","embed_url":"https://rutube.ru/play/embed/117b02b35df581b9e0d6884355b64336","origin":"Джентльмены удачи","series_title":"Джентльмены"},{"id":"6c4e7a6749f0c31ab1926264bf14b94d","title":"Интерны","original_title":"","year":0,"duration":1510,"type":"serial","season":1,"episode":1,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/e0/40/e0400045270eac1fefd292fa43fb67f3.jpg","page_url":"https://rutube.ru/video/6c4e7a6749f0c31ab1926264bf14b94d/","embed_url":"https://rutube.ru/play/embed/6c4e7a6749f0c31ab1926264bf14b94d","origin":"Интерны","series_title":"Интерны"},{"id":"91b864e9a7bcb4c88d7a7b5797663b4f","title":"Интерны","original_title":"","year":0,"duration":1510,"type":"serial","season":1,"episode":2,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/2f/e4/2fe4b7fd7cca59449c6ab1f854544796.jpg","page_url":"https://rutube.ru/video/91b864e9a7bcb4c88d7a7b5797663b4f/","embed_url":"https://rutube.ru/play/embed/91b864e9a7bcb4c88d7a7b5797663b4f","origin":"Интерны","series_title":"Интерны"},{"id":"8e5094218eaaf6358bd09986f385bbe2","title":"Интерны","original_title":"","year":0,"duration":1497,"type":"serial","season":1,"episode":3,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/e0/ce/e0cedb9f03f72bf51bba2382131f7dfc.jpg","page_url":"https://rutube.ru/video/8e5094218eaaf6358bd09986f385bbe2/","embed_url":"https://rutube.ru/play/embed/8e5094218eaaf6358bd09986f385bbe2","origin":"Интерны","series_title":"Интерны"},{"id":"3f2e9c4c4c6fa6e57c026184c0233b98","title":"Интерны","original_title":"","year":0,"duration":1509,"type":"serial","season":1,"episode":5,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/1d/d4/1dd4f4ed7d418f001017993421016276.jpg","page_url":"https://rutube.ru/video/3f2e9c4c4c6fa6e57c026184c0233b98/","embed_url":"https://rutube.ru/play/embed/3f2e9c4c4c6fa6e57c026184c0233b98","origin":"Интерны","series_title":"Интерны"},{"id":"348f01ee1c0a7c4de244be0714fa760e","title":"Интерны","original_title":"","year":0,"duration":1508,"type":"serial","season":1,"episode":9,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/64/01/6401d41d55d207f6d809e5259cfae7c5.jpg","page_url":"https://rutube.ru/video/348f01ee1c0a7c4de244be0714fa760e/","embed_url":"https://rutube.ru/play/embed/348f01ee1c0a7c4de244be0714fa760e","origin":"Интерны","series_title":"Интерны"},{"id":"740ccf6f06b446218fff365e3646773e","title":"Интерны","original_title":"","year":0,"duration":1461,"type":"serial","season":1,"episode":10,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/7f/b9/7fb994a6204b89af62d940f23c0fb214.jpg","page_url":"https://rutube.ru/video/740ccf6f06b446218fff365e3646773e/","embed_url":"https://rutube.ru/play/embed/740ccf6f06b446218fff365e3646773e","origin":"Интерны","series_title":"Интерны"},{"id":"81acdfc06dfcaf768cb8e758ced065c7","title":"Интерны","original_title":"","year":0,"duration":1501,"type":"serial","season":1,"episode":11,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/b7/15/b715c90b9cd301741171eafee3b3d406.jpg","page_url":"https://rutube.ru/video/81acdfc06dfcaf768cb8e758ced065c7/","embed_url":"https://rutube.ru/play/embed/81acdfc06dfcaf768cb8e758ced065c7","origin":"Интерны","series_title":"Интерны"},{"id":"035b9133ef9400088994030943122d5a","title":"Интерны","original_title":"","year":0,"duration":1486,"type":"serial","season":1,"episode":20,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/d2/34/d234a829aee76e2538ee412bd3184161.jpg","page_url":"https://rutube.ru/video/035b9133ef9400088994030943122d5a/","embed_url":"https://rutube.ru/play/embed/035b9133ef9400088994030943122d5a","origin":"Интерны","series_title":"Интерны"},{"id":"b6fe96009e30b9bcb4c2ded5c9ee8d33","title":"Интерны","original_title":"","year":0,"duration":1490,"type":"serial","season":1,"episode":22,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/36/4b/364ba9641b6b41be3069f999dadaf242.jpg","page_url":"https://rutube.ru/video/b6fe96009e30b9bcb4c2ded5c9ee8d33/","embed_url":"https://rutube.ru/play/embed/b6fe96009e30b9bcb4c2ded5c9ee8d33","origin":"Интерны","series_title":"Интерны"},{"id":"06dac3a2eda486c1f91a392988ee1856","title":"Интерны","original_title":"","year":0,"duration":1384,"type":"serial","season":1,"episode":50,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/42/b1/42b19cbec5984ce5e3bd03ec75330a6b.jpg","page_url":"https://rutube.ru/video/06dac3a2eda486c1f91a392988ee1856/","embed_url":"https://rutube.ru/play/embed/06dac3a2eda486c1f91a392988ee1856","origin":"Интерны","series_title":"Интерны"},{"id":"e25a50b4e00503d776dc2f62fd07a1d2","title":"Интерны","original_title":"","year":0,"duration":1495,"type":"serial","season":2,"episode":1,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/2b/50/2b50aa4441fa37aa0f9f8ac2a1350be8.jpg","page_url":"https://rutube.ru/video/e25a50b4e00503d776dc2f62fd07a1d2/","embed_url":"https://rutube.ru/play/embed/e25a50b4e00503d776dc2f62fd07a1d2","origin":"Интерны","series_title":"Интерны"},{"id":"9ec6cdf7be39948e047fa3817a6f915f","title":"Интерны","original_title":"","year":0,"duration":1479,"type":"serial","season":2,"episode":3,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/4e/1f/4e1fe478c4de0008956115e46614f692.jpg","page_url":"https://rutube.ru/video/9ec6cdf7be39948e047fa3817a6f915f/","embed_url":"https://rutube.ru/play/embed/9ec6cdf7be39948e047fa3817a6f915f","origin":"Интерны","series_title":"Интерны"},{"id":"4a3ce4b727c5875c7e57d6a1a96cc202","title":"Интерны","original_title":"","year":0,"duration":1443,"type":"serial","season":2,"episode":7,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/8f/94/8f9418d4458212f4b02fd451d8d49e7b.jpg","page_url":"https://rutube.ru/video/4a3ce4b727c5875c7e57d6a1a96cc202/","embed_url":"https://rutube.ru/play/embed/4a3ce4b727c5875c7e57d6a1a96cc202","origin":"Интерны","series_title":"Интерны"},{"id":"66b2e356bed6b8ad0935f864d3dbcdd0","title":"Интерны","original_title":"","year":0,"duration":1413,"type":"serial","season":3,"episode":1,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/f1/75/f175b62cf4134b920b1fb0234d9ddeb2.jpg","page_url":"https://rutube.ru/video/66b2e356bed6b8ad0935f864d3dbcdd0/","embed_url":"https://rutube.ru/play/embed/66b2e356bed6b8ad0935f864d3dbcdd0","origin":"Интерны","series_title":"Интерны"},{"id":"4fc234056dd691208133cfb330eb459e","title":"Интерны","original_title":"","year":0,"duration":1505,"type":"serial","season":4,"episode":1,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/a9/2a/a92a230939cd21fd915663e74850fa7e.jpg","page_url":"https://rutube.ru/video/4fc234056dd691208133cfb330eb459e/","embed_url":"https://rutube.ru/play/embed/4fc234056dd691208133cfb330eb459e","origin":"Интерны","series_title":"Интерны"},{"id":"a541c9cdc6bb88e9bab09f5a72583d7a","title":"Интерны","original_title":"","year":0,"duration":1502,"type":"serial","season":4,"episode":2,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/5b/41/5b4120d94eb7736297d650b11d7040c1.jpg","page_url":"https://rutube.ru/video/a541c9cdc6bb88e9bab09f5a72583d7a/","embed_url":"https://rutube.ru/play/embed/a541c9cdc6bb88e9bab09f5a72583d7a","origin":"Интерны","series_title":"Интерны"},{"id":"a42457381017db43bb97eba07a6d31ad","title":"Интерны","original_title":"","year":0,"duration":1506,"type":"serial","season":4,"episode":95,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/ba/d8/bad8b0c0752378215aafe0f9612fffcd.jpg","page_url":"https://rutube.ru/video/a42457381017db43bb97eba07a6d31ad/","embed_url":"https://rutube.ru/play/embed/a42457381017db43bb97eba07a6d31ad","origin":"Интерны","series_title":"Интерны"},{"id":"cbacc82b21d7a0d61b9a1ee2ae0bf688","title":"Интерны","original_title":"","year":0,"duration":1470,"type":"serial","season":4,"episode":97,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/a3/44/a344dea2075957a5abf02ff44135b29a.jpg","page_url":"https://rutube.ru/video/cbacc82b21d7a0d61b9a1ee2ae0bf688/","embed_url":"https://rutube.ru/play/embed/cbacc82b21d7a0d61b9a1ee2ae0bf688","origin":"Интерны","series_title":"Интерны"},{"id":"0f5b52fb612b8120dd191dcd0c4f6aee","title":"Интерны","original_title":"","year":0,"duration":1509,"type":"serial","season":4,"episode":98,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/f3/15/f3156b1938dc830bba675020d131c18f.jpg","page_url":"https://rutube.ru/video/0f5b52fb612b8120dd191dcd0c4f6aee/","embed_url":"https://rutube.ru/play/embed/0f5b52fb612b8120dd191dcd0c4f6aee","origin":"Интерны","series_title":"Интерны"},{"id":"d71dfdbb8c3553e46939c9cbe253003b","title":"Интерны","original_title":"","year":0,"duration":1505,"type":"serial","season":4,"episode":100,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/bd/f4/bdf4ef366d4795a7375ec4545c85dc16.jpg","page_url":"https://rutube.ru/video/d71dfdbb8c3553e46939c9cbe253003b/","embed_url":"https://rutube.ru/play/embed/d71dfdbb8c3553e46939c9cbe253003b","origin":"Интерны","series_title":"Интерны"},{"id":"898d78de882c0fb34a9baa1313684c64","title":"Интерны","original_title":"","year":0,"duration":2799,"type":"serial","season":4,"episode":101,"compilation":false,"official":false,"author":"PREMIER","poster":"https://pic.rtbcdn.ru/video/2026-11-17/e6/55/e65502b37e9f7d3387ce27caa883911f.jpg","page_url":"https://rutube.ru/video/898d78de882c0fb34a9baa1313684c64/","embed_url":"https://rutube.ru/play/embed/898d78de882c0fb34a9baa1313684c64","origin":"Интерны","series_title":"Интерны"},{"id":"528ab9fa49b650ddaedf61d96634f16a","title":"Кухня","original_title":"","year":0,"duration":1547,"type":"serial","season":1,"episode":1,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/b8/8a/b88a652236980d5d62e6ee2585b43b4d.jpg","page_url":"https://rutube.ru/video/528ab9fa49b650ddaedf61d96634f16a/","embed_url":"https://rutube.ru/play/embed/528ab9fa49b650ddaedf61d96634f16a","origin":"Кухня","series_title":"Кухня"},{"id":"d7de2f9f8d8d122b1ab15088fea0d674","title":"Кухня","original_title":"","year":0,"duration":1529,"type":"serial","season":1,"episode":1,"compilation":false,"official":false,"author":"Ремонтное космическое агентство","poster":"https://pic.rtbcdn.ru/video/2026-10-09/4c/1c/4c1cd2c0601bcabb6efb6efa88c12bc5.jpg","page_url":"https://rutube.ru/video/d7de2f9f8d8d122b1ab15088fea0d674/","embed_url":"https://rutube.ru/play/embed/d7de2f9f8d8d122b1ab15088fea0d674","origin":"Кухня","series_title":"Кухня"},{"id":"baeb93f891526cf0f0ef86def152dd72","title":"Кухня","original_title":"","year":0,"duration":1466,"type":"serial","season":3,"episode":46,"compilation":false,"official":false,"author":"Ремонтный титан","poster":"https://pic.rtbcdn.ru/video/2026-06-25/20/3a/203a951aa8def58fb07a8cb2fa711682.jpg","page_url":"https://rutube.ru/video/baeb93f891526cf0f0ef86def152dd72/","embed_url":"https://rutube.ru/play/embed/baeb93f891526cf0f0ef86def152dd72","origin":"Кухня","series_title":"Кухня"},{"id":"71ca63be6fb7664576077d31a8e7c464","title":"Кухня","original_title":"","year":0,"duration":1472,"type":"serial","season":3,"episode":59,"compilation":false,"official":false,"author":"Ремонтный ковбой","poster":"https://pic.rtbcdn.ru/video/2026-10-09/00/5a/005abe8bdf273f6f1477ea24ef8ae57f.jpg","page_url":"https://rutube.ru/video/71ca63be6fb7664576077d31a8e7c464/","embed_url":"https://rutube.ru/play/embed/71ca63be6fb7664576077d31a8e7c464","origin":"Кухня","series_title":"Кухня"},{"id":"2b94b78f19e74c69dd84ed930b4a9000","title":"Кухня","original_title":"","year":0,"duration":1473,"type":"serial","season":4,"episode":71,"compilation":false,"official":false,"author":"Ремонтная магия","poster":"https://pic.rtbcdn.ru/video/2026-10-09/bf/28/bf2840ec7e5d7efc26c70828f087d590.jpg","page_url":"https://rutube.ru/video/2b94b78f19e74c69dd84ed930b4a9000/","embed_url":"https://rutube.ru/play/embed/2b94b78f19e74c69dd84ed930b4a9000","origin":"Кухня","series_title":"Кухня"},{"id":"bf7574be415264e79864c8f7d6de4456","title":"Кухня","original_title":"","year":0,"duration":1467,"type":"serial","season":4,"episode":72,"compilation":false,"official":false,"author":"Простой ремонт","poster":"https://pic.rtbcdn.ru/video/2026-10-08/32/6a/326a6d1ce85d904214808dbf8e505c98.jpg","page_url":"https://rutube.ru/video/bf7574be415264e79864c8f7d6de4456/","embed_url":"https://rutube.ru/play/embed/bf7574be415264e79864c8f7d6de4456","origin":"Кухня","series_title":"Кухня"},{"id":"c5017dbb462e14c0063a50140694a906","title":"Кухня","original_title":"","year":0,"duration":1443,"type":"serial","season":4,"episode":73,"compilation":false,"official":false,"author":"Бобёр и Гаджет","poster":"https://pic.rtbcdn.ru/video/2026-07-11/5b/20/5b20dfdac5506744e066cef8d88f960d.jpg","page_url":"https://rutube.ru/video/c5017dbb462e14c0063a50140694a906/","embed_url":"https://rutube.ru/play/embed/c5017dbb462e14c0063a50140694a906","origin":"Кухня","series_title":"Кухня"},{"id":"fb96571e6cbe3635747f3bacd941294c","title":"Кухня","original_title":"","year":0,"duration":1473,"type":"serial","season":4,"episode":74,"compilation":false,"official":false,"author":"Ремонтный мастерша","poster":"https://pic.rtbcdn.ru/video/2026-11-21/14/4e/144e310ecad68483fc0e362602cb378e.jpg","page_url":"https://rutube.ru/video/fb96571e6cbe3635747f3bacd941294c/","embed_url":"https://rutube.ru/play/embed/fb96571e6cbe3635747f3bacd941294c","origin":"Кухня","series_title":"Кухня"},{"id":"2bdd1dcee53f3ede0f779db328b3269f","title":"Кухня","original_title":"","year":0,"duration":1552,"type":"serial","season":5,"episode":83,"compilation":false,"official":false,"author":"Бытовая техника в крутых руках","poster":"https://pic.rtbcdn.ru/video/2026-10-09/a3/15/a315bc1c8709a086c212c05e16651687.jpg","page_url":"https://rutube.ru/video/2bdd1dcee53f3ede0f779db328b3269f/","embed_url":"https://rutube.ru/play/embed/2bdd1dcee53f3ede0f779db328b3269f","origin":"Кухня","series_title":"Кухня"},{"id":"0f519a9d72d4ffd18f329ea59b6df3a4","title":"Кухня","original_title":"","year":0,"duration":1485,"type":"serial","season":5,"episode":87,"compilation":false,"official":false,"author":"Ремонтные дуэли","poster":"https://pic.rtbcdn.ru/video/2026-10-09/f8/5e/f85eee163599e7b1d18594e6941be3a4.jpg","page_url":"https://rutube.ru/video/0f519a9d72d4ffd18f329ea59b6df3a4/","embed_url":"https://rutube.ru/play/embed/0f519a9d72d4ffd18f329ea59b6df3a4","origin":"Кухня","series_title":"Кухня"},{"id":"3cbc1fd78b5b5209f5b955c750a3c92e","title":"Кухня","original_title":"","year":0,"duration":1446,"type":"serial","season":5,"episode":88,"compilation":false,"official":false,"author":"Мастер-классы по ремонту","poster":"https://pic.rtbcdn.ru/video/2026-11-16/a5/1c/a51c659fed368da6320c1c1215470dab.jpg","page_url":"https://rutube.ru/video/3cbc1fd78b5b5209f5b955c750a3c92e/","embed_url":"https://rutube.ru/play/embed/3cbc1fd78b5b5209f5b955c750a3c92e","origin":"Кухня","series_title":"Кухня"},{"id":"18ae6b052e83fc21918e2d2a66c2a4a2","title":"Кухня","original_title":"","year":0,"duration":1436,"type":"serial","season":5,"episode":90,"compilation":false,"official":false,"author":"Отзывы пользователей","poster":"https://pic.rtbcdn.ru/video/2026-11-21/c8/2b/c82ba7c3a0967cfed8885fb3beb0a0d3.jpg","page_url":"https://rutube.ru/video/18ae6b052e83fc21918e2d2a66c2a4a2/","embed_url":"https://rutube.ru/play/embed/18ae6b052e83fc21918e2d2a66c2a4a2","origin":"Кухня","series_title":"Кухня"},{"id":"a2280e792673ea34e5b570b22dea4671","title":"Кухня","original_title":"","year":0,"duration":1490,"type":"serial","season":5,"episode":95,"compilation":false,"official":false,"author":"Апгрейдим Видеокарты","poster":"https://pic.rtbcdn.ru/video/2026-12-07/5f/9e/5f9e8975542e5f14093e38e574c53258.jpg","page_url":"https://rutube.ru/video/a2280e792673ea34e5b570b22dea4671/","embed_url":"https://rutube.ru/play/embed/a2280e792673ea34e5b570b22dea4671","origin":"Кухня","series_title":"Кухня"},{"id":"39a48226994553f393349909d6a93026","title":"Кухня","original_title":"","year":0,"duration":1610,"type":"serial","season":6,"episode":1,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/73/4b/734be4cabf68e26bfe29548028688a74.jpg","page_url":"https://rutube.ru/video/39a48226994553f393349909d6a93026/","embed_url":"https://rutube.ru/play/embed/39a48226994553f393349909d6a93026","origin":"Кухня","series_title":"Кухня"},{"id":"12811a11ebd3a0d7155f3b11538d6222","title":"Кухня","original_title":"","year":0,"duration":1495,"type":"serial","season":6,"episode":2,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/22/a2/22a2587f053f1898689fde279e4c19a9.jpg","page_url":"https://rutube.ru/video/12811a11ebd3a0d7155f3b11538d6222/","embed_url":"https://rutube.ru/play/embed/12811a11ebd3a0d7155f3b11538d6222","origin":"Кухня","series_title":"Кухня"},{"id":"62e7d0601adfa464dd7bdac9c0d318fb","title":"Кухня","original_title":"","year":0,"duration":1522,"type":"serial","season":6,"episode":102,"compilation":false,"official":false,"author":"Ремонтный театр","poster":"https://pic.rtbcdn.ru/video/2026-06-20/15/13/151398a73109a3b96ce297df96511cac.jpg","page_url":"https://rutube.ru/video/62e7d0601adfa464dd7bdac9c0d318fb/","embed_url":"https://rutube.ru/play/embed/62e7d0601adfa464dd7bdac9c0d318fb","origin":"Кухня","series_title":"Кухня"},{"id":"9eaf05fdd914a3709d4273a101fbd96e","title":"Отель Элеон","original_title":"","year":0,"duration":1658,"type":"serial","season":1,"episode":1,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/ec/a7/eca756760631381f2717099f6f0177a2.jpg","page_url":"https://rutube.ru/video/9eaf05fdd914a3709d4273a101fbd96e/","embed_url":"https://rutube.ru/play/embed/9eaf05fdd914a3709d4273a101fbd96e","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"7cb243710a8b1c63677af082265214f9","title":"Отель Элеон","original_title":"","year":0,"duration":1559,"type":"serial","season":1,"episode":2,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/32/05/3205b0ef27d2f79f397d793b7368b4ce.jpg","page_url":"https://rutube.ru/video/7cb243710a8b1c63677af082265214f9/","embed_url":"https://rutube.ru/play/embed/7cb243710a8b1c63677af082265214f9","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"867da3fc1b0dd423a5a949771f6b7a9a","title":"Отель Элеон","original_title":"","year":0,"duration":1472,"type":"serial","season":1,"episode":3,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/57/ae/57aea62ef62312e4e0f06045262fe032.jpg","page_url":"https://rutube.ru/video/867da3fc1b0dd423a5a949771f6b7a9a/","embed_url":"https://rutube.ru/play/embed/867da3fc1b0dd423a5a949771f6b7a9a","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"035469232abe70d3c13bbce01968d35a","title":"Отель Элеон","original_title":"","year":0,"duration":1490,"type":"serial","season":1,"episode":4,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/48/ce/48ce2ad2abdae2d8bc86ccbc138ad40a.jpg","page_url":"https://rutube.ru/video/035469232abe70d3c13bbce01968d35a/","embed_url":"https://rutube.ru/play/embed/035469232abe70d3c13bbce01968d35a","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"a679d109446b86e417252d045f7afd2c","title":"Отель Элеон","original_title":"","year":0,"duration":1468,"type":"serial","season":1,"episode":5,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/43/16/43169a1f0e7214e7d513a3fe47340eb7.jpg","page_url":"https://rutube.ru/video/a679d109446b86e417252d045f7afd2c/","embed_url":"https://rutube.ru/play/embed/a679d109446b86e417252d045f7afd2c","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"726ccfc955708e90463b97de4b4bb1d7","title":"Отель Элеон","original_title":"","year":0,"duration":1466,"type":"serial","season":1,"episode":6,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/58/4f/584f05bac76691c4fddf2b5f0a7310f5.jpg","page_url":"https://rutube.ru/video/726ccfc955708e90463b97de4b4bb1d7/","embed_url":"https://rutube.ru/play/embed/726ccfc955708e90463b97de4b4bb1d7","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"9fe5748377a3a6bf97dfc8aeb43ce753","title":"Отель Элеон","original_title":"","year":0,"duration":1459,"type":"serial","season":1,"episode":7,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/c5/ec/c5ec428c897a8bee16116e8ba2c2e8be.jpg","page_url":"https://rutube.ru/video/9fe5748377a3a6bf97dfc8aeb43ce753/","embed_url":"https://rutube.ru/play/embed/9fe5748377a3a6bf97dfc8aeb43ce753","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"6fbcec2a572133f35dbfe44902bbdfe7","title":"Отель Элеон","original_title":"","year":0,"duration":1468,"type":"serial","season":1,"episode":8,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/1a/86/1a86498d0590051b9d1e73f7a8169052.jpg","page_url":"https://rutube.ru/video/6fbcec2a572133f35dbfe44902bbdfe7/","embed_url":"https://rutube.ru/play/embed/6fbcec2a572133f35dbfe44902bbdfe7","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"64a6c936ba12ec2ab671a84309a43ada","title":"Отель Элеон","original_title":"","year":0,"duration":1472,"type":"serial","season":1,"episode":10,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/27/bd/27bd0546874ea6cbe567c887b22c3438.jpg","page_url":"https://rutube.ru/video/64a6c936ba12ec2ab671a84309a43ada/","embed_url":"https://rutube.ru/play/embed/64a6c936ba12ec2ab671a84309a43ada","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"faa45a0f75d2121af17325363ade8aee","title":"Отель Элеон","original_title":"","year":0,"duration":1471,"type":"serial","season":1,"episode":11,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/c6/af/c6af7325f473e1e4b5279dd4899a92fe.jpg","page_url":"https://rutube.ru/video/faa45a0f75d2121af17325363ade8aee/","embed_url":"https://rutube.ru/play/embed/faa45a0f75d2121af17325363ade8aee","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"e74cdbb016cbb7ebfc9cc432b5d53fff","title":"Отель Элеон","original_title":"","year":0,"duration":1468,"type":"serial","season":1,"episode":14,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/3a/73/3a73cb3d743141f52d963e04f7bea187.jpg","page_url":"https://rutube.ru/video/e74cdbb016cbb7ebfc9cc432b5d53fff/","embed_url":"https://rutube.ru/play/embed/e74cdbb016cbb7ebfc9cc432b5d53fff","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"cc9b05b79718217ee430c810e32c26a0","title":"Отель Элеон","original_title":"","year":0,"duration":1334,"type":"serial","season":1,"episode":16,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/72/91/7291cb4bd1b1938f768a6d3dad28345a.jpg","page_url":"https://rutube.ru/video/cc9b05b79718217ee430c810e32c26a0/","embed_url":"https://rutube.ru/play/embed/cc9b05b79718217ee430c810e32c26a0","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"b73ffe683630fefb2addf4ca0231f579","title":"Отель Элеон","original_title":"","year":0,"duration":1579,"type":"serial","season":1,"episode":21,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/3c/9e/3c9e68a54eee6c76fcdb06c73d24c94b.jpg","page_url":"https://rutube.ru/video/b73ffe683630fefb2addf4ca0231f579/","embed_url":"https://rutube.ru/play/embed/b73ffe683630fefb2addf4ca0231f579","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"92405cc24db1df7e70f6d73efedf70ae","title":"Отель Элеон","original_title":"","year":0,"duration":1555,"type":"serial","season":2,"episode":1,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/19/97/1997d258e2934ceab6156f890a5ee8ad.jpg","page_url":"https://rutube.ru/video/92405cc24db1df7e70f6d73efedf70ae/","embed_url":"https://rutube.ru/play/embed/92405cc24db1df7e70f6d73efedf70ae","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"fe856424d46b799240a1825266387365","title":"Отель Элеон","original_title":"","year":0,"duration":1476,"type":"serial","season":2,"episode":4,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/29/79/2979770422a9105cbe97677085ffefde.jpg","page_url":"https://rutube.ru/video/fe856424d46b799240a1825266387365/","embed_url":"https://rutube.ru/play/embed/fe856424d46b799240a1825266387365","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"92c15f618c3f9dd0b238d404185efae8","title":"Отель Элеон","original_title":"","year":0,"duration":1467,"type":"serial","season":2,"episode":6,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/db/55/db558690733f17d3c7622d159b6dfa22.jpg","page_url":"https://rutube.ru/video/92c15f618c3f9dd0b238d404185efae8/","embed_url":"https://rutube.ru/play/embed/92c15f618c3f9dd0b238d404185efae8","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"28f79113176660ff332ce8e21fc9f18d","title":"Отель Элеон","original_title":"","year":0,"duration":1485,"type":"serial","season":2,"episode":8,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/7b/55/7b556260a804536360e2ba3c40d1f24c.jpg","page_url":"https://rutube.ru/video/28f79113176660ff332ce8e21fc9f18d/","embed_url":"https://rutube.ru/play/embed/28f79113176660ff332ce8e21fc9f18d","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"bd76ec6f4b44dfdf5ec18f3e95f4d85f","title":"Отель Элеон","original_title":"","year":0,"duration":1475,"type":"serial","season":2,"episode":10,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/86/73/8673ea49c3fcf05dbb3f2ff6580df2b3.jpg","page_url":"https://rutube.ru/video/bd76ec6f4b44dfdf5ec18f3e95f4d85f/","embed_url":"https://rutube.ru/play/embed/bd76ec6f4b44dfdf5ec18f3e95f4d85f","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"47bc3a1916c1ade595df2986c153727b","title":"Отель Элеон","original_title":"","year":0,"duration":1478,"type":"serial","season":2,"episode":15,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/1c/8a/1c8a1f2cfd0c0760436e555db0204fac.jpg","page_url":"https://rutube.ru/video/47bc3a1916c1ade595df2986c153727b/","embed_url":"https://rutube.ru/play/embed/47bc3a1916c1ade595df2986c153727b","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"81338339075e7af86126c3dfc1d7799d","title":"Отель Элеон","original_title":"","year":0,"duration":1463,"type":"serial","season":2,"episode":18,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-02/8f/27/8f27d4d52e14e895e8e21155924720df.jpg","page_url":"https://rutube.ru/video/81338339075e7af86126c3dfc1d7799d/","embed_url":"https://rutube.ru/play/embed/81338339075e7af86126c3dfc1d7799d","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"7a7a5a401f271252109d1027e9c28df2","title":"Отель Элеон","original_title":"","year":0,"duration":1471,"type":"serial","season":2,"episode":19,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/15/21/1521729dc60a1421326fc2d333310343.jpg","page_url":"https://rutube.ru/video/7a7a5a401f271252109d1027e9c28df2/","embed_url":"https://rutube.ru/play/embed/7a7a5a401f271252109d1027e9c28df2","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"ce0884bb8163dd050ebb21b27c0f0a6f","title":"Отель Элеон","original_title":"","year":0,"duration":1554,"type":"serial","season":3,"episode":1,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/ae/d5/aed57237721157f2cdeaa1288ee258e8.jpg","page_url":"https://rutube.ru/video/ce0884bb8163dd050ebb21b27c0f0a6f/","embed_url":"https://rutube.ru/play/embed/ce0884bb8163dd050ebb21b27c0f0a6f","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"c0e0f50bb581b003acce391ceb4cee38","title":"Отель Элеон","original_title":"","year":0,"duration":1468,"type":"serial","season":3,"episode":2,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/67/3f/673f0e4afb03c424443548e46c06cb43.jpg","page_url":"https://rutube.ru/video/c0e0f50bb581b003acce391ceb4cee38/","embed_url":"https://rutube.ru/play/embed/c0e0f50bb581b003acce391ceb4cee38","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"3966da6d630154ab5cf51e2edb7ac87b","title":"Отель Элеон","original_title":"","year":0,"duration":1472,"type":"serial","season":3,"episode":4,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/da/97/da97663935177d0bd42cb904b7c236e6.jpg","page_url":"https://rutube.ru/video/3966da6d630154ab5cf51e2edb7ac87b/","embed_url":"https://rutube.ru/play/embed/3966da6d630154ab5cf51e2edb7ac87b","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"2fbba39e6baeadcecc9404023f36c18f","title":"Отель Элеон","original_title":"","year":0,"duration":1466,"type":"serial","season":3,"episode":6,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/98/b8/98b8405433699b53167717bf88a16c97.jpg","page_url":"https://rutube.ru/video/2fbba39e6baeadcecc9404023f36c18f/","embed_url":"https://rutube.ru/play/embed/2fbba39e6baeadcecc9404023f36c18f","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"b90730605bb106f9362afbb1a404ff59","title":"Отель Элеон","original_title":"","year":0,"duration":1472,"type":"serial","season":3,"episode":10,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/bf/0f/bf0f91fe60921f72a8cea035716bec83.jpg","page_url":"https://rutube.ru/video/b90730605bb106f9362afbb1a404ff59/","embed_url":"https://rutube.ru/play/embed/b90730605bb106f9362afbb1a404ff59","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"5ba6d24423205f5b5a8541fb55b8feb7","title":"Отель Элеон","original_title":"","year":0,"duration":1477,"type":"serial","season":3,"episode":11,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/25/c9/25c9a4fb92c1346c56db27f17e90be26.jpg","page_url":"https://rutube.ru/video/5ba6d24423205f5b5a8541fb55b8feb7/","embed_url":"https://rutube.ru/play/embed/5ba6d24423205f5b5a8541fb55b8feb7","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"5c5b39e99f1d2147d5803b7df7250fcf","title":"Отель Элеон","original_title":"","year":0,"duration":1474,"type":"serial","season":3,"episode":13,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/c0/3f/c03f0a644d3ca60504cd78124b90f2a5.jpg","page_url":"https://rutube.ru/video/5c5b39e99f1d2147d5803b7df7250fcf/","embed_url":"https://rutube.ru/play/embed/5c5b39e99f1d2147d5803b7df7250fcf","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"ff0a6560ecb7f97e7dc4be311c55a59b","title":"Отель Элеон","original_title":"","year":0,"duration":1474,"type":"serial","season":3,"episode":14,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/b9/a3/b9a358d4ed28fdba0fa4b02c3cdf3133.jpg","page_url":"https://rutube.ru/video/ff0a6560ecb7f97e7dc4be311c55a59b/","embed_url":"https://rutube.ru/play/embed/ff0a6560ecb7f97e7dc4be311c55a59b","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"d18868cf1f9f3ebb482590efaff97961","title":"Отель Элеон","original_title":"","year":0,"duration":1455,"type":"serial","season":3,"episode":17,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/e5/b2/e5b23c4085738dd1639f394a16ede869.jpg","page_url":"https://rutube.ru/video/d18868cf1f9f3ebb482590efaff97961/","embed_url":"https://rutube.ru/play/embed/d18868cf1f9f3ebb482590efaff97961","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"dd013df7b149de8905b18fdb63984f3c","title":"Отель Элеон","original_title":"","year":0,"duration":1433,"type":"serial","season":3,"episode":18,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/f1/45/f1451b15a003cc97fe105dccb8eab795.jpg","page_url":"https://rutube.ru/video/dd013df7b149de8905b18fdb63984f3c/","embed_url":"https://rutube.ru/play/embed/dd013df7b149de8905b18fdb63984f3c","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"99c5023256df9397488dd198a166f609","title":"Отель Элеон","original_title":"","year":0,"duration":1477,"type":"serial","season":3,"episode":19,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/6f/4e/6f4eb93470a802f9716d901a6aaebeed.jpg","page_url":"https://rutube.ru/video/99c5023256df9397488dd198a166f609/","embed_url":"https://rutube.ru/play/embed/99c5023256df9397488dd198a166f609","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"0749e6fe7fd54bbf3471c5644ecdcb22","title":"Отель Элеон","original_title":"","year":0,"duration":1463,"type":"serial","season":3,"episode":20,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/d3/86/d38608c8ac9416609608e086e1bcd940.jpg","page_url":"https://rutube.ru/video/0749e6fe7fd54bbf3471c5644ecdcb22/","embed_url":"https://rutube.ru/play/embed/0749e6fe7fd54bbf3471c5644ecdcb22","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"85aef2860239d964f50cdb5bf7e3d70a","title":"Отель Элеон","original_title":"","year":0,"duration":1636,"type":"serial","season":3,"episode":21,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2025-11-03/ac/25/ac2526b9ccdca0be79a0e65f442f8995.jpg","page_url":"https://rutube.ru/video/85aef2860239d964f50cdb5bf7e3d70a/","embed_url":"https://rutube.ru/play/embed/85aef2860239d964f50cdb5bf7e3d70a","origin":"Отель Элеон","series_title":"Отель Элеон"},{"id":"5680ca66ddea4e66728201736ec46e99","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1445,"type":"serial","season":5,"episode":5,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-04-13/63/0b/630b360a63d51b19c56cbe69166876b6.jpg","page_url":"https://rutube.ru/video/5680ca66ddea4e66728201736ec46e99/","embed_url":"https://rutube.ru/play/embed/5680ca66ddea4e66728201736ec46e99","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"aaadf8b9cd68ed94ac28364a6a33e2a9","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1384,"type":"serial","season":5,"episode":9,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-04-17/1b/51/1b511e9207521c957d220216ba6cdbe2.jpg","page_url":"https://rutube.ru/video/aaadf8b9cd68ed94ac28364a6a33e2a9/","embed_url":"https://rutube.ru/play/embed/aaadf8b9cd68ed94ac28364a6a33e2a9","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"1f038f3e4e4772c5b37e4fbbd2a94316","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1423,"type":"serial","season":6,"episode":1,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-10-23/e8/c4/e8c44cf424ebcd22baeac586e47f1685.jpg","page_url":"https://rutube.ru/video/1f038f3e4e4772c5b37e4fbbd2a94316/","embed_url":"https://rutube.ru/play/embed/1f038f3e4e4772c5b37e4fbbd2a94316","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"0500888b68fd033a582e9982e03edc95","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1501,"type":"serial","season":6,"episode":10,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-10-23/fd/2e/fd2e79ed510ad754cbe8efee1993da27.jpg","page_url":"https://rutube.ru/video/0500888b68fd033a582e9982e03edc95/","embed_url":"https://rutube.ru/play/embed/0500888b68fd033a582e9982e03edc95","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"fd68f000a7ea713cd1a5d0aa7a0e0ef4","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1452,"type":"serial","season":6,"episode":11,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-10-26/de/ca/decacca4b30e25b98892d8907276b9f5.jpg","page_url":"https://rutube.ru/video/fd68f000a7ea713cd1a5d0aa7a0e0ef4/","embed_url":"https://rutube.ru/play/embed/fd68f000a7ea713cd1a5d0aa7a0e0ef4","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"f4ec9ba56828b1e6a1ddc1b84095db11","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1377,"type":"serial","season":6,"episode":15,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-10-26/13/28/132814c00ee0ffef1a9ac499890f3ed2.jpg","page_url":"https://rutube.ru/video/f4ec9ba56828b1e6a1ddc1b84095db11/","embed_url":"https://rutube.ru/play/embed/f4ec9ba56828b1e6a1ddc1b84095db11","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"7b4a385995eb9185b675ee7705fea53b","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1458,"type":"serial","season":6,"episode":17,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-10-26/f5/75/f5756374ceaa81980be4bfcb24756979.jpg","page_url":"https://rutube.ru/video/7b4a385995eb9185b675ee7705fea53b/","embed_url":"https://rutube.ru/play/embed/7b4a385995eb9185b675ee7705fea53b","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"85c2a4b07b0581d6d712150cf375f9fa","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1493,"type":"serial","season":6,"episode":18,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-10-26/67/8c/678c8418b7cc88bc53d6ee25370cbfbf.jpg","page_url":"https://rutube.ru/video/85c2a4b07b0581d6d712150cf375f9fa/","embed_url":"https://rutube.ru/play/embed/85c2a4b07b0581d6d712150cf375f9fa","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"c618ebf873d3f57bf25c91ab5f2e4683","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1444,"type":"serial","season":6,"episode":19,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-10-26/12/98/12982993c7b59d393e6cb52e3092d207.jpg","page_url":"https://rutube.ru/video/c618ebf873d3f57bf25c91ab5f2e4683/","embed_url":"https://rutube.ru/play/embed/c618ebf873d3f57bf25c91ab5f2e4683","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"7123f29f24ddc1915181b923e852fc14","title":"Папины дочки. Новые","original_title":"","year":0,"duration":1538,"type":"serial","season":6,"episode":20,"compilation":false,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-10-26/a7/45/a74584eafc8ba51c044b2c23bafd1548.jpg","page_url":"https://rutube.ru/video/7123f29f24ddc1915181b923e852fc14/","embed_url":"https://rutube.ru/play/embed/7123f29f24ddc1915181b923e852fc14","origin":"Папины дочки","series_title":"Папины дочки. Новые"},{"id":"a61d70fb794a2225b9086b2437a2cf9b","title":"Папины дочки. Новые, 5 сезон, 1","original_title":"","year":0,"duration":2743,"type":"serial","season":5,"episode":1,"compilation":true,"official":true,"author":"START","poster":"https://pic.rtbcdn.ru/video/2026-04-13/af/ca/afca087cb1cabe61f1cede5a717ca587.jpg","page_url":"https://rutube.ru/video/a61d70fb794a2225b9086b2437a2cf9b/","embed_url":"https://rutube.ru/play/embed/a61d70fb794a2225b9086b2437a2cf9b","origin":"Папины дочки","series_title":"Папины дочки. Новые, 5 сезон, 1"},{"id":"af05dd2a0d7bb41d62d5f664bdd742d7","title":"Черный список. На кухне: Нижний Новгород. Трапезная Ерема","original_title":"","year":0,"duration":2829,"type":"serial","season":5,"episode":2,"compilation":false,"official":true,"author":"Пятница","poster":"https://pic.rtbcdn.ru/video/2026-12-07/a0/e0/a0e05387a560fd31cbe6a8fe2d0a318d.jpg","page_url":"https://rutube.ru/video/af05dd2a0d7bb41d62d5f664bdd742d7/","embed_url":"https://rutube.ru/play/embed/af05dd2a0d7bb41d62d5f664bdd742d7","origin":"Кухня","series_title":"Черный список. На кухне: Нижний Новгород. Трапезная Ерема"}]};
     });
 
     __define("src/online/providers/direct", function (module, exports, require) {
@@ -4929,6 +9992,734 @@ module.exports = {
 }
     });
 
+    __define("src/online/core/capabilities", function (module, exports, require) {
+/**
+ * TVSMART Online - device capabilities.
+ *
+ * What a stream needs is a property of the stream (container, video codec,
+ * audio codec). What the device can do is a property of the browser. Mixing
+ * the two is how a plugin hands an HEVC MP4 to a TV that only decodes H.264.
+ *
+ * Everything here is best-effort and never throws: an old TV browser without
+ * MediaSource must still get a usable answer ("unknown"), not an exception.
+ */
+'use strict'
+
+var CODECS = {
+  h264: 'video/mp4; codecs="avc1.4d401f"',
+  h265: 'video/mp4; codecs="hvc1.1.6.L93.B0"',
+  vp9: 'video/webm; codecs="vp9"',
+  av1: 'video/mp4; codecs="av01.0.05M.08"',
+  aac: 'audio/mp4; codecs="mp4a.40.2"',
+  mp3: 'audio/mpeg',
+  opus: 'audio/webm; codecs="opus"',
+  ac3: 'audio/mp4; codecs="ac-3"'
+}
+
+function hasMediaSource() {
+  try {
+    return typeof window !== 'undefined' && !!window.MediaSource &&
+      typeof window.MediaSource.isTypeSupported === 'function'
+  }
+  catch (e) {
+    return false
+  }
+}
+
+function canPlayType(mime) {
+  try {
+    if (typeof document === 'undefined' || !document.createElement) return ''
+
+    var video = document.createElement('video')
+
+    if (!video || typeof video.canPlayType !== 'function') return ''
+
+    return video.canPlayType(mime) || ''
+  }
+  catch (e) {
+    return ''
+  }
+}
+
+/**
+ * Is a codec supported by the current device?
+ *
+ * @param {string} codec h264|h265|vp9|av1|aac|mp3|opus|ac3
+ * @returns {string} 'probably' | 'maybe' | 'no' | 'unknown'
+ */
+function support(codec) {
+  var mime = CODECS[String(codec || '').toLowerCase()]
+
+  if (!mime) return 'unknown'
+
+  if (hasMediaSource()) {
+    try {
+      if (window.MediaSource.isTypeSupported(mime)) return 'probably'
+    }
+    catch (e) { /* fall through to canPlayType */ }
+  }
+
+  var result = canPlayType(mime)
+
+  if (result === 'probably' || result === 'maybe') return result
+  if (result === '') return 'unknown'
+
+  return 'no'
+}
+
+function supports(codec) {
+  return support(codec) === 'probably' || support(codec) === 'maybe'
+}
+
+/**
+ * Describe what this device can play, for diagnostics and for choosing between
+ * renditions.
+ */
+function probe() {
+  return {
+    mediaSource: hasMediaSource(),
+    h264: support('h264'),
+    h265: support('h265'),
+    vp9: support('vp9'),
+    av1: support('av1'),
+    aac: support('aac'),
+    ac3: support('ac3'),
+    opus: support('opus')
+  }
+}
+
+/**
+ * Can this device play a given native stream? Used to avoid offering a
+ * rendition the TV will refuse, and to explain the refusal honestly.
+ *
+ * @param {object} stream
+ * @returns {{ok:boolean, reason:string}}
+ */
+function stream(stream) {
+  if (!stream) return { ok: false, reason: 'поток отсутствует' }
+
+  var mode = String(stream.playbackMode || stream.playback_mode || '').toLowerCase()
+  var type = String(stream.type || '').toLowerCase()
+
+  if (mode === 'native_dash' || type === 'dash') {
+    return supports('h264')
+      ? { ok: true, reason: '' }
+      : { ok: false, reason: 'DASH/H.264 не подтверждён на этом устройстве' }
+  }
+
+  if (/embed|external/.test(mode) || type === 'embed') {
+    // An embed is played by the provider's own player, not by our decoder.
+    return { ok: true, reason: '' }
+  }
+
+  if (mode === 'native_hls' || type === 'hls') {
+    var nativeHls = canPlayType('application/vnd.apple.mpegurl')
+    var hlsJs = typeof window !== 'undefined' && !!(window.Hls && window.Hls.isSupported && window.Hls.isSupported())
+
+    if (nativeHls || hlsJs) return { ok: true, reason: '' }
+
+    return { ok: false, reason: 'HLS не поддерживается: нет ни native HLS, ни hls.js' }
+  }
+
+  // Progressive MP4: the container is universal, the codec is not.
+  if (stream.videoCodec && stream.videoCodec !== 'h264' && !supports(stream.videoCodec)) {
+    return { ok: false, reason: 'видеокодек ' + stream.videoCodec + ' не поддерживается' }
+  }
+
+  if (stream.audioCodec && stream.audioCodec !== 'aac' && stream.audioCodec !== 'mp3' && !supports(stream.audioCodec)) {
+    return { ok: false, reason: 'аудиокодек ' + stream.audioCodec + ' не поддерживается' }
+  }
+
+  return { ok: true, reason: '' }
+}
+
+module.exports = {
+  CODECS: CODECS,
+  support: support,
+  supports: supports,
+  probe: probe,
+  stream: stream,
+  hasMediaSource: hasMediaSource
+}
+    });
+
+    __define("src/online/core/fallback", function (module, exports, require) {
+/**
+ * TVSMART Online - error classification for fallback.
+ *
+ * A retry only helps for a temporary network problem. Repeating an auth error,
+ * a blocked embed or an unsupported codec simply wastes the user's time and can
+ * hammer a provider, so each failure is classified once and handled once.
+ */
+'use strict'
+
+var TYPES = {
+  auth: 'auth',
+  notFound: 'not_found',
+  rateLimit: 'rate_limit',
+  server: 'server',
+  cors: 'cors',
+  timeout: 'timeout',
+  region: 'region',
+  embedBlocked: 'embed_blocked',
+  codec: 'codec',
+  expired: 'expired',
+  empty: 'empty',
+  unknown: 'unknown'
+}
+
+/**
+ * Decide what a failure is and whether it may be retried.
+ *
+ * @param {*} error an Error, a result object, or a message string
+ * @returns {{type:string, retry:boolean, resolveAgain:boolean, message:string}}
+ */
+function classify(error) {
+  var message = ''
+  var code = ''
+  var status = 0
+
+  if (error && typeof error === 'object') {
+    message = String(error.message || error.reason || error.detail || '')
+    code = String(error.code || '').toLowerCase()
+    status = Number(error.status || error.statusCode || 0)
+  }
+  else {
+    message = String(error || '')
+  }
+
+  var text = (code + ' ' + message).toLowerCase()
+
+  function result(type, retry, resolveAgain) {
+    return { type: type, retry: retry, resolveAgain: resolveAgain, message: message || reasonOf(type) }
+  }
+
+  if (/expired|истек|истёк|signed.*expire/.test(text)) return result(TYPES.expired, false, true)
+
+  if (status === 401 || status === 403 || /unauthor|forbidden|auth|token|token/.test(text)) {
+    // 403 from a media CDN is often an expired signature, not a login wall.
+    if (status === 403) return result(TYPES.auth, false, true)
+
+    return result(TYPES.auth, false, false)
+  }
+
+  if (status === 404 || /not.?found|не найден/.test(text)) return result(TYPES.notFound, false, false)
+  if (status === 429 || /too many|rate.?limit|429/.test(text)) return result(TYPES.rateLimit, true, false)
+  if (status >= 500 && status < 600) return result(TYPES.server, true, false)
+  if (/cors|access-control|opaque/.test(text)) return result(TYPES.cors, false, false)
+  if (/timeout|таймаут|timed out/.test(text)) return result(TYPES.timeout, true, false)
+  if (/region|geo|страна|регион|not available in your/.test(text)) return result(TYPES.region, false, false)
+  if (/embed|iframe|frame-ancestors|x-frame-options|встраиван/.test(text)) return result(TYPES.embedBlocked, false, false)
+  if (/codec|decode|формат|unsupported.*type|hem|h265|hevc|ac-3/.test(text)) return result(TYPES.codec, false, false)
+  if (/пуст|empty|no stream|нет поток|не вернул/.test(text)) return result(TYPES.empty, true, true)
+
+  return result(TYPES.unknown, false, false)
+}
+
+function reasonOf(type) {
+  var reasons = {
+    auth: 'требуется авторизация или доступ запрещён',
+    not_found: 'источник не найден',
+    rate_limit: 'слишком много запросов',
+    server: 'ошибка сервера источника',
+    cors: 'CORS-политика браузера',
+    timeout: 'таймаут запроса',
+    region: 'недоступно в регионе',
+    embed_blocked: 'встраивание запрещено',
+    codec: 'неподдерживаемый кодек или формат',
+    expired: 'ссылка устарела',
+    empty: 'источник не вернул поток',
+    unknown: 'неизвестная ошибка'
+  }
+
+  return reasons[type] || reasons.unknown
+}
+
+module.exports = {
+  TYPES: TYPES,
+  classify: classify,
+  reasonOf: reasonOf
+}
+    });
+
+    __define("src/online/playback/native", function (module, exports, require) {
+/**
+ * TVSMART Online - native playback and the playback dispatcher.
+ *
+ * Native playback keeps using Lampa's own player (Lampa.Player.play) so the
+ * user keeps the familiar controls, subtitles, timeline and quality panel.
+ *
+ * The dispatcher (`open`) is the only place that decides which component runs:
+ *
+ *   native_mp4 / native_hls / native_dash  -> Lampa.Player.play
+ *   vk_embed / partner_embed               -> vk-embed.js (iframe layer)
+ *   external                               -> external.js (official page)
+ *
+ * A failed dispatch never opens a second, unrelated player.
+ *
+ * NOTE ON MODULE GRAPH: this module must not require ../player.js. player.js
+ * requires this file to dispatch playback, and a cycle would hand one of the
+ * two a half-initialised exports object (which is exactly how
+ * "player.play is not a function" happens). Everything native playback needs
+ * is implemented here; player.js only records the session.
+ */
+'use strict'
+
+var util = require("src/online/core/util")
+var store = require("src/online/core/store")
+var resolver = require("src/online/core/resolver")
+var manifest = require("src/online/core/manifest")
+var storeModule = require("src/online/core/store")
+var router = require("src/online/playback/router")
+var embed = require("src/online/playback/vk-embed")
+var rutubeEmbed = require("src/online/playback/rutube-embed")
+var external = require("src/online/playback/external")
+
+function playerReady() {
+  return !!(typeof window !== 'undefined' && window.Lampa && window.Lampa.Player &&
+    util.isFunction(window.Lampa.Player.play))
+}
+
+function notify(message, style) {
+  try {
+    if (window.Lampa && window.Lampa.Noty) {
+      window.Lampa.Noty.show(util.esc(message), { style: style || 'info', time: style === 'error' ? 6000 : 3500 })
+    }
+  }
+  catch (e) { /* ignore */ }
+}
+
+function buildQuality(streams, chosen) {
+  return manifest.qualityMap(streams || [], chosen)
+}
+
+function resumeOf(item) {
+  if (!item || !store.saveProgressEnabled()) return null
+
+  var entry = store.historyGet(item.provider, item.id)
+
+  if (!entry) return null
+  if (!entry.position || entry.position < 10) return null
+  if (entry.duration && entry.position > entry.duration - 10) return null
+
+  return entry
+}
+
+/**
+ * Build the Lampa.Player.play payload.
+ *
+ * @param {object} item
+ * @param {object} stream
+ * @param {object} options {streams, card, resume}
+ * @returns {{data:object, resume:number, card:object}}
+ */
+function nativePayload(item, stream, options) {
+  options = options || {}
+
+  var entry = options.resume === false ? null : resumeOf(item)
+  var resume = options.resume === false ? 0 : (entry ? entry.position : 0)
+  var card = options.card || (item && item.card) || null
+
+  var data = {
+    url: stream.url,
+    title: (item && item.title) || 'TVSMART',
+    quality: buildQuality(options.streams || [stream], stream)
+  }
+
+  if (!data.quality) delete data.quality
+
+  if (card && card.id) {
+    data.card = card
+
+    try {
+      if (window.Lampa.Timeline && window.Lampa.Timeline.link) {
+        data.timeline = window.Lampa.Timeline.link(card, item.season, item.episode) || {}
+      }
+    }
+    catch (e) { /* ignore */ }
+  }
+
+  if (!data.timeline) data.timeline = {}
+
+  if (resume > 0) data.timeline.time = resume
+
+  if (util.isArray(stream.subtitles) && stream.subtitles.length) data.subtitles = stream.subtitles
+  if (util.isObject(stream.headers) && Object.keys(stream.headers).length) data.headers = stream.headers
+
+  return { data: data, resume: resume, card: card }
+}
+
+/**
+ * Play a confirmed native stream through Lampa.
+ */
+function playNative(item, stream, options) {
+  options = options || {}
+
+  var info = router.classify(stream)
+
+  if (!router.isNative(info.mode)) {
+    return {
+      ok: false,
+      mode: info.mode,
+      reason: 'Поток не является нативным: ' + info.reasons.join('; ')
+    }
+  }
+
+  if (info.mode === router.MODES.NATIVE_DASH && !router.dashSupported()) {
+    return {
+      ok: false,
+      mode: info.mode,
+      reason: 'DASH не поддерживается этим устройством'
+    }
+  }
+
+  if (!playerReady()) {
+    return { ok: false, mode: info.mode, reason: 'Плеер Lampa недоступен' }
+  }
+
+  var payload = nativePayload(item, stream, options)
+
+  try {
+    window.Lampa.Player.play(payload.data)
+  }
+  catch (e) {
+    storeModule.statsFailure(stream, 0)
+    storeModule.diagPush('error', 'ошибка запуска плеера: ' + (e && e.message ? e.message : e))
+
+    return { ok: false, mode: info.mode, reason: e && e.message ? e.message : String(e) }
+  }
+
+  return {
+    ok: true,
+    mode: info.mode,
+    reason: '',
+    resume: payload.resume,
+    payload: payload.data
+  }
+}
+
+/**
+ * Open a stream through the correct playback component.
+ *
+ * @param {object} item
+ * @param {object} stream
+ * @param {object} options {streams, card, resume, force, token, onClose}
+ * @returns {Promise<{ok, mode, reason, stream}>}
+ */
+function open(item, stream, options) {
+  options = options || {}
+
+  if (!stream) {
+    return Promise.resolve({ ok: false, mode: '', reason: 'Поток не выбран' })
+  }
+
+  return resolver.resolve(stream, {
+    force: options.force === true,
+    token: options.token,
+    item: item
+  }).then(function (resolved) {
+    var info = router.classify(resolved)
+
+    if (router.isNative(info.mode)) {
+      var result = playNative(item, resolved, options)
+
+      store.diagPush('playback', 'режим ' + info.mode + ': ' + ((item && item.title) || '') +
+        (result.ok ? '' : ' — ' + result.reason))
+
+      if (result.ok) notify('Запуск: ' + ((item && item.title) || 'видео') + ' · ' + (resolved.quality || 'auto'), 'success')
+
+      return util.assign({ stream: resolved }, result)
+    }
+
+    if (router.isEmbed(info.mode)) {
+      // A RUTUBE record has its own player and its own message contract, so it
+      // gets its own component. VK and partner embeds keep the shared layer.
+      if (info.mode === router.MODES.RUTUBE_EMBED) {
+        var history = resumeOf(item)
+        var openedRutube = rutubeEmbed.open({
+          url: resolved.embedUrl,
+          pageUrl: resolved.pageUrl,
+          title: item && item.title,
+          item: item,
+          stream: resolved,
+          startTime: options.resume === false ? 0 : (history ? history.position : 0),
+          onStarted: function () {
+            store.diagPush('playback', 'RUTUBE начал воспроизведение: ' + ((item && item.title) || '') +
+              (resolved.season ? ' S' + resolved.season + 'E' + resolved.episode : ''))
+          },
+          // RUTUBE reports its own position, so TVSMART can save real progress
+          // for continue-watching instead of guessing from the duration.
+          onClose: function (reason, state) {
+            if (options.onClose) {
+              try { options.onClose(reason, state && state.position) } catch (e) { /* ignore */ }
+            }
+
+            if (item && state && state.position > 10 && store.saveProgressEnabled()) {
+              store.historySet({
+                key: store.historyKey(item.provider, item.id),
+                provider: item.provider,
+                itemId: item.id,
+                cardId: item.card && item.card.id ? item.card.id : '',
+                title: item.title,
+                streamId: resolved.id,
+                externalVideoId: resolved.externalVideoId,
+                editionId: resolved.editionId,
+                season: resolved.season,
+                episode: resolved.episode,
+                quality: resolved.quality,
+                voice: resolved.voice,
+                voiceId: resolved.voiceId,
+                poster: item.poster,
+                position: state.position,
+                duration: state.duration || resolved.duration || 0
+              })
+
+              store.diagPush('history', 'RUTUBE: прогресс ' + util.hms(state.position))
+            }
+          }
+        })
+
+        if (openedRutube) notify('RUTUBE: ' + ((item && item.title) || 'видео'))
+
+        return {
+          ok: openedRutube,
+          mode: info.mode,
+          stream: resolved,
+          reason: openedRutube ? '' : 'Не удалось открыть официальный плеер RUTUBE'
+        }
+      }
+
+      var opened = embed.open({
+        url: resolved.embedUrl,
+        pageUrl: resolved.pageUrl,
+        title: item && item.title,
+        item: item,
+        stream: resolved,
+        onClose: options.onClose
+      })
+
+      if (opened) notify('Официальный плеер: ' + ((item && item.title) || 'видео'))
+
+      return {
+        ok: opened,
+        mode: info.mode,
+        stream: resolved,
+        reason: opened ? '' : 'Не удалось открыть официальный embed-плеер'
+      }
+    }
+
+    var externalResult = external.play(resolved, item)
+
+    return {
+      ok: externalResult.ok,
+      mode: router.MODES.EXTERNAL,
+      stream: resolved,
+      reason: externalResult.reason,
+      via: externalResult.via
+    }
+  }).catch(function (error) {
+    var message = error && error.message ? error.message : String(error)
+
+    store.diagPush('error', 'воспроизведение: ' + message)
+
+    return { ok: false, mode: '', reason: message }
+  })
+}
+
+module.exports = {
+  playerReady: playerReady,
+  playNative: playNative,
+  nativePayload: nativePayload,
+  buildQuality: buildQuality,
+  resumeOf: resumeOf,
+  open: open,
+  closeEmbed: embed.close,
+  closeRutube: rutubeEmbed.close,
+  embedOpen: embed.isOpen,
+  rutubeOpen: rutubeEmbed.isOpen
+}
+    });
+
+    __define("src/online/core/stream-id", function (module, exports, require) {
+/**
+ * TVSMART Online - stream identity.
+ *
+ * Stream IDs must describe the stream, not the CDN that happened to host a
+ * demo file. The previous code hardcoded "open-bbb-hls-720p" for every Mux
+ * rendition, which made it impossible to tell two different films apart.
+ *
+ * The ID is derived from the real coordinates of the stream:
+ *
+ *   providerId:moviId:streamId:quality:audioTrack
+ *
+ * HLS renditions keep the master playlist as their parent so the player can
+ * still use adaptive playback.
+ */
+'use strict'
+
+var util = require("src/online/core/util")
+
+function clean(value) {
+  return String(value === null || typeof value === 'undefined' ? '' : value)
+    .replace(/\s+/g, ' ')
+    .replace(/^\s+|\s+$/g, '')
+}
+
+function slug(value) {
+  return clean(value)
+    .toLowerCase()
+    .replace(/[\u0451]/g, 'е')
+    .replace(/[^a-z0-9а-я]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48)
+}
+
+function hash(value) {
+  var text = String(value || '')
+  var result = 5381
+
+  for (var i = 0; i < text.length; i++) result = ((result << 5) + result + text.charCodeAt(i)) >>> 0
+
+  return result.toString(36)
+}
+
+/**
+ * Build a stable stream id.
+ * @param {object} parts {provider, movieId, streamId, quality, audioTrack, height}
+ */
+function id(parts) {
+  parts = parts || {}
+
+  var provider = slug(parts.provider || 'unknown')
+  var movie = slug(parts.movieId || 'item')
+  var stream = slug(parts.streamId || '')
+
+  var quality = slug(parts.quality || '')
+  var audio = slug(parts.audioTrack || parts.voice || '')
+
+  var tail = stream || (quality ? 'q-' + quality : 'auto')
+
+  if (quality && stream.indexOf(quality) === -1) tail += '-' + quality
+  if (audio) tail += '-' + audio
+
+  // A short deterministic suffix keeps the ID unique even when the readable
+  // part is cut by the slug length limit.
+  var digest = hash([provider, parts.movieId || '', parts.streamId || '', quality, audio, parts.url || ''].join('|'))
+
+  return [provider, movie, tail, digest].join(':')
+}
+
+/**
+ * Derive the id of an HLS rendition from the master playlist stream.
+ * The rendition id is stable per movie/quality/audio and does not mention Mux.
+ */
+function hlsId(parts) {
+  parts = parts || {}
+
+  return id({
+    provider: parts.provider,
+    movieId: parts.movieId,
+    streamId: 'hls-' + (parts.height ? parts.height + 'p' : (parts.quality || 'auto')),
+    quality: parts.quality,
+    audioTrack: parts.audioTrack,
+    url: parts.url
+  })
+}
+
+function first() {
+  for (var i = 0; i < arguments.length; i++) {
+    var value = clean(arguments[i])
+
+    if (value) return value
+  }
+
+  return ''
+}
+
+/**
+ * Stable coordinates of a stream inside its provider.
+ *
+ * A provider may return two different videos that have the same voice, no
+ * temporary URL and no lasting page URL (VK embeds, RUTUBE records). Grouping
+ * those by "no URL" silently deletes one of them, so identity always includes
+ * the provider's own video/track coordinates when they exist.
+ *
+ * @param {object} stream
+ * @returns {string}
+ */
+function identity(stream) {
+  stream = stream || {}
+
+  return [
+    first(stream.itemId, stream.item_id, stream.movieId),
+    first(stream.externalVideoId, stream.external_video_id, stream.externalId, stream.external_id),
+    first(stream.editionId, stream.edition_id, 'original'),
+    first(stream.season),
+    first(stream.episode),
+    first(stream.streamId, stream.stream_id, stream.id),
+    first(stream.quality),
+    first(stream.voiceId, stream.voice_id, stream.audioTrack, stream.voice)
+  ].join('/')
+}
+
+/**
+ * Group key used for deduplication.
+ *
+ * Two rules, in order:
+ *   1. The same playable address from the same provider with the same voice is
+ *      one stream, however the provider formatted its own ID.
+ *   2. Without an address, identity comes from provider video coordinates.
+ *      Two VK videos (-1_2 and -1_3) or two RUTUBE records stay distinct even
+ *      when both have no URL and the same voice.
+ */
+function dedupeKey(stream) {
+  if (!stream) return ''
+
+  var provider = first(stream.provider, stream.providerId, stream.provider_id)
+  var voice = voiceKey(stream)
+  var url = first(stream.url)
+  var embed = first(stream.embedUrl, stream.embed_url)
+
+  if (url) return ['url', provider, url, voice].join('|')
+  if (embed) return ['embed', provider, embed, voice].join('|')
+
+  return ['id', provider, identity(stream)].join('|')
+}
+
+/**
+ * Voice identity used in grouping.
+ *
+ * An absent voice and the label "Оригинал" are the same track: the catalog
+ * leaves the field empty for a single original audio track, while exported
+ * streams spell it out. Treating them as different tracks produced two entries
+ * for the same URL - and two rows in the quality map.
+ *
+ * @param {object} stream
+ * @returns {string}
+ */
+function voiceKey(stream) {
+  var value = first(stream.voiceId, stream.voice_id, stream.audioTrack, stream.voice)
+
+  if (!value) return 'original'
+
+  var text = clean(value).toLowerCase()
+
+  if (/^(оригинал|original|оригинальная дорожка|original audio)$/.test(text)) return 'original'
+
+  return text
+}
+
+module.exports = {
+  id: id,
+  hlsId: hlsId,
+  slug: slug,
+  hash: hash,
+  dedupeKey: dedupeKey,
+  voiceKey: voiceKey,
+  identity: identity
+}
+    });
+
     __define("src/online/core/manifest", function (module, exports, require) {
 /**
  * TVSMART Online - HLS manifest helpers.
@@ -5051,26 +10842,153 @@ function parseMedia(text) {
   }
 }
 
+function qualityLabelOf(stream) {
+  var label = util.qualityLabel(util.qualityRank(stream.quality))
+
+  if (label === 'auto') label = stream.quality || 'auto'
+
+  return label
+}
+
 /**
- * Quality map for Lampa.Player.play({quality}).
- * Lampa shows this list in its own player panel and switches streams there.
+ * Label for one rendition inside its family.
+ *
+ * Two files can report heights that round to the same label (368 and 360 both
+ * become "360p"). Using the label alone would silently drop one of them from the
+ * quality map. The smallest distinct height is appended only when a sibling in
+ * the same family already owns the plain label.
+ *
+ * @param {object} stream
+ * @param {object} used map of already assigned labels in this family
+ * @returns {string}
  */
-function qualityMap(streams) {
-  var map = {}
-  var count = 0
+function labelFor(stream, used) {
+  var label = qualityLabelOf(stream)
+
+  if (!used[label]) return label
+
+  var height = Number(stream.height) || util.qualityRank(stream.quality)
+
+  if (!height) return label + ' · ' + (stream.quality || 'variant')
+
+  var distinct = label + ' · ' + height + 'p'
+
+  return used[distinct] ? label + ' · ' + (stream.quality || height + 'p') : distinct
+}
+
+function groupKeyOf(stream) {
+  return [
+    stream.provider || '',
+    stream.itemId || stream.item_id || '',
+    stream.editionId || stream.edition_id || 'original',
+    stream.season || 0,
+    stream.episode || 0,
+    stream.voiceId || stream.voice_id || util.normalizeTitle(stream.voice || '')
+  ].join('|')
+}
+
+/**
+ * Split streams into independent quality families.
+ *
+ * A quality switch inside Lampa must never move the user to another provider,
+ * another voice, another film or another edition. Each family is therefore
+ * provider + item + edition + episode + voice, and its labels point only at
+ * streams from that family.
+ *
+ * @param {Array} streams
+ * @returns {Array} [{key, provider, itemId, voice, streams: [{label, height, url, stream}]}]
+ */
+function qualityGroups(streams) {
+  var order = []
+  var buckets = {}
+  var usedLabels = {}
 
   for (var i = 0; i < (streams || []).length; i++) {
     var stream = streams[i]
 
     if (!stream || !stream.url) continue
 
-    var label = util.qualityLabel(util.qualityRank(stream.quality))
+    var key = groupKeyOf(stream)
 
-    if (label === 'auto') label = stream.quality || 'auto'
+    if (!buckets[key]) {
+      buckets[key] = {
+        key: key,
+        provider: stream.provider || '',
+        itemId: stream.itemId || stream.item_id || '',
+        editionId: stream.editionId || stream.edition_id || 'original',
+        season: Number(stream.season) || 0,
+        episode: Number(stream.episode) || 0,
+        voice: stream.voice || '',
+        voiceId: stream.voiceId || stream.voice_id || '',
+        streams: []
+      }
 
-    if (map[label]) continue
+      usedLabels[key] = {}
+      order.push(key)
+    }
 
-    map[label] = stream.url
+    var label = labelFor(stream, usedLabels[key])
+
+    usedLabels[key][label] = true
+
+    buckets[key].streams.push({
+      label: label,
+      height: util.qualityRank(stream.quality),
+      url: stream.url,
+      stream: stream
+    })
+  }
+
+  var groups = []
+
+  for (var g = 0; g < order.length; g++) {
+    var group = buckets[order[g]]
+
+    group.streams.sort(function (a, b) {
+      return (b.height || 0) - (a.height || 0)
+    })
+
+    // Only a family with more than one distinct label can offer a switch.
+    var labels = {}
+
+    for (var s = 0; s < group.streams.length; s++) labels[group.streams[s].label] = true
+
+    if (Object.keys(labels).length > 1) groups.push(group)
+  }
+
+  return groups
+}
+
+/**
+ * Quality map for Lampa.Player.play({quality}).
+ *
+ * Lampa shows this list in its own player panel and switches streams there.
+ * Returns null unless there is more than one quality *of the same stream*
+ * (same provider, film, edition, episode and voice).
+ *
+ * @param {Array} streams all streams offered for the current film
+ * @param {object} chosen the stream actually being played (anchors the family)
+ */
+function qualityMap(streams, chosen) {
+  var family = chosen && chosen.url ? groupKeyOf(chosen) : ''
+  var groups = qualityGroups(streams)
+  var group = null
+
+  for (var i = 0; i < groups.length; i++) {
+    if (family ? groups[i].key === family : (!group && groups[i].streams.length)) group = groups[i]
+  }
+
+  if (!group) return null
+
+  var map = {}
+  var count = 0
+
+  for (var j = 0; j < group.streams.length; j++) {
+    var entry = group.streams[j]
+
+    if (map[entry.label]) continue
+
+    map[entry.label] = entry.url
     count++
   }
 
@@ -5082,7 +11000,2055 @@ module.exports = {
   parseMaster: parseMaster,
   parseMedia: parseMedia,
   resolveUrl: resolveUrl,
-  qualityMap: qualityMap
+  qualityMap: qualityMap,
+  qualityGroups: qualityGroups
+}
+    });
+
+    __define("src/online/core/catalog-schema", function (module, exports, require) {
+/**
+ * TVSMART Online - catalog v2 (with v1 migration and item-level validation).
+ *
+ * v1 was a flat {schema:1, items:[{streams:[...]}]} file. v2 separates a film
+ * from its sources so one film can have several qualities, providers and
+ * playback modes without turning into several cards.
+ *
+ *   {
+ *     schema: 2,
+ *     items: [{
+ *       id, title, original_title, year, type, runtime,
+ *       imdb_id, tmdb_id, kinopoisk_id, genres, sources: [{
+ *         id, provider, external_id, playback_mode, page_url, quality,
+ *         language, verified, checked_at, monetization, url, embed_url, height
+ *       }]
+ *     }]
+ *   }
+ *
+ * Validation never rejects the whole catalog for one bad entry: invalid items
+ * are dropped and reported, valid ones stay. A v1 file is migrated in place on
+ * read, so old catalogs keep working.
+ */
+'use strict'
+
+var util = require("src/online/core/util")
+
+var SCHEMA = 2
+
+var MODES = ['native_mp4', 'native_hls', 'native_dash', 'vk_embed', 'partner_embed', 'external']
+
+var LIMITS = {
+  title: 300,
+  text: 4000,
+  sources: 80
+}
+
+function text(value, max) {
+  return String(value === null || typeof value === 'undefined' ? '' : value)
+    .replace(/\s+/g, ' ')
+    .replace(/^\s+|\s+$/g, '')
+    .slice(0, max || LIMITS.text)
+}
+
+function yearOf(value) {
+  var match = String(value || '').match(/(1[89][0-9]{2}|20[0-9]{2}|21[0-9]{2})/)
+
+  return match ? parseInt(match[1], 10) : 0
+}
+
+function idOf(value, fallback) {
+  var textValue = text(value, 120).toLowerCase()
+
+  if (textValue) return textValue.replace(/[^a-z0-9._-]+/g, '-')
+
+  return fallback || ''
+}
+
+function isHttps(value) {
+  return /^https:\/\//i.test(String(value || ''))
+}
+
+function modeOf(source) {
+  var mode = text(source && (source.playback_mode || source.playbackMode || source.mode), 40).toLowerCase()
+
+  if (MODES.indexOf(mode) > -1) return mode
+
+  var url = String(source && (source.url || '') || '')
+  var embed = String(source && (source.embed_url || source.embedUrl || '') || '')
+
+  if (embed) return /vk(video)?\.(com|ru)/i.test(embed) ? 'vk_embed' : 'partner_embed'
+
+  var ext = util.extensionOf(url)
+
+  if (ext === 'm3u8') return 'native_hls'
+  if (ext === 'mpd') return 'native_dash'
+  if (ext === 'mp4' || ext === 'm4v' || ext === 'webm') return 'native_mp4'
+
+  return 'external'
+}
+
+function normalizeSource(raw, itemId, index) {
+  var source = raw || {}
+  var url = text(source.url, 2000)
+  var embed = text(source.embed_url || source.embedUrl, 2000)
+  var page = text(source.page_url || source.pageUrl || source.source_url, 2000)
+
+  var mode = modeOf({ playback_mode: source.playback_mode, url: url, embed_url: embed })
+
+  if (mode === 'external' && !page && !url) return null
+  if (mode !== 'external' && !url && !embed) return null
+  if (url && !isHttps(url)) return null
+  if (embed && !isHttps(embed)) return null
+
+  return {
+    id: idOf(source.id, itemId + '-s' + (index + 1)),
+    provider: text(source.provider, 60) || 'archive',
+    external_id: text(source.external_id, 200),
+    playback_mode: mode,
+    page_url: page,
+    url: url,
+    embed_url: embed,
+    quality: text(source.quality, 20),
+    height: parseInt(source.height, 10) || util.qualityRank(source.quality),
+    language: text(source.language, 12) || 'ru',
+    voice: text(source.voice, 80) || '',
+    verified: source.verified === true,
+    checked_at: text(source.checked_at, 40),
+    monetization: source.monetization === true,
+    rights_status: text(source.rights_status, 40) || 'pending',
+    license: text(source.license, 120),
+    license_url: text(source.license_url || source.licenseUrl, 500),
+    author: text(source.author, 300),
+    note: text(source.note, 500),
+    file: text(source.file, 500),
+    duration: parseInt(source.duration, 10) || 0
+  }
+}
+
+/**
+ * Normalize one item, validating and dropping the invalid bits.
+ * @returns {object|null}
+ */
+function normalizeItem(raw, index) {
+  if (!raw || typeof raw !== 'object') return null
+
+  var title = text(raw.title, LIMITS.title)
+
+  if (!title) return null
+
+  var id = idOf(raw.id, 'item-' + (index + 1))
+
+  if (!id) return null
+
+  var type = text(raw.type, 20)
+
+  var item = {
+    id: id,
+    title: title,
+    original_title: text(raw.original_title, LIMITS.title),
+    year: yearOf(raw.year),
+    type: type === 'serial' ? 'serial' : (type === 'short' ? 'short' : 'movie'),
+    runtime: parseInt(raw.runtime, 10) || 0,
+    imdb_id: text(raw.imdb_id, 40),
+    tmdb_id: text(raw.tmdb_id, 40),
+    kinopoisk_id: text(raw.kinopoisk_id, 40),
+    genres: util.isArray(raw.genres) ? raw.genres.map(function (g) { return text(g, 60) }).filter(Boolean) : [],
+    description: text(raw.description, LIMITS.text),
+    poster: isHttps(raw.poster) ? text(raw.poster, 1000) : '',
+    sources: []
+  }
+
+  var rawSources = []
+
+  if (util.isArray(raw.sources)) rawSources = raw.sources
+  else if (util.isArray(raw.streams)) rawSources = raw.streams
+
+  for (var i = 0; i < rawSources.length && i < LIMITS.sources; i++) {
+    var source = normalizeSource(rawSources[i], id, i)
+
+    if (source) item.sources.push(source)
+  }
+
+  if (!item.sources.length) return null
+
+  // Older v1 fields were stored once per item: lift them onto sources.
+  if (raw.license || raw.license_url || raw.author) {
+    for (var s = 0; s < item.sources.length; s++) {
+      if (!item.sources[s].license) item.sources[s].license = text(raw.license, 120)
+      if (!item.sources[s].license_url) item.sources[s].license_url = text(raw.license_url || raw.licenseUrl, 500)
+      if (!item.sources[s].author) item.sources[s].author = text(raw.author, 300)
+    }
+  }
+
+  if (!item.description && raw.description) item.description = text(raw.description, LIMITS.text)
+
+  return item
+}
+
+/**
+ * Migrate a v1 item: flat `streams` become `sources`, hls flag is honoured.
+ */
+function migrateV1Item(raw, index) {
+  var streams = util.isArray(raw.streams) ? raw.streams : []
+  var sources = []
+
+  for (var i = 0; i < streams.length; i++) {
+    var stream = util.assign({}, streams[i])
+
+    stream.provider = raw.provider || stream.provider || 'archive'
+    stream.playback_mode = stream.type === 'hls' ? 'native_hls' : (stream.type === 'dash' ? 'native_dash' : 'native_mp4')
+    stream.page_url = raw.source_url || raw.sourceUrl || ''
+    stream.license = raw.license || stream.license || ''
+    stream.license_url = raw.license_url || ''
+    stream.author = raw.author || ''
+
+    // A v1 HLS item bundled a Mux master; the actual renditions are resolved
+    // at runtime, not stored as separate items.
+    if (raw.hls === true && stream.type === 'hls') stream.playback_mode = 'native_hls'
+
+    sources.push(stream)
+  }
+
+  return normalizeItem(util.assign({}, raw, { sources: sources, streams: [] }), index)
+}
+
+/**
+ * Parse and validate an arbitrary catalog document.
+ *
+ * @param {object} data
+ * @returns {{ok, schema, items, errors, warnings, migrated}}
+ */
+function parse(data) {
+  var errors = []
+  var warnings = []
+  var items = []
+
+  if (!data || typeof data !== 'object') {
+    return { ok: false, schema: 0, items: [], errors: ['каталог не является объектом'], warnings: warnings, migrated: false }
+  }
+
+  if (!util.isArray(data.items)) {
+    return { ok: false, schema: Number(data.schema) || 0, items: [], errors: ['нет массива items'], warnings: warnings, migrated: false }
+  }
+
+  var schema = Number(data.schema) || 1
+  var migrated = false
+
+  for (var i = 0; i < data.items.length; i++) {
+    var raw = data.items[i]
+    var item
+
+    try {
+      item = schema >= 2 ? normalizeItem(raw, i) : migrateV1Item(raw, i)
+    }
+    catch (e) {
+      errors.push('запись ' + i + ': ' + (e && e.message ? e.message : e))
+      continue
+    }
+
+    if (!item) {
+      var label = raw && raw.id ? raw.id : '#' + i
+
+      if (schema >= 2) errors.push('запись ' + label + ' пропущена: нет названия или валидных источников')
+      else {
+        errors.push('запись ' + label + ' пропущена: нет названия или валидных потоков')
+        migrated = true
+      }
+
+      continue
+    }
+
+    // Deduplicate by id: the first definition wins and the duplicate is noted.
+    var duplicate = false
+
+    for (var j = 0; j < items.length; j++) {
+      if (items[j].id === item.id) duplicate = true
+    }
+
+    if (duplicate) {
+      warnings.push('дубликат id ' + item.id + ' пропущен')
+      continue
+    }
+
+    if (schema < 2) migrated = true
+
+    items.push(item)
+  }
+
+  return {
+    ok: items.length > 0,
+    schema: schema,
+    items: items,
+    errors: errors,
+    warnings: warnings,
+    migrated: migrated
+  }
+}
+
+/**
+ * Serialize items back to a v2 document.
+ */
+function serialize(items, extra) {
+  var normalized = []
+
+  for (var i = 0; i < (items || []).length; i++) {
+    var item = normalizeItem(items[i], i)
+
+    if (item) normalized.push(item)
+  }
+
+  return util.assign({
+    schema: SCHEMA,
+    updated: new Date().toISOString().slice(0, 10),
+    items: normalized
+  }, extra || {})
+}
+
+/**
+ * Count helpers for reports.
+ */
+function stats(items) {
+  var sources = 0
+  var byProvider = {}
+  var byMode = {}
+  var verified = 0
+
+  for (var i = 0; i < (items || []).length; i++) {
+    var list = items[i].sources || []
+
+    sources += list.length
+
+    for (var j = 0; j < list.length; j++) {
+      var source = list[j]
+
+      byProvider[source.provider] = (byProvider[source.provider] || 0) + 1
+      byMode[source.playback_mode] = (byMode[source.playback_mode] || 0) + 1
+      if (source.verified) verified++
+    }
+  }
+
+  return {
+    items: (items || []).length,
+    sources: sources,
+    verified: verified,
+    byProvider: byProvider,
+    byMode: byMode
+  }
+}
+
+module.exports = {
+  SCHEMA: SCHEMA,
+  MODES: MODES,
+  parse: parse,
+  serialize: serialize,
+  normalizeItem: normalizeItem,
+  normalizeSource: normalizeSource,
+  stats: stats,
+  yearOf: yearOf,
+  idOf: idOf
+}
+    });
+
+    __define("src/online/core/archive", function (module, exports, require) {
+/**
+ * TVSMART Online - archive.org helpers.
+ *
+ * Only the documented public endpoints are used:
+ *   https://archive.org/metadata/<identifier>
+ *   https://archive.org/advancedsearch.php
+ *   https://archive.org/download/<identifier>/<file>
+ *
+ * Nothing is invented: a stream exists only if a real MP4 file with a verified
+ * height exists in the item's metadata.
+ */
+'use strict'
+
+var util = require("src/online/core/util")
+
+var METADATA_URL = 'https://archive.org/metadata/'
+var DOWNLOAD_BASE = 'https://archive.org/download/'
+var DETAILS_BASE = 'https://archive.org/details/'
+
+function metadataUrl(identifier) {
+  return METADATA_URL + encodeURIComponent(identifier)
+}
+
+function detailsUrl(identifier) {
+  return DETAILS_BASE + encodeURIComponent(identifier)
+}
+
+function downloadUrl(identifier, name) {
+  return DOWNLOAD_BASE + encodeURIComponent(identifier) + '/' + String(name || '').split('/').map(encodeURIComponent).join('/')
+}
+
+function posterUrl(identifier) {
+  return 'https://archive.org/services/img/' + encodeURIComponent(identifier)
+}
+
+function lengthOf(file) {
+  var length = parseFloat(file && (file.length || file.duration))
+
+  if (isNaN(length)) {
+    // Some items report "HH:MM:SS" in the length field.
+    var match = String(file && file.length || '').match(/^(\d+):(\d{1,2}):(\d{1,2}(?:\.\d+)?)$/)
+
+    if (match) length = parseInt(match[1], 10) * 3600 + parseInt(match[2], 10) * 60 + parseFloat(match[3])
+  }
+
+  return isFinite(length) ? Math.round(length) : 0
+}
+
+function heightOf(file) {
+  var height = parseInt(file && file.height, 10)
+
+  if (height) return height
+
+  var name = String(file && file.name || '')
+  var match = name.match(/(\d{3,4})p/i)
+
+  return match ? parseInt(match[1], 10) : 0
+}
+
+function widthOf(file) {
+  return parseInt(file && file.width, 10) || 0
+}
+
+function isMp4(file) {
+  return /\.mp4$/i.test(String(file && file.name || ''))
+}
+
+/**
+ * Pick the best MP4 rendition per height. The same film often has several
+ * files that report the same resolution; only the largest is kept.
+ */
+function renditions(files) {
+  var byHeight = {}
+  var list = []
+
+  for (var i = 0; i < (files || []).length; i++) {
+    var file = files[i]
+
+    if (!isMp4(file)) continue
+
+    var height = heightOf(file)
+
+    if (!height) continue
+
+    var length = lengthOf(file)
+
+    if (!length) continue
+
+    var candidate = {
+      file: file.name,
+      height: height,
+      width: widthOf(file),
+      duration: length,
+      size: Number(file.size) || 0,
+      source: String(file.source || 'original')
+    }
+
+    var key = String(height)
+
+    if (!byHeight[key] || candidate.size > byHeight[key].size) byHeight[key] = candidate
+  }
+
+  for (var k in byHeight) {
+    if (Object.prototype.hasOwnProperty.call(byHeight, k)) list.push(byHeight[k])
+  }
+
+  list.sort(function (a, b) {
+    return b.height - a.height
+  })
+
+  return list
+}
+
+function licenseOf(metadata) {
+  var meta = metadata || {}
+  var url = String(meta.licenseurl || '').replace(/^http:/, 'https:')
+
+  return {
+    url: url,
+    name: licenseName(url)
+  }
+}
+
+function licenseName(url) {
+  var text = String(url || '').toLowerCase()
+
+  if (!text) return ''
+  if (text.indexOf('publicdomain/zero') > -1) return 'CC0 1.0'
+  if (text.indexOf('publicdomain/mark') > -1) return 'Public Domain Mark 1.0'
+  if (text.indexOf('/publicdomain/') > -1) return 'Public Domain'
+  if (text.indexOf('by-sa') > -1) return 'CC BY-SA'
+  if (text.indexOf('by-sa') > -1) return 'CC BY-SA'
+  if (text.indexOf('by-nc-nd') > -1) return 'CC BY-NC-ND'
+  if (text.indexOf('by-nc-sa') > -1) return 'CC BY-NC-SA'
+  if (text.indexOf('by-nc') > -1) return 'CC BY-NC'
+  if (text.indexOf('by-nd') > -1) return 'CC BY-ND'
+  if (text.indexOf('/by/') > -1) return 'CC BY'
+
+  return ''
+}
+
+function creatorOf(metadata) {
+  var creator = metadata && metadata.creator
+
+  if (util.isArray(creator)) return creator.join(', ')
+  if (typeof creator === 'string') return creator
+
+  return ''
+}
+
+function yearOf(metadata) {
+  var meta = metadata || {}
+  var source = String(meta.date || meta.year || meta.publicdate || '')
+  var match = source.match(/(1[89][0-9]{2}|20[0-9]{2}|21[0-9]{2})/)
+
+  return match ? parseInt(match[1], 10) : 0
+}
+
+function languageOf(metadata) {
+  var language = metadata && metadata.language
+
+  if (util.isArray(language)) language = language[0]
+
+  return String(language || '').toLowerCase()
+}
+
+/**
+ * Turn metadata into a neutral film candidate (no provider fields yet).
+ */
+function toFilm(identifier, data) {
+  var meta = (data && data.metadata) || {}
+  var files = (data && data.files) || []
+  var versions = renditions(files)
+
+  return {
+    identifier: identifier,
+    title: String(meta.title || identifier).replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, ''),
+    year: yearOf(meta),
+    duration: versions.length ? versions[0].duration : 0,
+    creator: creatorOf(meta),
+    license: licenseOf(meta),
+    rights: String(meta.rights || ''),
+    language: languageOf(meta),
+    description: String(meta.description || '').replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '').slice(0, 1200),
+    subject: util.isArray(meta.subject) ? meta.subject.join(', ') : String(meta.subject || ''),
+    pageUrl: detailsUrl(identifier),
+    poster: posterUrl(identifier),
+    versions: versions
+  }
+}
+
+/**
+ * Stable stream rows for a film candidate. One row per real rendition.
+ * HLS renditions of the same item keep the master URL as their parent.
+ */
+function streamsOf(film) {
+  var list = []
+  var versions = (film && film.versions) || []
+
+  for (var i = 0; i < versions.length; i++) {
+    var version = versions[i]
+
+    list.push({
+      url: downloadUrl(film.identifier, version.file),
+      type: 'mp4',
+      quality: util.qualityLabel(version.height),
+      height: version.height,
+      width: version.width,
+      duration: version.duration,
+      size: version.size,
+      voice: 'Оригинал',
+      voiceLang: film.language === 'russian' || film.language === 'rus' ? 'ru' : (film.language || 'en').slice(0, 2),
+      original: true,
+      ads: false,
+      source: 'archive.org',
+      file: version.file
+    })
+  }
+
+  return list
+}
+
+module.exports = {
+  metadataUrl: metadataUrl,
+  detailsUrl: detailsUrl,
+  downloadUrl: downloadUrl,
+  posterUrl: posterUrl,
+  renditions: renditions,
+  licenseOf: licenseOf,
+  licenseName: licenseName,
+  creatorOf: creatorOf,
+  yearOf: yearOf,
+  languageOf: languageOf,
+  toFilm: toFilm,
+  streamsOf: streamsOf,
+  lengthOf: lengthOf,
+  heightOf: heightOf,
+  isMp4: isMp4
+}
+    });
+
+    __define("src/online/core/vk-api", function (module, exports, require) {
+/**
+ * TVSMART Online - VK video primitives.
+ *
+ * Verified against the live VK API on 2026-12-13:
+ *
+ *   - an ANONYMOUS token can be obtained with a POST to
+ *     login.vk.com/?act=get_anonym_token using VK's public web client
+ *     (client_id 6287487). The token is valid ~24 h and grants
+ *     video_anonymous.
+ *   - with that token `video.get`, `video.search` (vkvideo) and
+ *     `utils.resolveScreenName` return real data;
+ *   - `video.get` returns `files.mp4_2160 … mp4_144` and `files.hls`, i.e.
+ *     real playable MP4/HLS URLs with an expiry, plus a `player` embed URL
+ *     that plays the full film (verified: 5659 s, 1280×720, seek works).
+ *
+ * The token endpoint and the API send NO `Access-Control-Allow-Origin`, so a
+ * plugin running in a Lampa page cannot call them directly. The browser
+ * transport that DOES work is JSONP (callback=...), but the API then demands a
+ * token in the URL — and the token can only be minted server-side.
+ *
+ * Therefore VK discovery is performed at build time (tools/import-vk.js and
+ * tools/build-vk-index.js) and published as static JSON on GitHub Pages, the
+ * same pattern as RUTUBE. This module holds the pure functions both the
+ * builder and the browser provider share: URL parsing, file selection and
+ * item normalisation. It never contains a token.
+ *
+ * SECURITY NOTES
+ * --------------
+ *   - No client_secret and no token are written to this file. The builder
+ *     reads them from the environment or from its own local constant, and the
+ *     published index contains only metadata and public video coordinates.
+ *   - The `hash` in an embed URL is a PUBLIC access key that VK includes in
+ *     `video.get` for public videos; it is not a user credential.
+ */
+'use strict'
+
+/* ------------------------------------------------------------------ */
+/* URL parsing                                                        */
+/* ------------------------------------------------------------------ */
+
+var HOSTS = [
+  'vk.com',
+  'm.vk.com',
+  'vkvideo.ru',
+  'm.vkvideo.ru'
+]
+
+function isVkHost(host) {
+  var value = String(host || '').toLowerCase()
+
+  if (!value) return false
+
+  for (var i = 0; i < HOSTS.length; i++) {
+    if (value === HOSTS[i]) return true
+    if (value.slice(-(HOSTS[i].length + 1)) === '.' + HOSTS[i]) return true
+  }
+
+  return false
+}
+
+/**
+ * Parse a public VK video URL.
+ * Supported (verified real forms):
+ *   https://vk.com/video-20286388_456239942
+ *   https://vkvideo.ru/video-20286388_456239942
+ *   https://vk.com/video_ext.php?oid=-20286388&id=456239942&hash=...
+ *   https://vk.com/video?z=video-20286388_456239942
+ *   -20286388_456239942 (bare)
+ *
+ * @returns {null|{owner_id:string, video_id:string, access_hash:string,
+ *   page_url:string, embed_url:string, canonical_key:string}}
+ */
+function parse(url) {
+  var text = String(url === null || typeof url === 'undefined' ? '' : url)
+    .replace(/^\s+|\s+$/g, '')
+
+  if (!text) return null
+
+  // Bare "owner_id_video_id" or "video-123_456".
+  var bare = text.match(/^(?:video)?(-?\d+)_(\d+)$/)
+
+  if (bare) return build(bare[1], bare[2], '')
+
+  // video_ext.php?oid=..&id=..&hash=..
+  if (/video_ext\.php/i.test(text)) {
+    var oid = text.match(/[?&]oid=(-?\d+)/)
+    var vid = text.match(/[?&]id=(\d+)/)
+    var hash = text.match(/[?&]hash=([a-f0-9]+)/i)
+
+    if (!oid || !vid) return null
+
+    return build(oid[1], vid[1], hash ? hash[1] : '')
+  }
+
+  var urlMatch = text.match(/^https?:\/\/([^\/?#]+)/i)
+
+  if (!urlMatch) return null
+  if (!isVkHost(urlMatch[1])) return null
+
+  // video?z=video-1_2 or ?oid=&id=
+  var z = text.match(/[?&]z=video(-?\d+)_(\d+)/)
+
+  if (z) return build(z[1], z[2], '')
+
+  var queryOwner = text.match(/[?&]oid=(-?\d+)/)
+  var queryVideo = text.match(/[?&]id=(\d+)/)
+
+  if (queryOwner && queryVideo && /\/video/i.test(text)) return build(queryOwner[1], queryVideo[1], '')
+
+  // /video-20286388_456239942 or /video-20286388_456239942?...&hash=
+  var direct = text.match(/\/video(-?\d+)_(\d+)/)
+
+  if (direct) {
+    var directHash = text.match(/[?&]hash=([a-f0-9]+)/i)
+
+    return build(direct[1], direct[2], directHash ? directHash[1] : '')
+  }
+
+  return null
+}
+
+function build(ownerId, videoId, hash) {
+  var owner = String(parseInt(ownerId, 10))
+  var video = String(parseInt(videoId, 10))
+
+  if (!owner || !video) return null
+
+  var canonical = owner + '_' + video
+  var embed = 'https://vk.com/video_ext.php?oid=' + owner + '&id=' + video
+
+  if (hash) embed += '&hash=' + hash
+
+  return {
+    owner_id: owner,
+    video_id: video,
+    access_hash: hash || '',
+    page_url: 'https://vk.com/video' + owner + '_' + video,
+    embed_url: embed,
+    canonical_key: 'vk:' + canonical
+  }
+}
+
+/**
+ * Build the official embed URL. Without a public access hash VK may refuse to
+ * play, which is why the index stores the hash harvested at build time.
+ */
+function embedUrl(ownerId, videoId, hash) {
+  var url = 'https://vk.com/video_ext.php?oid=' + encodeURIComponent(ownerId) +
+    '&id=' + encodeURIComponent(videoId)
+
+  if (hash) url += '&hash=' + encodeURIComponent(hash)
+
+  return url
+}
+
+function pageUrl(ownerId, videoId) {
+  return 'https://vk.com/video' + String(ownerId) + '_' + String(videoId)
+}
+
+/* ------------------------------------------------------------------ */
+/* Files -> streams                                                   */
+/* ------------------------------------------------------------------ */
+
+// Highest first. The label is the real height VK reports for that file.
+var FILE_QUALITIES = [
+  { key: 'mp4_2160', quality: '2160p', height: 2160 },
+  { key: 'mp4_1440', quality: '1440p', height: 1440 },
+  { key: 'mp4_1080', quality: '1080p', height: 1080 },
+  { key: 'mp4_720', quality: '720p', height: 720 },
+  { key: 'mp4_480', quality: '480p', height: 480 },
+  { key: 'mp4_360', quality: '360p', height: 360 },
+  { key: 'mp4_240', quality: '240p', height: 240 },
+  { key: 'mp4_144', quality: '144p', height: 144 }
+]
+
+/**
+ * Turn a VK `video.get` item's `files` object into a quality list.
+ * A file is only reported when its URL is a real https media URL.
+ *
+ * @param {object} files video.files
+ * @returns {Array<{quality, height, url, type}>}
+ */
+function filesOf(files) {
+  var out = []
+
+  if (!files) return out
+
+  for (var i = 0; i < FILE_QUALITIES.length; i++) {
+    var entry = FILE_QUALITIES[i]
+    var url = files[entry.key]
+
+    if (!url || typeof url !== 'string') continue
+    if (!/^https:\/\//.test(url)) continue
+
+    out.push({
+      quality: entry.quality,
+      height: entry.height,
+      url: url,
+      type: 'mp4'
+    })
+  }
+
+  // HLS is kept as an adaptive option, never above a concrete MP4: adaptive
+  // playback is not measurable on every TV.
+  if (files.hls && /^https:\/\//.test(files.hls)) {
+    out.push({ quality: 'auto', height: 0, url: files.hls, type: 'hls' })
+  }
+
+  return out
+}
+
+/**
+ * The expiry embedded in a VK media URL (`expires=` is milliseconds).
+ * Temporary URLs must never be stored in history or a cache beyond this.
+ */
+function expiresAt(url) {
+  var match = String(url || '').match(/[?&]expires=(\d+)/)
+
+  return match ? Number(match[1]) : 0
+}
+
+/**
+ * Is this VK item actually a full film that can be offered?
+ * A trailer, a live stream, a processing record or a paid record is not.
+ */
+function playable(video) {
+  if (!video || !video.id || !video.owner_id) return false
+  if (video.live === 1 || video.live === true) return false
+  if (video.upcoming === 1 || video.upcoming === true) return false
+  if (video.processing === 1 || video.processing === true) return false
+
+  var files = filesOf(video.files)
+
+  if (!files.length) return false
+
+  return true
+}
+
+module.exports = {
+  HOSTS: HOSTS,
+  FILE_QUALITIES: FILE_QUALITIES,
+  isVkHost: isVkHost,
+  parse: parse,
+  build: build,
+  embedUrl: embedUrl,
+  pageUrl: pageUrl,
+  filesOf: filesOf,
+  expiresAt: expiresAt,
+  playable: playable
+}
+    });
+
+    __define("src/online/core/rutube-title", function (module, exports, require) {
+/**
+ * TVSMART Online - RUTUBE title parser.
+ *
+ * RUTUBE titles are written by uploaders, not by an API schema, so the shapes
+ * are messy but repetitive. Verified real examples (2026-12-13):
+ *
+ *   "Бриллиантовая рука (комедия, реж. Леонид Гайдай, 1968 г.)"
+ *   "Бриллиантовая рука (4К, комедия, реж. Леонид Гайдай, 1968 г.)"
+ *   "Операция «Ы» и другие приключения Шурика (комедия, реж. ..., 1965 г.)"
+ *   "Москва слезам не верит, 1 серия (драма, реж. ..., 1979 г.)"
+ *   "Отель Элеон, 1 сезон, 2 серия | START"
+ *   "Во все тяжкие – 1 сезон 1 серия / Breaking Bad"
+ *   "Во все тяжкие 1 сезон 1 серия \"Пилот\""
+ *   "Кухня | Сезон 1 | Серия 1 - 5"
+ *   "Интерстеллар | Interstellar (2014, 4K)"
+ *
+ * Strategy: detect the season/episode marker first and remove exactly the
+ * matched fragment; then strip the parenthetical genre block, split a
+ * slash/pipe-separated original title, drop a trailing episode name in quotes,
+ * and finally strip wrapping quotes. Nothing is guessed: a missing piece stays
+ * empty.
+ *
+ * A "1 - 5" range is a compilation of several episodes in one record. Per the
+ * spec it is flagged, never split into separate episodes without timecodes.
+ *
+ * ES5 on purpose: this file is bundled into online.js for old TV browsers and
+ * is also required by the Node index builder.
+ */
+'use strict'
+
+function cleanTitle(raw) {
+  return String(raw === null || typeof raw === 'undefined' ? '' : raw)
+    .replace(/[\u00ab\u00bb\u201c\u201d]/g, '"')
+    .replace(/\s+/g, ' ')
+    .replace(/^\s+|\s+$/g, '')
+}
+
+/**
+ * Strip wrapping quotes and leftover separators from a parsed title.
+ */
+function polish(value) {
+  var text = cleanTitle(value)
+
+  // Wrapping quotes: "Фильм", «Фильм»
+  text = text.replace(/^"+\s*/, '').replace(/\s*"+$/, '')
+
+  // Leftover separators at the edges: ", ", " - ", "–"
+  text = text.replace(/^[\s,;:\-\u2013\u2014|\/]+/, '').replace(/[\s,;:\-\u2013\u2014|\/]+$/, '')
+
+  return cleanTitle(text)
+}
+
+var SEASON_PATTERNS = [
+  { re: /S(\d{1,2})\s*[._-]?\s*E(\d{1,3})/i, season: 1, episode: 2 },
+  { re: /(\d{1,2})\s*[xх]\s*(\d{1,3})/, season: 1, episode: 2 },
+  { re: /(\d{1,2})\s*сезон[а-я]*[\s,|]*(\d{1,3})\s*сери[яи]/i, season: 1, episode: 2 },
+  { re: /сезон\s*(\d{1,2})[\s,|]*сери[яи]\s*(\d{1,3})/i, season: 1, episode: 2 }
+]
+
+function parseRutubeTitle(raw) {
+  var text = cleanTitle(raw)
+  var out = {
+    title: '',
+    original_title: '',
+    year: 0,
+    season: 0,
+    episode: 0,
+    is_compilation: false
+  }
+
+  if (!text) return out
+
+  /* 1. Season / episode from the whole title. */
+
+  var matched = ''
+
+  for (var s = 0; s < SEASON_PATTERNS.length; s++) {
+    var pattern = SEASON_PATTERNS[s]
+    var found = text.match(pattern.re)
+
+    if (!found) continue
+
+    out.season = Number(found[pattern.season]) || 0
+    out.episode = Number(found[pattern.episode]) || 0
+    matched = found[0]
+    break
+  }
+
+  if (!matched) {
+    var onlyEpisode = text.match(/(\d{1,3})\s*(?:сери[яи]|эпизод|episode)/i)
+
+    if (onlyEpisode) {
+      out.episode = Number(onlyEpisode[1]) || 0
+      matched = onlyEpisode[0]
+    }
+  }
+
+  if (/(\d{1,3})\s*[-\u2013\u2014]\s*(\d{1,3})\s*сери[яи]/i.test(text) ||
+      /сери[яи]\s*(\d{1,3})\s*[-\u2013\u2014]\s*(\d{1,3})/i.test(text)) {
+    out.is_compilation = true
+  }
+
+  /* 2. Remove exactly the season/episode marker (and its leading comma). */
+
+  if (matched) {
+    var index = text.indexOf(matched)
+
+    if (index > -1) {
+      text = (text.slice(0, index) + ' ' + text.slice(index + matched.length))
+        .replace(/[\s,;]+\s*$/, '')
+    }
+  }
+
+  /* 3. Split off the parenthetical block(s) and read a year from them. */
+
+  var paren = text.match(/\(([^)]*)\)/)
+
+  if (paren) {
+    text = text.slice(0, text.indexOf('('))
+
+    var yearInParen = paren[1].match(/(1[89]\d{2}|20\d{2})/)
+
+    if (yearInParen) out.year = Number(yearInParen[1])
+  }
+
+  /* 4. Original title: "Русское / Original" or "Русское | Original". */
+
+  var originalCandidate = ''
+  var separator = text.match(/\s+[\/|]\s+/)
+
+  if (separator) {
+    var at = text.indexOf(separator[0])
+    var left = cleanTitle(text.slice(0, at))
+    var right = cleanTitle(text.slice(at + separator[0].length))
+
+    text = left
+
+    if (right && /[a-z]/i.test(right) && !/[\u0400-\u04ff]/.test(right)) originalCandidate = polish(right)
+  }
+  else if (text.indexOf('|') > -1) {
+    var parts = text.split('|')
+    var cleaned = []
+
+    for (var p = 0; p < parts.length; p++) {
+      var value = cleanTitle(parts[p])
+
+      if (value) cleaned.push(value)
+    }
+
+    text = cleaned[0] || ''
+
+    for (var i = 1; i < cleaned.length; i++) {
+      var part = cleaned[i]
+
+      if (/^(start|hd|fullhd|4k|uhd|оригинал|original)$/i.test(part)) continue
+      if (/сезон|сери[яи]/i.test(part)) continue
+
+      if (!originalCandidate && /[a-z]/i.test(part) && !/[\u0400-\u04ff]/.test(part)) {
+        originalCandidate = polish(part)
+      }
+    }
+  }
+
+  /* 5. Drop a trailing quoted episode name: ... 1 серия "Пилот". */
+
+  text = text.replace(/\s+"[^"]*"\s*$/, ' ')
+
+  /* 6. Year fallback outside the parentheses. */
+
+  if (!out.year) {
+    var bareYear = text.match(/(?:^|[\s|,])((?:1[89]|20)\d{2})(?=$|[\s|,)])/)
+
+    if (bareYear) {
+      out.year = Number(bareYear[1])
+      text = text.replace(bareYear[0], ' ')
+    }
+  }
+
+  out.title = polish(text)
+  out.original_title = originalCandidate
+
+  return out
+}
+
+/**
+ * Group key for a serial: its clean title without episode numbers.
+ */
+function seriesTitle(raw) {
+  return parseRutubeTitle(raw).title || cleanTitle(raw)
+}
+
+module.exports = {
+  cleanTitle: cleanTitle,
+  polish: polish,
+  parse: parseRutubeTitle,
+  seriesTitle: seriesTitle
+}
+    });
+
+    __define("src/online/core/resolver", function (module, exports, require) {
+/**
+ * TVSMART Online - resolveStream.
+ *
+ * The providers always had `resolveStream`, but the main playback path passed
+ * `stream.url` straight to the player. That skipped quality discovery, signed
+ * URL refresh and HLS master expansion on every launch except the catalog.
+ *
+ * `resolve()` is now the single entry point for turning a *stream candidate*
+ * into a *playable stream*:
+ *
+ *   1. ask the owning provider to resolve it (provider.resolveStream);
+ *   2. honour an expiry timestamp (temp links are re-requested, never replayed);
+ *   3. expand HLS masters into concrete renditions while keeping the master;
+ *   4. normalise the id from provider/movie/stream/quality/audio;
+ *   5. never invent a URL: if nothing is resolvable, the error is explicit.
+ */
+'use strict'
+
+var util = require("src/online/core/util")
+var cache = require("src/online/core/cache")
+var streamId = require("src/online/core/stream-id")
+var providers = require("src/online/providers/index")
+
+var HLS_TTL = 10 * 60 * 1000
+var MP4_TTL = 5 * 60 * 1000
+
+function ttlFor(stream) {
+  var type = String(stream && stream.type || '').toLowerCase()
+
+  if (type === 'hls') return HLS_TTL
+  if (type === 'dash') return MP4_TTL
+
+  return MP4_TTL
+}
+
+function cacheKeyOf(stream) {
+  if (!stream) return ''
+
+  return [
+    'stream',
+    util.normalizeTitle(stream.provider || ''),
+    util.normalizeTitle(stream.itemId || ''),
+    stream.id || '',
+    stream.quality || '',
+    stream.voice || ''
+  ].join('|')
+}
+
+function ensureId(stream) {
+  if (!stream) return stream
+
+  if (!stream.id) {
+    stream.id = streamId.id({
+      provider: stream.provider,
+      movieId: stream.itemId || stream.title,
+      streamId: stream.url,
+      quality: stream.quality,
+      audioTrack: stream.voice,
+      url: stream.url
+    })
+  }
+
+  return stream
+}
+
+function expired(stream) {
+  var at = Number(stream && (stream.expiresAt || stream.expires_at)) || 0
+
+  return !!(at && at <= Date.now())
+}
+
+/**
+ * @param {object} stream candidate stream
+ * @param {object} options {force:boolean, token, item, streams}
+ * @returns {Promise<object>} playable stream (may carry `variants`)
+ */
+function resolve(stream, options) {
+  options = options || {}
+
+  if (!stream) return Promise.reject(new Error('Нет потока для разрешения'))
+
+  var key = cacheKeyOf(stream)
+
+  if (!options.force && !expired(stream)) {
+    var cached = cache.get('streams', key)
+
+    if (cached && cached.value) return Promise.resolve(cached.value)
+  }
+
+  var provider = providers && util.isFunction(providers.byId) ? providers.byId(stream.provider) : null
+  var promise
+
+  if (provider && util.isFunction(provider.resolveStream) && stream.provider !== 'direct') {
+    try {
+      promise = Promise.resolve(provider.resolveStream(stream, options))
+    }
+    catch (e) {
+      promise = Promise.reject(e)
+    }
+  }
+  else {
+    promise = Promise.resolve(stream)
+  }
+
+  return promise.then(function (resolved) {
+    if (!resolved) throw new Error('Провайдер не вернул поток')
+
+    ensureId(resolved)
+
+    if (!resolved.url && !resolved.embedUrl) {
+      throw new Error('Провайдер не вернул адрес воспроизведения')
+    }
+
+    if (resolved.url && !util.isHttps(resolved.url) && !util.isTrustedEmbed(resolved.url)) {
+      throw new Error('Адрес потока не HTTPS: ' + resolved.url)
+    }
+
+    cache.set('streams', key, resolved, {
+      ttl: ttlFor(resolved),
+      expiresAt: Number(resolved.expiresAt || resolved.expires_at) || 0
+    })
+
+    return resolved
+  })
+}
+
+/**
+ * Resolve the stream the user picked, then return the list the player should
+ * show for quality switching. The chosen stream is always first.
+ */
+function resolveForPlayback(stream, streams, options) {
+  options = options || {}
+
+  return resolve(stream, options).then(function (resolved) {
+    var list = util.isArray(streams) && streams.length ? streams.slice() : [resolved]
+    var found = false
+
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].id === resolved.id) {
+        list[i] = resolved
+        found = true
+      }
+    }
+
+    if (!found) list.unshift(resolved)
+
+    return { stream: resolved, streams: list }
+  })
+}
+
+module.exports = {
+  resolve: resolve,
+  resolveForPlayback: resolveForPlayback,
+  expired: expired,
+  ensureId: ensureId
+}
+    });
+
+    __define("src/online/playback/vk-embed", function (module, exports, require) {
+/**
+ * TVSMART Online - embed player (VK and licensed partners).
+ *
+ * Some official videos can only be watched in their own player. That is a
+ * different playback type than a native MP4, so it gets its own component:
+ *
+ *  - an iframe inside a full-screen layer, sandboxed to what the player needs;
+ *  - only trusted hosts are accepted (router.classify already checks, this
+ *    module checks again - defence in depth);
+ *  - messages are accepted only from the embed origin;
+ *  - Back / Exit / OK are handled by the layer, not by the host page;
+ *  - closing removes the iframe, listeners and layer so nothing plays in the
+ *    background.
+ *
+ * There is deliberately no ad injection and no attempt to read the iframe
+ * content: cross-origin players stay cross-origin.
+ */
+'use strict'
+
+var util = require("src/online/core/util")
+var store = require("src/online/core/store")
+var router = require("src/online/playback/router")
+
+var active = null
+
+function layerId() {
+  return 'tvsmart-embed-layer'
+}
+
+function removeLayer() {
+  try {
+    var existing = document.getElementById(layerId())
+
+    if (existing && existing.parentNode) existing.parentNode.removeChild(existing)
+  }
+  catch (e) { /* ignore */ }
+}
+
+function originOf(url) {
+  try {
+    var parsed = new URL(url)
+
+    return parsed.protocol + '//' + parsed.host
+  }
+  catch (e) {
+    return ''
+  }
+}
+
+function css() {
+  return [
+    '.tvsmart-embed{position:fixed;top:0;left:0;right:0;bottom:0;background:#000;z-index:99999;display:flex;flex-direction:column}',
+    '.tvsmart-embed__frame{flex:1 1 auto;border:0;width:100%;height:100%;background:#000}',
+    '.tvsmart-embed__bar{flex:0 0 auto;display:flex;align-items:center;gap:.8em;padding:.7em 1em;background:#0d0e11;color:#fff;font-size:1.05em}',
+    '.tvsmart-embed__title{flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '.tvsmart-embed__hint{opacity:.75;font-size:.9em}',
+    '.tvsmart-embed__close{padding:.45em 1em;border-radius:.4em;background:#7C5CFC;color:#fff;cursor:pointer}',
+    '.tvsmart-embed__close.focus{background:#37D6C0;color:#06231f}'
+  ].join('')
+}
+
+function injectCss() {
+  try {
+    if (document.getElementById('tvsmart-embed-css')) return
+
+    var style = document.createElement('style')
+
+    style.id = 'tvsmart-embed-css'
+    style.appendChild(document.createTextNode(css()))
+    document.head.appendChild(style)
+  }
+  catch (e) { /* ignore */ }
+}
+
+/**
+ * Close the embed player, remove all resources and report the reason once.
+ */
+function close(reason) {
+  if (!active) return false
+
+  var session = active
+
+  active = null
+
+  try {
+    if (session.onMessage) window.removeEventListener('message', session.onMessage)
+  }
+  catch (e) { /* ignore */ }
+
+  try {
+    if (session.onKey) document.removeEventListener('keydown', session.onKey, true)
+  }
+  catch (e) { /* ignore */ }
+
+  try {
+    if (session.frame) {
+      // Navigating away stops network activity immediately; removing the node
+      // alone can leave a suspended player running on some TV browsers.
+      session.frame.src = 'about:blank'
+    }
+  }
+  catch (e) { /* ignore */ }
+
+  removeLayer()
+
+  try {
+    document.body.classList.remove('tvsmart-embed-open')
+    if (window.Lampa && window.Lampa.Controller && util.isFunction(window.Lampa.Controller.toggle)) {
+      window.Lampa.Controller.toggle('content')
+    }
+  }
+  catch (e) { /* ignore */ }
+
+  store.diagPush('playback', 'embed закрыт: ' + (reason || 'user'))
+
+  if (util.isFunction(session.onClose)) {
+    try { session.onClose(reason || 'user') }
+    catch (e) { /* ignore */ }
+  }
+
+  return true
+}
+
+/**
+ * Open an official embed player.
+ *
+ * @param {object} options
+ * @param {string} options.url embed URL
+ * @param {string} options.title film title
+ * @param {object} options.stream stream (for diagnostics)
+ * @param {object} options.item item
+ * @param {function} options.onClose
+ * @param {function} options.onExit optional external fallback (page URL)
+ * @returns {boolean}
+ */
+function open(options) {
+  options = options || {}
+
+  var url = String(options.url || '')
+  var page = String(options.pageUrl || options.page_url || '')
+
+  if (!url) {
+    store.diagPush('error', 'embed: пустой адрес')
+    return false
+  }
+
+  if (!router.isTrustedEmbed(url)) {
+    store.diagPush('error', 'embed: недоверенный домен ' + util.hostOf(url))
+    return false
+  }
+
+  if (typeof document === 'undefined' || !document.body) return false
+
+  close('replaced')
+
+  injectCss()
+  removeLayer()
+
+  var origin = originOf(url)
+  var layer = document.createElement('div')
+
+  layer.id = layerId()
+  layer.className = 'tvsmart-embed'
+
+  var bar = document.createElement('div')
+  bar.className = 'tvsmart-embed__bar'
+
+  var title = document.createElement('div')
+  title.className = 'tvsmart-embed__title'
+  title.appendChild(document.createTextNode((options.title || 'Видео') + ' · официальный плеер'))
+
+  var hint = document.createElement('div')
+  hint.className = 'tvsmart-embed__hint'
+  hint.appendChild(document.createTextNode('Назад — закрыть'))
+
+  var button = document.createElement('div')
+  button.className = 'tvsmart-embed__close selector focus'
+  button.setAttribute('tabindex', '0')
+  button.appendChild(document.createTextNode('Закрыть'))
+
+  var frame = document.createElement('iframe')
+
+  frame.className = 'tvsmart-embed__frame'
+  frame.setAttribute('allow', 'autoplay; encrypted-media; fullscreen; picture-in-picture')
+  frame.setAttribute('allowfullscreen', 'true')
+  frame.setAttribute('referrerpolicy', 'origin')
+  frame.setAttribute('title', options.title || 'TVSMART embed')
+
+  if (options.sandbox !== false) {
+    frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-presentation allow-forms allow-popups')
+  }
+
+  bar.appendChild(title)
+  bar.appendChild(hint)
+  bar.appendChild(button)
+  layer.appendChild(frame)
+  layer.appendChild(bar)
+  document.body.appendChild(layer)
+  document.body.classList.add('tvsmart-embed-open')
+
+  frame.src = url
+
+  var session = {
+    url: url,
+    origin: origin,
+    title: options.title || '',
+    stream: options.stream || null,
+    item: options.item || null,
+    frame: frame,
+    openedAt: Date.now(),
+    onClose: options.onClose,
+    onExit: options.onExit
+  }
+
+  session.onMessage = function (event) {
+    if (!active) return
+    if (!event || !event.origin) return
+
+    // Only the embed's own origin is trusted. A message from anything else is
+    // ignored instead of being interpreted as a player command.
+    if (origin && event.origin !== origin) return
+
+    var data = event.data
+
+    if (!data) return
+
+    var type = typeof data === 'string' ? data : (data.type || data.event || '')
+
+    if (type === 'closed' || type === 'close' || type === 'video:close') close('player')
+  }
+
+  session.onKey = function (event) {
+    if (!active) return
+
+    var key = event && event.keyCode
+
+    if (key === 27 || key === 8 || key === 461 || key === 10009 || key === 179) {
+      event.preventDefault()
+      event.stopPropagation()
+      close('back')
+
+      return
+    }
+
+    if (key === 13 || key === 415) {
+      // OK/Enter on an iframe cannot be forwarded into a cross-origin player;
+      // closing is the only honest action for the layer itself.
+      event.preventDefault()
+      close('ok')
+    }
+  }
+
+  window.addEventListener('message', session.onMessage, false)
+  document.addEventListener('keydown', session.onKey, true)
+
+  try {
+    if (window.Lampa && window.Lampa.Controller && util.isFunction(window.Lampa.Controller.toggle)) {
+      window.Lampa.Controller.toggle('tvsmart-embed')
+    }
+  }
+  catch (e) { /* ignore */ }
+
+  button.addEventListener('click', function () { close('button') })
+
+  active = session
+
+  store.diagPush('playback', 'embed открыт: ' + util.hostOf(url) + (page ? ' · ' + util.hostOf(page) : ''))
+
+  return true
+}
+
+function isOpen() {
+  return !!active
+}
+
+function state() {
+  if (!active) return { open: false }
+
+  return {
+    open: true,
+    url: active.url,
+    origin: active.origin,
+    title: active.title,
+    since: active.openedAt,
+    elapsed: Date.now() - active.openedAt
+  }
+}
+
+module.exports = {
+  open: open,
+  close: close,
+  isOpen: isOpen,
+  state: state,
+  layerId: layerId
+}
+    });
+
+    __define("src/online/playback/rutube-embed", function (module, exports, require) {
+/**
+ * TVSMART Online - RUTUBE embed player.
+ *
+ * RUTUBE videos play in RUTUBE's own iframe (https://rutube.ru/play/embed/ID).
+ * This module owns that iframe and nothing else:
+ *
+ *  - the iframe is created here, never handed to Lampa.Player.play as a file;
+ *  - only rutube.ru origins are trusted (router + this module, defence in depth);
+ *  - postMessage is accepted only from the iframe's origin and only for the
+ *    message shapes RUTUBE documents (player:state / player:position / ended);
+ *  - Back / Exit close the layer and remove the iframe, timers and listeners;
+ *  - a resume position is sent through the official `startTime` parameter, not
+ *    by seeking a cross-origin video element.
+ *
+ * RUTUBE shows its own advertising. TVSMART does not remove it, block it or
+ * replace it with anything, and never treats it as TVSMART revenue.
+ */
+'use strict'
+
+var util = require("src/online/core/util")
+var store = require("src/online/core/store")
+var rutubeUrl = require("src/online/core/rutube-url")
+var router = require("src/online/playback/router")
+
+var active = null
+
+function layerId() {
+  return 'tvsmart-rutube-layer'
+}
+
+function removeLayer() {
+  try {
+    var existing = document.getElementById(layerId())
+
+    if (existing && existing.parentNode) existing.parentNode.removeChild(existing)
+  }
+  catch (e) { /* ignore */ }
+}
+
+function originOf(url) {
+  return rutubeUrl.originOf(url)
+}
+
+function css() {
+  return [
+    '.tvsmart-rutube{position:fixed;top:0;left:0;right:0;bottom:0;background:#000;z-index:99998;display:flex;flex-direction:column}',
+    '.tvsmart-rutube__frame{flex:1 1 auto;border:0;width:100%;height:100%;background:#000}',
+    '.tvsmart-rutube__bar{flex:0 0 auto;display:flex;align-items:center;gap:.8em;padding:.7em 1em;background:#0d0e11;color:#fff;font-size:1.05em}',
+    '.tvsmart-rutube__title{flex:1 1 auto;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}',
+    '.tvsmart-rutube__hint{opacity:.75;font-size:.9em}',
+    '.tvsmart-rutube__close{padding:.45em 1em;border-radius:.4em;background:#7C5CFC;color:#fff;cursor:pointer}',
+    '.tvsmart-rutube__close.focus{background:#37D6C0;color:#06231f}'
+  ].join('')
+}
+
+function injectCss() {
+  try {
+    if (document.getElementById('tvsmart-rutube-css')) return
+
+    var style = document.createElement('style')
+
+    style.id = 'tvsmart-rutube-css'
+    style.appendChild(document.createTextNode(css()))
+    document.head.appendChild(style)
+  }
+  catch (e) { /* ignore */ }
+}
+
+/**
+ * Recognise RUTUBE's real player messages.
+ *
+ * Captured from rutube.ru/play/embed/<id> in Chromium on 2026-12-13. RUTUBE
+ * posts a JSON *string* on every event, with these observed types (not a
+ * guess - this is the actual contract):
+ *
+ *   player:init / player:ready / player:canPlay
+ *   player:durationChange   data.duration
+ *   player:currentTime      data.time, data.currentTime, data.duration
+ *   player:changeState      data.state, data.status, data.isPlaying
+ *   player:currentQuality   data.quality.height
+ *   player:qualityList      data.list
+ *   player:playStart / player:playComplete
+ *   player:advertStart / player:advertEnd
+ *   player:error
+ *
+ * Unknown shapes are ignored: a cross-origin page must not be able to trigger
+ * arbitrary behaviour just by posting a message.
+ */
+function readMessage(data) {
+  if (!data) return null
+
+  var payload = data
+
+  if (typeof data === 'string') {
+    // RUTUBE posts a JSON string; parse defensively.
+    try { payload = JSON.parse(data) } catch (e) { return null }
+  }
+
+  if (!payload || typeof payload !== 'object') return null
+
+  var type = String(payload.type || payload.event || '').toLowerCase()
+  var value = payload.data
+
+  if (!type) return null
+
+  // Strip the documented "player:" prefix once.
+  if (type.indexOf('player:') === 0) type = type.slice(7)
+
+  if (type === 'currenttime' || type === 'position') {
+    var time = value && (value.currentTime !== undefined ? value.currentTime : (value.time !== undefined ? value.time : value.position))
+    var duration = value && value.duration !== undefined ? Number(value.duration) || 0 : 0
+
+    return { kind: 'position', time: Number(time) || 0, duration: duration }
+  }
+
+  if (type === 'durationchange' || type === 'duration') {
+    var total = value && (value.duration !== undefined ? value.duration : value.time)
+
+    return { kind: 'duration', duration: Number(total) || 0 }
+  }
+
+  if (type === 'changestate' || type === 'state') {
+    var state = value && (value.state || value.status || (typeof value === 'string' ? value : ''))
+    var playing = value && typeof value.isPlaying === 'boolean' ? value.isPlaying : null
+
+    return { kind: 'state', state: String(state || '').toLowerCase(), playing: playing }
+  }
+
+  if (type === 'playstart' || type === 'canplay') return { kind: 'started' }
+
+  if (type === 'playcomplete' || type === 'end' || type === 'ended' || type === 'complete') {
+    return { kind: 'ended' }
+  }
+
+  if (type === 'advertstart' || type === 'adstart') return { kind: 'ad', active: true }
+  if (type === 'advertend' || type === 'adend') return { kind: 'ad', active: false }
+
+  if (type === 'currentquality') {
+    var height = value && value.quality && Number(value.quality.height)
+
+    return { kind: 'quality', height: height || 0, auto: !!(value && value.quality && value.quality.isAutoQuality) }
+  }
+
+  if (type === 'qualitylist') {
+    return { kind: 'qualities', heights: (value && value.list) || [] }
+  }
+
+  if (type === 'error') {
+    return { kind: 'error', detail: typeof value === 'string' ? value : ((value && value.message) || 'ошибка плеера RUTUBE') }
+  }
+
+  if (type === 'closed' || type === 'close') return { kind: 'close' }
+
+  return null
+}
+
+function close(reason) {
+  if (!active) return false
+
+  var session = active
+
+  active = null
+
+  try {
+    if (session.onMessage) window.removeEventListener('message', session.onMessage)
+  }
+  catch (e) { /* ignore */ }
+
+  try {
+    if (session.onKey) document.removeEventListener('keydown', session.onKey, true)
+  }
+  catch (e) { /* ignore */ }
+
+  try {
+    if (session.frame) session.frame.src = 'about:blank'
+  }
+  catch (e) { /* ignore */ }
+
+  removeLayer()
+
+  try {
+    document.body.classList.remove('tvsmart-rutube-open')
+    if (window.Lampa && window.Lampa.Controller && util.isFunction(window.Lampa.Controller.toggle)) {
+      window.Lampa.Controller.toggle('content')
+    }
+  }
+  catch (e) { /* ignore */ }
+
+  // Keep the last known position so the next open can resume through the
+  // official startTime parameter.
+  if (session.onClose) {
+    try {
+      session.onClose(reason || 'user', {
+        position: session.position || 0,
+        duration: session.duration || 0
+      })
+    }
+    catch (e) { /* ignore */ }
+  }
+
+  store.diagPush('playback', 'RUTUBE закрыт: ' + (reason || 'user'))
+
+  return true
+}
+
+/**
+ * Open the official RUTUBE player.
+ *
+ * @param {object} options
+ * @param {string} options.url embed URL (or page URL)
+ * @param {string} options.title
+ * @param {object} options.item
+ * @param {object} options.stream
+ * @param {number} options.startTime seconds to resume from
+ * @param {function} options.onClose (reason, {position, duration})
+ * @returns {boolean}
+ */
+function open(options) {
+  options = options || {}
+
+  var parsed = rutubeUrl.parse(options.url || options.pageUrl || '')
+
+  if (!parsed) {
+    store.diagPush('error', 'RUTUBE: не удалось разобрать адрес записи')
+    return false
+  }
+
+  var startTime = Math.max(0, Math.round(Number(options.startTime) || 0))
+  var url = rutubeUrl.embedUrl(parsed.video_id)
+
+  if (startTime > 5) url += (url.indexOf('?') > -1 ? '&' : '?') + 'startTime=' + startTime
+
+  if (!router.isTrustedEmbed(url)) {
+    store.diagPush('error', 'RUTUBE: домен не входит в список доверенных: ' + util.hostOf(url))
+    return false
+  }
+
+  if (typeof document === 'undefined' || !document.body) return false
+
+  close('replaced')
+
+  injectCss()
+  removeLayer()
+
+  var origin = originOf(url)
+  var layer = document.createElement('div')
+
+  layer.id = layerId()
+  layer.className = 'tvsmart-rutube'
+
+  var bar = document.createElement('div')
+  bar.className = 'tvsmart-rutube__bar'
+
+  var title = document.createElement('div')
+  title.className = 'tvsmart-rutube__title'
+  title.appendChild(document.createTextNode((options.title || 'Видео') + ' · RUTUBE'))
+
+  var hint = document.createElement('div')
+  hint.className = 'tvsmart-rutube__hint'
+  hint.appendChild(document.createTextNode('Назад — закрыть'))
+
+  var button = document.createElement('div')
+  button.className = 'tvsmart-rutube__close selector focus'
+  button.setAttribute('tabindex', '0')
+  button.appendChild(document.createTextNode('Закрыть'))
+
+  var frame = document.createElement('iframe')
+
+  frame.className = 'tvsmart-rutube__frame'
+  frame.setAttribute('allow', 'autoplay; encrypted-media; fullscreen; picture-in-picture')
+  frame.setAttribute('allowfullscreen', 'true')
+  frame.setAttribute('referrerpolicy', 'origin')
+  frame.setAttribute('title', options.title || 'RUTUBE')
+
+  if (options.sandbox !== false) {
+    frame.setAttribute('sandbox', 'allow-scripts allow-same-origin allow-presentation allow-forms allow-popups')
+  }
+
+  bar.appendChild(title)
+  bar.appendChild(hint)
+  bar.appendChild(button)
+  layer.appendChild(frame)
+  layer.appendChild(bar)
+  document.body.appendChild(layer)
+  document.body.classList.add('tvsmart-rutube-open')
+
+  var session = {
+    url: url,
+    origin: origin,
+    title: options.title || '',
+    videoId: parsed.video_id,
+    item: options.item || null,
+    stream: options.stream || null,
+    frame: frame,
+    openedAt: Date.now(),
+    position: 0,
+    duration: 0,
+    height: 0,
+    qualities: [],
+    playing: false,
+    started: false,
+    inAd: false,
+    onStarted: options.onStarted,
+    onClose: options.onClose
+  }
+
+  session.onMessage = function (event) {
+    if (!active) return
+    if (!event || !event.origin) return
+
+    // Only RUTUBE's own origin may drive this player.
+    if (!origin || event.origin !== origin) return
+
+    var message = readMessage(event.data)
+
+    if (!message) return
+
+    if (message.kind === 'started') {
+      session.started = true
+      if (session.onStarted) {
+        try { session.onStarted() } catch (e) { /* ignore */ }
+      }
+      return
+    }
+
+    if (message.kind === 'position') {
+      // Never let an advertising interval overwrite the film position.
+      if (!session.inAd) session.position = message.time
+      if (message.duration && !session.duration) session.duration = message.duration
+      return
+    }
+
+    if (message.kind === 'duration') {
+      if (message.duration) session.duration = message.duration
+      return
+    }
+
+    if (message.kind === 'state') {
+      if (message.state === 'playing' || message.playing === true) session.playing = true
+      if (message.state === 'paused' || message.playing === false) session.playing = false
+      return
+    }
+
+    if (message.kind === 'ad') {
+      session.inAd = message.active === true
+      return
+    }
+
+    if (message.kind === 'quality') {
+      session.height = message.height || session.height
+      return
+    }
+
+    if (message.kind === 'qualities') {
+      session.qualities = message.heights || session.qualities
+      return
+    }
+
+    if (message.kind === 'ended') {
+      close('ended')
+      return
+    }
+
+    if (message.kind === 'error') {
+      store.diagPush('error', 'RUTUBE: ' + message.detail)
+      return
+    }
+
+    if (message.kind === 'close') close('player')
+  }
+
+  session.onKey = function (event) {
+    if (!active) return
+
+    var key = event && event.keyCode
+
+    if (key === 27 || key === 8 || key === 461 || key === 10009 || key === 179) {
+      event.preventDefault()
+      event.stopPropagation()
+      close('back')
+
+      return
+    }
+  }
+
+  window.addEventListener('message', session.onMessage, false)
+  document.addEventListener('keydown', session.onKey, true)
+
+  try {
+    if (window.Lampa && window.Lampa.Controller && util.isFunction(window.Lampa.Controller.toggle)) {
+      window.Lampa.Controller.toggle('tvsmart-rutube')
+    }
+  }
+  catch (e) { /* ignore */ }
+
+  button.addEventListener('click', function () { close('button') })
+
+  frame.src = url
+
+  active = session
+
+  store.diagPush('playback', 'RUTUBE открыт: ' + parsed.video_id + (startTime > 5 ? ' · с ' + util.hms(startTime) : ''))
+
+  return true
+}
+
+function isOpen() {
+  return !!active
+}
+
+function state() {
+  if (!active) return { open: false }
+
+  return {
+    open: true,
+    url: active.url,
+    origin: active.origin,
+    title: active.title,
+    videoId: active.videoId,
+    position: active.position,
+    duration: active.duration,
+    since: active.openedAt,
+    elapsed: Date.now() - active.openedAt
+  }
+}
+
+module.exports = {
+  open: open,
+  close: close,
+  isOpen: isOpen,
+  state: state,
+  layerId: layerId,
+  readMessage: readMessage
+}
+    });
+
+    __define("src/online/playback/external", function (module, exports, require) {
+/**
+ * TVSMART Online - external playback.
+ *
+ * When neither a native stream nor a trusted embed is available, the only
+ * honest option is the official page. On TVs we hand the URL to the platform
+ * (Lampa's own external player hook, then window.open) and tell the user what
+ * will happen. We never silently pretend the film started.
+ */
+'use strict'
+
+var util = require("src/online/core/util")
+var store = require("src/online/core/store")
+var router = require("src/online/playback/router")
+
+function notify(text, style) {
+  try {
+    if (typeof window !== 'undefined' && window.Lampa && window.Lampa.Noty) {
+      window.Lampa.Noty.show(util.esc(text), { style: style || 'info', time: 5000 })
+    }
+  }
+  catch (e) { /* ignore */ }
+}
+
+function openExternalPlayer(url, item) {
+  var data = {
+    url: url,
+    title: (item && item.title) || 'Видео',
+    quality: {},
+    timeline: {},
+    external: true
+  }
+
+  try {
+    if (window.Lampa && window.Lampa.Player && util.isFunction(window.Lampa.Player.play)) {
+      window.Lampa.Player.play(data)
+
+      return 'lampa-external'
+    }
+  }
+  catch (e) { /* ignore */ }
+
+  try {
+    var opened = window.open(url, '_blank')
+
+    if (opened) return 'window'
+
+    return ''
+  }
+  catch (e) {
+    return ''
+  }
+}
+
+/**
+ * Open the official page for a source that has no confirmed native/embed mode.
+ *
+ * @param {object} stream
+ * @param {object} item
+ * @returns {{ok:boolean, via:string, url:string, reason:string}}
+ */
+function play(stream, item) {
+  var info = router.classify(stream)
+  var url = info.pageUrl || (stream && stream.url) || ''
+
+  if (!url) {
+    store.diagPush('error', 'внешний просмотр: нет официальной страницы')
+
+    return {
+      ok: false,
+      via: '',
+      url: '',
+      reason: 'У источника нет официальной страницы для внешнего просмотра'
+    }
+  }
+
+  if (!util.isHttps(url)) {
+    return {
+      ok: false,
+      via: '',
+      url: url,
+      reason: 'Ссылка не HTTPS: внешний просмотр заблокирован'
+    }
+  }
+
+  var via = openExternalPlayer(url, item)
+
+  if (!via) {
+    notify('Не удалось открыть внешний плеер. Адрес: ' + util.hostOf(url), 'error')
+    store.diagPush('error', 'внешний просмотр не открылся: ' + util.hostOf(url))
+
+    return {
+      ok: false,
+      via: '',
+      url: url,
+      reason: 'Платформа не дала открыть внешнюю ссылку'
+    }
+  }
+
+  notify('Открываю официальную страницу: ' + util.hostOf(url))
+  store.diagPush('playback', 'внешний просмотр через ' + via + ': ' + util.hostOf(url))
+
+  return {
+    ok: true,
+    via: via,
+    url: url,
+    reason: info.reasons.join('; ')
+  }
+}
+
+module.exports = {
+  play: play
 }
     });
 

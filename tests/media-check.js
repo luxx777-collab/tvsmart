@@ -33,9 +33,16 @@ for (const item of demo._items()) {
   for (const stream of item.streams) add('demo', stream.url)
 }
 
-// Open catalog
-for (const item of catalog.items) {
-  for (const stream of item.streams) add('catalog', stream.url)
+// Open catalog (schema 2: sources, not streams; v1 is migrated on read)
+const schema = require(path.join(ROOT, 'src', 'online', 'core', 'catalog-schema.js'))
+const catalogParsed = schema.parse(catalog)
+
+for (const item of catalogParsed.items) {
+  for (const source of item.sources) {
+    const url = source.url || source.embed_url
+
+    if (url) add('catalog', url)
+  }
 }
 
 // Clips demo catalog (v2)

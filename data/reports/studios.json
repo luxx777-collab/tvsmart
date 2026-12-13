@@ -1,0 +1,21 @@
+{
+  "at": "2026-12-13T15:05:56.192Z",
+  "cheerio": true,
+  "sources": [
+    {
+      "id": "mosfilm-site",
+      "status": "disabled",
+      "reason": "Сайт киностудии. Права на онлайн-показ не подтверждены для TVSMART; автоматический разбор отключён."
+    },
+    {
+      "id": "sitasingstheblues",
+      "status": "disabled",
+      "reason": "Страница автора с официальными ссылками на просмотр. В каталог уже включён подтверждённый файл archive.org; дублирующий разбор не нужен."
+    },
+    {
+      "id": "archive-details",
+      "status": "disabled",
+      "reason": "Метаданные archive.org уже читаются напрямую через официальный API в tools/import-archive.js; HTML-разбор не требуется."
+    }
+  ]
+}

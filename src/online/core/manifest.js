@@ -119,26 +119,153 @@ function parseMedia(text) {
   }
 }
 
+function qualityLabelOf(stream) {
+  var label = util.qualityLabel(util.qualityRank(stream.quality))
+
+  if (label === 'auto') label = stream.quality || 'auto'
+
+  return label
+}
+
 /**
- * Quality map for Lampa.Player.play({quality}).
- * Lampa shows this list in its own player panel and switches streams there.
+ * Label for one rendition inside its family.
+ *
+ * Two files can report heights that round to the same label (368 and 360 both
+ * become "360p"). Using the label alone would silently drop one of them from the
+ * quality map. The smallest distinct height is appended only when a sibling in
+ * the same family already owns the plain label.
+ *
+ * @param {object} stream
+ * @param {object} used map of already assigned labels in this family
+ * @returns {string}
  */
-function qualityMap(streams) {
-  var map = {}
-  var count = 0
+function labelFor(stream, used) {
+  var label = qualityLabelOf(stream)
+
+  if (!used[label]) return label
+
+  var height = Number(stream.height) || util.qualityRank(stream.quality)
+
+  if (!height) return label + ' · ' + (stream.quality || 'variant')
+
+  var distinct = label + ' · ' + height + 'p'
+
+  return used[distinct] ? label + ' · ' + (stream.quality || height + 'p') : distinct
+}
+
+function groupKeyOf(stream) {
+  return [
+    stream.provider || '',
+    stream.itemId || stream.item_id || '',
+    stream.editionId || stream.edition_id || 'original',
+    stream.season || 0,
+    stream.episode || 0,
+    stream.voiceId || stream.voice_id || util.normalizeTitle(stream.voice || '')
+  ].join('|')
+}
+
+/**
+ * Split streams into independent quality families.
+ *
+ * A quality switch inside Lampa must never move the user to another provider,
+ * another voice, another film or another edition. Each family is therefore
+ * provider + item + edition + episode + voice, and its labels point only at
+ * streams from that family.
+ *
+ * @param {Array} streams
+ * @returns {Array} [{key, provider, itemId, voice, streams: [{label, height, url, stream}]}]
+ */
+function qualityGroups(streams) {
+  var order = []
+  var buckets = {}
+  var usedLabels = {}
 
   for (var i = 0; i < (streams || []).length; i++) {
     var stream = streams[i]
 
     if (!stream || !stream.url) continue
 
-    var label = util.qualityLabel(util.qualityRank(stream.quality))
+    var key = groupKeyOf(stream)
 
-    if (label === 'auto') label = stream.quality || 'auto'
+    if (!buckets[key]) {
+      buckets[key] = {
+        key: key,
+        provider: stream.provider || '',
+        itemId: stream.itemId || stream.item_id || '',
+        editionId: stream.editionId || stream.edition_id || 'original',
+        season: Number(stream.season) || 0,
+        episode: Number(stream.episode) || 0,
+        voice: stream.voice || '',
+        voiceId: stream.voiceId || stream.voice_id || '',
+        streams: []
+      }
 
-    if (map[label]) continue
+      usedLabels[key] = {}
+      order.push(key)
+    }
 
-    map[label] = stream.url
+    var label = labelFor(stream, usedLabels[key])
+
+    usedLabels[key][label] = true
+
+    buckets[key].streams.push({
+      label: label,
+      height: util.qualityRank(stream.quality),
+      url: stream.url,
+      stream: stream
+    })
+  }
+
+  var groups = []
+
+  for (var g = 0; g < order.length; g++) {
+    var group = buckets[order[g]]
+
+    group.streams.sort(function (a, b) {
+      return (b.height || 0) - (a.height || 0)
+    })
+
+    // Only a family with more than one distinct label can offer a switch.
+    var labels = {}
+
+    for (var s = 0; s < group.streams.length; s++) labels[group.streams[s].label] = true
+
+    if (Object.keys(labels).length > 1) groups.push(group)
+  }
+
+  return groups
+}
+
+/**
+ * Quality map for Lampa.Player.play({quality}).
+ *
+ * Lampa shows this list in its own player panel and switches streams there.
+ * Returns null unless there is more than one quality *of the same stream*
+ * (same provider, film, edition, episode and voice).
+ *
+ * @param {Array} streams all streams offered for the current film
+ * @param {object} chosen the stream actually being played (anchors the family)
+ */
+function qualityMap(streams, chosen) {
+  var family = chosen && chosen.url ? groupKeyOf(chosen) : ''
+  var groups = qualityGroups(streams)
+  var group = null
+
+  for (var i = 0; i < groups.length; i++) {
+    if (family ? groups[i].key === family : (!group && groups[i].streams.length)) group = groups[i]
+  }
+
+  if (!group) return null
+
+  var map = {}
+  var count = 0
+
+  for (var j = 0; j < group.streams.length; j++) {
+    var entry = group.streams[j]
+
+    if (map[entry.label]) continue
+
+    map[entry.label] = entry.url
     count++
   }
 
@@ -150,5 +277,6 @@ module.exports = {
   parseMaster: parseMaster,
   parseMedia: parseMedia,
   resolveUrl: resolveUrl,
-  qualityMap: qualityMap
+  qualityMap: qualityMap,
+  qualityGroups: qualityGroups
 }

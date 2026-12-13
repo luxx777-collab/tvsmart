@@ -120,6 +120,7 @@ var SETTINGS = {
   voice: 'tvsmart_online_voice',
   provider: 'tvsmart_online_provider',
   direct: 'tvsmart_online_direct',
+  vkUrl: 'tvsmart_online_vk_url',
   lampac: 'tvsmart_online_lampac',
   autoSelect: 'tvsmart_online_auto_select',
   lastSuccess: 'tvsmart_online_last_success',
@@ -127,10 +128,12 @@ var SETTINGS = {
   autoContinue: 'tvsmart_online_auto_continue',
   dataSaver: 'tvsmart_online_data_saver',
   timeout: 'tvsmart_online_timeout',
-  diagnostics: 'tvsmart_online_diagnostics'
+  diagnostics: 'tvsmart_online_diagnostics',
+  concurrency: 'tvsmart_online_concurrency',
+  showTests: 'tvsmart_online_show_tests'
 }
 
-var DATA_KEYS = ['diag', 'last_error', 'timing', 'attempts', 'history', 'stats', 'catalog_meta']
+var DATA_KEYS = ['diag', 'last_error', 'timing', 'attempts', 'history', 'stats', 'catalog_meta', 'clarifications']
 
 function isEnabled() {
   return flag(SETTINGS.enabled, true)
@@ -158,6 +161,10 @@ function preferredProvider() {
 
 function directUrl() {
   return String(field(SETTINGS.direct) || '').replace(/^\s+|\s+$/g, '')
+}
+
+function vkUrl() {
+  return String(field(SETTINGS.vkUrl) || '').replace(/^\s+|\s+$/g, '')
 }
 
 function lampacUrl() {
@@ -189,6 +196,15 @@ function diagnosticsEnabled() {
 }
 
 /**
+ * Diagnostic sources (demo clips, open test archives) are OFF by default for
+ * ordinary movie search: they must never be mistaken for a real provider.
+ * The user can turn them on explicitly for testing the player pipeline.
+ */
+function showTestSources() {
+  return flag(SETTINGS.showTests, false)
+}
+
+/**
  * Request timeout from settings (seconds). Clamped to a sane 4..60 s range so
  * a typo in settings cannot freeze the UI or kill fast requests.
  */
@@ -198,6 +214,35 @@ function timeoutMs(fallback) {
   if (!seconds || isNaN(seconds)) seconds = Math.round((fallback || 12000) / 1000)
 
   return Math.max(4, Math.min(60, seconds)) * 1000
+}
+
+/**
+ * How many provider requests may run at once.
+ *
+ * Default is 3 (Этап 9). Old TVs are offered 2, because four parallel network
+ * requests on a 512 MB set can starve the decoder. Never below 1, never above 6:
+ * more than that is indistinguishable from a small flood for a provider.
+ */
+function concurrency(defaultValue) {
+  var value = parseInt(String(field(SETTINGS.concurrency) || ''), 10)
+
+  if (!value || isNaN(value)) value = defaultValue || 3
+
+  return Math.max(1, Math.min(6, value))
+}
+
+/**
+ * A conservative value for devices that reported low memory.
+ * @returns {number}
+ */
+function lowPower() {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.deviceMemory && navigator.deviceMemory <= 2) return true
+    if (typeof navigator !== 'undefined' && navigator.hardwareConcurrency && navigator.hardwareConcurrency <= 2) return true
+  }
+  catch (e) { /* ignore */ }
+
+  return false
 }
 
 /**
@@ -225,7 +270,9 @@ function diag() {
 }
 
 function diagPush(type, message) {
-  if (type === 'error') rawSet('last_error', { t: new Date().toISOString(), m: String(message).slice(0, 600) })
+  var text = util.redact(message)
+
+  if (type === 'error') rawSet('last_error', { t: new Date().toISOString(), m: text })
 
   if (!diagnosticsEnabled()) return
 
@@ -234,7 +281,7 @@ function diagPush(type, message) {
   list.push({
     t: new Date().toISOString(),
     y: String(type),
-    m: String(message).slice(0, 600)
+    m: text
   })
 
   while (list.length > MAX_DIAG) list.shift()
@@ -286,7 +333,40 @@ function attempts() {
 function historyAll() {
   var value = rawGet('history', {})
 
-  return util.isObject(value) ? value : {}
+  if (!util.isObject(value)) return {}
+
+  return migrateHistory(value)
+}
+
+/**
+ * Remove temporary URLs from history written by 1.1.0 and earlier.
+ *
+ * Those entries stored the full `url` of the stream that happened to play. That
+ * could be a signed link with an access token. They are rewritten in place once:
+ * the URL is dropped and the stable stream id is kept for future lookups.
+ */
+function migrateHistory(all) {
+  var changed = false
+
+  for (var key in all) {
+    if (!Object.prototype.hasOwnProperty.call(all, key)) continue
+
+    var entry = all[key]
+
+    if (!util.isObject(entry) || !Object.prototype.hasOwnProperty.call(entry, 'url')) continue
+
+    // The stream id is already stable; the URL was only ever a shortcut.
+    delete entry.url
+
+    changed = true
+  }
+
+  if (changed) {
+    try { rawSet('history', all) }
+    catch (e) { /* storage is read-only: the in-memory copy is still clean */ }
+  }
+
+  return all
 }
 
 function historyKey(provider, itemId) {
@@ -304,16 +384,22 @@ function historySet(entry) {
 
   var all = historyAll()
 
+  // Never persist a temporary media URL: signed links expire and may contain a
+  // token. The stable stream id is enough to find the same source again.
   all[entry.key] = {
     key: entry.key,
     provider: entry.provider || '',
     itemId: entry.itemId || '',
     cardId: entry.cardId || '',
     title: entry.title || '',
-    url: entry.url || '',
     streamId: entry.streamId || '',
+    externalVideoId: entry.externalVideoId || '',
+    editionId: entry.editionId || 'original',
+    season: Number(entry.season) || 0,
+    episode: Number(entry.episode) || 0,
     quality: entry.quality || '',
     voice: entry.voice || '',
+    voiceId: entry.voiceId || '',
     poster: entry.poster || '',
     position: Math.max(0, Number(entry.position) || 0),
     duration: Math.max(0, Number(entry.duration) || 0),
@@ -460,6 +546,7 @@ module.exports = {
   preferredVoice: preferredVoice,
   preferredProvider: preferredProvider,
   directUrl: directUrl,
+  vkUrl: vkUrl,
   lampacUrl: lampacUrl,
   autoSelectEnabled: autoSelectEnabled,
   lastSuccessEnabled: lastSuccessEnabled,
@@ -467,7 +554,10 @@ module.exports = {
   autoContinueEnabled: autoContinueEnabled,
   dataSaverEnabled: dataSaverEnabled,
   diagnosticsEnabled: diagnosticsEnabled,
+  showTestSources: showTestSources,
   timeoutMs: timeoutMs,
+  concurrency: concurrency,
+  lowPower: lowPower,
   resetAll: resetAll,
   diag: diag,
   diagPush: diagPush,

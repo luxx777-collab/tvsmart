@@ -1,0 +1,82 @@
+name: Update catalog
+
+# Daily verification + refresh of the open catalog.
+#
+# Only official, documented endpoints are used (archive.org metadata and the
+# public GitHub Pages catalog). VK catalog import stays disabled: its API needs
+# a personal token and the groups' rights are not confirmed, so it is not run
+# automatically.
+#
+# Safety: the importer writes atomically and keeps the previous catalog if the
+# new one is empty or fails schema validation (tools/catalog-update.js rolls
+# back). A failed source never wipes the catalog.
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: 'Only verify, do not commit'
+        type: boolean
+        default: false
+  schedule:
+    - cron: '17 3 * * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-catalog
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Verify current catalog
+        run: npm run catalog:verify
+
+      - name: Update catalog (archive.org only)
+        run: npm run catalog:update
+
+      - name: Report
+        run: npm run catalog:report
+
+      - name: Run tests
+        run: npm test
+
+      - name: Show changes
+        run: git status --short
+
+      - name: Commit and push
+        if: ${{ github.event.inputs.dry_run != 'true' }}
+        run: |
+          if git diff --quiet -- data/catalog.json data/reports; then
+            echo "No catalog changes"
+            exit 0
+          fi
+
+          git config user.name "tvsmart-bot"
+          git config user.email "tvsmart-bot@users.noreply.github.com"
+          git add data/catalog.json data/reports
+          git commit -m "catalog: automatic archive.org verification $(date -u +%Y-%m-%d)"
+          git push
+
+      - name: Upload reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: catalog-reports
+          path: data/reports/
+          retention-days: 30

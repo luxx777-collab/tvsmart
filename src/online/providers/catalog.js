@@ -6,13 +6,20 @@
  * At runtime the plugin refreshes it from Pages; if the refresh fails the
  * bundled copy is used and the reason is recorded in diagnostics.
  *
- * The catalog contains only films with open licenses, hosted by archive.org.
+ * The catalog now uses schema 2 (see core/catalog-schema.js). A v1 file is
+ * migrated on read, so an old published catalog keeps working.
+ *
+ * The catalog contains only films with open licenses, hosted by archive.org
+ * and by verified public test streams.
  */
 'use strict'
 
 var util = require('../core/util')
 var http = require('../core/http')
 var manifest = require('../core/manifest')
+var catalogSchema = require('../core/catalog-schema')
+var streamId = require('../core/stream-id')
+var matcher = require('../core/matcher')
 var store = require('../core/store')
 var common = require('./common')
 
@@ -22,7 +29,7 @@ var BUNDLED = require('../../../data/catalog.json')
 var PROVIDER = {
   id: 'open',
   name: 'Открытый каталог',
-  description: 'Фильмы Creative Commons с archive.org, каталог обновляется с GitHub Pages',
+  description: 'Фильмы Creative Commons и общественного достояния, каталог обновляется с GitHub Pages',
   kind: 'open',
   enabled: true,
   status: 'ready'
@@ -30,26 +37,25 @@ var PROVIDER = {
 
 var state = {
   data: BUNDLED,
+  parsed: null,
   source: 'bundled',
   at: '',
-  error: ''
+  errors: [],
+  warnings: []
+}
+
+function parseDocument(data) {
+  return catalogSchema.parse(data)
 }
 
 function validate(data) {
-  if (!data || !util.isArray(data.items)) return false
-  if (!data.items.length) return false
+  var result = parseDocument(data)
 
-  for (var i = 0; i < data.items.length; i++) {
-    var item = data.items[i]
-
-    if (!item || !item.id || !item.title || !util.isArray(item.streams) || !item.streams.length) return false
-    if (!/^https:\/\//i.test(item.streams[0].url || '')) return false
-  }
-
-  return true
+  return result.ok
 }
 
 function normalize(raw) {
+  // raw is already a catalog v2 item; keep its sources but expose a provider item.
   var item = common.normalizeItem(PROVIDER, {
     id: raw.id,
     title: raw.title,
@@ -57,25 +63,36 @@ function normalize(raw) {
     year: raw.year || '',
     type: raw.type || 'movie',
     runtime: raw.runtime || 0,
-    author: raw.author || '',
-    license: raw.license || '',
-    licenseUrl: raw.license_url || '',
-    sourceUrl: raw.source_url || '',
+    author: raw.sources && raw.sources[0] ? raw.sources[0].author : '',
+    license: raw.sources && raw.sources[0] ? raw.sources[0].license : '',
+    licenseUrl: raw.sources && raw.sources[0] ? raw.sources[0].license_url : '',
+    sourceUrl: raw.sources && raw.sources[0] ? raw.sources[0].page_url : '',
     poster: raw.poster || '',
     description: raw.description || '',
     genres: raw.genres || [],
-    hls: raw.hls === true,
-    streams: raw.streams || []
+    imdb_id: raw.imdb_id || '',
+    tmdb_id: raw.tmdb_id || '',
+    kinopoisk_id: raw.kinopoisk_id || '',
+    streams: []
   })
+
+  item.sources = raw.sources || []
+  item.schema_sources = raw.sources || []
 
   return item
 }
 
-function items() {
-  var list = []
-  var raw = (state.data && state.data.items) || []
+function document() {
+  if (!state.parsed) state.parsed = parseDocument(state.data)
 
-  for (var i = 0; i < raw.length; i++) list.push(normalize(raw[i]))
+  return state.parsed
+}
+
+function items() {
+  var parsed = document()
+  var list = []
+
+  for (var i = 0; i < parsed.items.length; i++) list.push(normalize(parsed.items[i]))
 
   return list
 }
@@ -89,52 +106,64 @@ function refresh(options) {
     token: options.token,
     cache: options.cache === false ? null : { key: 'tvsmart-catalog', ttl: 5 * 60 * 1000 }
   }).then(function (result) {
-    if (!validate(result.data)) {
-      var error = new Error('Каталог получен, но структура не прошла проверку')
+    var parsed = parseDocument(result.data)
+
+    if (!parsed.ok) {
+      var error = new Error('Каталог получен, но ни одна запись не прошла проверку схемы')
 
       error.code = 'schema'
+      error.details = parsed.errors
+
       throw error
     }
 
     state.data = result.data
+    state.parsed = parsed
     state.source = 'network'
     state.at = new Date().toISOString()
-    state.error = ''
+    state.errors = parsed.errors
+    state.warnings = parsed.warnings
 
     store.setCatalogMeta({
       source: 'network',
-      count: result.data.items.length,
+      count: parsed.items.length,
+      schema: parsed.schema,
+      errors: parsed.errors.length,
       ms: result.meta ? result.meta.ms : 0,
       updated: result.data.updated || ''
     })
 
-    store.diagPush('catalog', 'каталог обновлён с GitHub Pages: ' + result.data.items.length + ' фильмов')
+    store.diagPush('catalog', 'каталог обновлён с GitHub Pages: ' + parsed.items.length + ' фильмов, schema ' + parsed.schema +
+      (parsed.migrated ? ' (миграция v1→v2)' : ''))
 
     return {
       ok: true,
       source: 'network',
-      count: result.data.items.length,
+      count: parsed.items.length,
+      schema: parsed.schema,
+      errors: parsed.errors,
       ms: result.meta ? result.meta.ms : 0
     }
   }).catch(function (error) {
     state.source = 'bundled'
-    state.error = error.code === 'cors'
+    state.parsed = null
+    state.errors = [error.code === 'cors'
       ? 'CORS/сеть: используется встроенная копия каталога'
-      : (error.message || String(error))
+      : (error.message || String(error))]
 
     store.setCatalogMeta({
       source: 'bundled',
       count: (BUNDLED.items || []).length,
-      error: state.error
+      error: state.errors[0]
     })
 
-    store.diagPush('catalog', 'обновление не удалось, встроенная копия: ' + state.error)
+    store.diagPush('catalog', 'обновление не удалось, встроенная копия: ' + state.errors[0])
 
     return {
       ok: false,
       source: 'bundled',
       count: (BUNDLED.items || []).length,
-      error: state.error
+      error: state.errors[0]
     }
   })
 }
@@ -150,23 +179,53 @@ function list() {
 }
 
 function search(query) {
-  var needle = util.normalizeTitle(query && (query.original_title || query.title || query.name || query.query))
-  var year = String(query && (query.year || query.release_date || query.first_air_date) || '').slice(0, 4)
   var all = items()
+  var results = matcher.matchAll(query, all)
   var found = []
 
-  if (!needle && !year) return Promise.resolve(found)
+  for (var i = 0; i < results.length; i++) {
+    if (!results[i].match.confident) continue
 
-  for (var i = 0; i < all.length; i++) {
-    var item = all[i]
-    var haystack = util.normalizeTitle([item.title, item.original_title].join(' '))
-    var yearMatch = item.year && year && String(item.year).indexOf(year) > -1
+    var item = results[i].item
 
-    if (needle && needle.length >= 4 && haystack.indexOf(needle) > -1) found.push(item)
-    else if (yearMatch && needle && util.normalizeTitle(item.title).indexOf(needle) > -1) found.push(item)
+    item.match = {
+      score: results[i].match.score,
+      method: results[i].match.method,
+      reasons: results[i].match.reasons
+    }
+
+    found.push(item)
   }
 
   return Promise.resolve(found)
+}
+
+/**
+ * The catalog UI also wants a manual list of partial matches, so the user can
+ * pick deliberately when a title is ambiguous.
+ */
+function searchManual(query) {
+  var all = items()
+  var results = matcher.matchAll(query, all)
+  var found = []
+
+  for (var i = 0; i < results.length; i++) {
+    if (results[i].match.confident) continue
+    if (results[i].match.score < 25) continue
+
+    var item = results[i].item
+
+    item.match = {
+      score: results[i].match.score,
+      method: results[i].match.method,
+      reasons: results[i].match.reasons,
+      partial: true
+    }
+
+    found.push(item)
+  }
+
+  return found
 }
 
 function getSeasons() {
@@ -195,17 +254,30 @@ function getStreams(item, options) {
 
   if (!source) return Promise.resolve([])
 
+  var rawSources = source.sources || []
   var streams = []
 
-  for (var j = 0; j < source.streams.length; j++) {
-    streams.push(common.normalizeStream(PROVIDER, source, source.streams[j]))
+  for (var j = 0; j < rawSources.length; j++) {
+    streams.push(common.normalizeStream(PROVIDER, source, rawSources[j]))
   }
 
-  if (!source.hls) return Promise.resolve(streams)
+  return expandHls(streams, source, options)
+}
 
-  var master = streams[0]
+/**
+ * Expand an HLS master into its real renditions, keeping the master as a
+ * fallback. The rendition IDs are derived from provider/movie/quality/audio,
+ * never from a hardcoded file name.
+ */
+function expandHls(streams, source, options) {
+  var master = null
+
+  for (var i = 0; i < streams.length; i++) {
+    if (streams[i].type === 'hls' && !streams[i].variant_of) master = streams[i]
+  }
 
   if (!master) return Promise.resolve(streams)
+  if (master.renditions_loaded) return Promise.resolve(streams)
 
   return http.text(master.url, {
     timeout: 8000,
@@ -216,29 +288,73 @@ function getStreams(item, options) {
     var variants = manifest.parseMaster(result.data, master.url)
     var expanded = []
 
+    if (!variants.length) {
+      // Not a master playlist: keep the media playlist as the single stream.
+      for (var s = 0; s < streams.length; s++) {
+        if (streams[s].id === master.id) streams[s].renditions_loaded = true
+      }
+
+      return streams
+    }
+
     for (var v = 0; v < variants.length; v++) {
+      var id = streamId.hlsId({
+        provider: PROVIDER.id,
+        movieId: source.id,
+        height: variants[v].height,
+        quality: variants[v].label,
+        audioTrack: master.voice,
+        url: variants[v].url
+      })
+
       expanded.push(common.normalizeStream(PROVIDER, source, {
-        id: 'open-bbb-hls-' + variants[v].height + 'p',
+        id: id,
         url: variants[v].url,
         type: 'hls',
         quality: variants[v].label,
+        height: variants[v].height,
         voice: master.voice,
         voiceLang: master.voiceLang,
         original: master.original,
         ads: false,
         probeMs: result.meta ? result.meta.ms : 0,
-        note: 'Mux, ' + Math.round(variants[v].bandwidth / 1000) + ' кбит/с'
+        parentId: master.id,
+        parentUrl: master.url,
+        note: 'HLS · ' + variants[v].label + (variants[v].bandwidth ? ' · ' + Math.round(variants[v].bandwidth / 1000) + ' кбит/с' : '')
       }))
     }
 
-    return expanded.length ? expanded : streams
+    if (!expanded.length) return streams
+
+    // The master stays available so adaptive playback is still possible.
+    var output = []
+
+    for (var f = 0; f < streams.length; f++) {
+      if (streams[f].id !== master.id) output.push(streams[f])
+    }
+
+    for (var e = 0; e < expanded.length; e++) output.push(expanded[e])
+
+    master.renditions_loaded = true
+    output.push(master)
+
+    return output
   }).catch(function () {
     return streams
   })
 }
 
-function resolveStream(stream) {
-  return Promise.resolve(stream)
+function resolveStream(stream, options) {
+  options = options || {}
+
+  if (!stream) return Promise.reject(new Error('Нет потока открытого каталога'))
+
+  return Promise.resolve(util.assign({}, stream, {
+    provider: PROVIDER.id,
+    providerName: PROVIDER.name,
+    pageUrl: stream.pageUrl || stream.sourceUrl || '',
+    playbackMode: stream.type === 'hls' ? 'native_hls' : 'native_mp4'
+  }))
 }
 
 function healthCheck() {
@@ -247,7 +363,7 @@ function healthCheck() {
       ok: result.ok,
       status: result.ok ? 'ok' : 'unknown',
       detail: result.ok
-        ? 'Каталог с GitHub Pages: ' + result.count + ' фильмов, ' + util.humanMs(result.ms)
+        ? 'Каталог с GitHub Pages: ' + result.count + ' фильмов, schema ' + result.schema + ', ' + util.humanMs(result.ms)
         : 'Сеть недоступна, работает встроенная копия (' + result.count + ' фильмов)',
       ms: result.ms || 0
     }
@@ -255,7 +371,23 @@ function healthCheck() {
 }
 
 function destroy() {
+  state.parsed = null
+
   return Promise.resolve(true)
+}
+
+function stateInfo() {
+  var parsed = document()
+
+  return {
+    source: state.source,
+    at: state.at,
+    error: state.errors.length ? state.errors[0] : '',
+    errors: state.errors,
+    warnings: state.warnings,
+    schema: parsed.schema,
+    count: parsed.items.length
+  }
 }
 
 module.exports = {
@@ -270,6 +402,7 @@ module.exports = {
   refresh: refresh,
   list: list,
   search: search,
+  searchManual: searchManual,
   getSeasons: getSeasons,
   getEpisodes: getEpisodes,
   getVoices: getVoices,
@@ -277,12 +410,6 @@ module.exports = {
   resolveStream: resolveStream,
   healthCheck: healthCheck,
   destroy: destroy,
-  state: function () {
-    return {
-      source: state.source,
-      at: state.at,
-      error: state.error,
-      count: items().length
-    }
-  }
+  validate: validate,
+  state: stateInfo
 }

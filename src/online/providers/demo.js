@@ -10,6 +10,7 @@
 var util = require('../core/util')
 var http = require('../core/http')
 var manifest = require('../core/manifest')
+var streamId = require('../core/stream-id')
 var common = require('./common')
 
 var PROVIDER = {
@@ -198,15 +199,26 @@ function getStreams(item, options) {
 
     for (var v = 0; v < variants.length; v++) {
       expanded.push(common.normalizeStream(PROVIDER, source, {
-        id: 'demo-bbb-hls-' + variants[v].height + 'p',
+        // Derived from film + height + audio, never a demo-specific literal.
+        id: streamId.hlsId({
+          provider: PROVIDER.id,
+          movieId: source.id,
+          height: variants[v].height,
+          quality: variants[v].label,
+          audioTrack: 'Оригинал',
+          url: variants[v].url
+        }),
         url: variants[v].url,
         type: 'hls',
         quality: variants[v].label,
+        height: variants[v].height,
         voice: 'Оригинал',
         voiceLang: 'en',
         original: true,
         ads: false,
         probeMs: ms,
+        parentId: streams[0].id,
+        parentUrl: HLS_URL,
         note: 'Mux, ' + Math.round(variants[v].bandwidth / 1000) + ' кбит/с'
       }))
     }

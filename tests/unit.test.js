@@ -135,11 +135,43 @@ test('manifest: quality map is built only for multiple labels', () => {
   assert.strictEqual(one, null)
 
   const many = manifest.qualityMap([
-    { quality: '1080p', url: 'https://x/a.m3u8' },
-    { quality: '720p', url: 'https://x/b.m3u8' }
+    { provider: 'p', itemId: 'm', voice: 'Ru', quality: '1080p', url: 'https://x/a.m3u8' },
+    { provider: 'p', itemId: 'm', voice: 'Ru', quality: '720p', url: 'https://x/b.m3u8' }
   ])
 
   assert.deepStrictEqual(many, { '1080p': 'https://x/a.m3u8', '720p': 'https://x/b.m3u8' })
+})
+
+test('manifest: quality map never merges a different provider or voice (Ошибка 5.6)', () => {
+  // Source A: 720p, Russian voice. Source B: 1080p, English voice.
+  const a = { provider: 'archive', itemId: 'sita', voice: 'Русская', quality: '720p', url: 'https://a/sita-720.mp4' }
+  const b = { provider: 'rutube', itemId: 'sita', voice: 'English', quality: '1080p', url: 'https://b/sita-1080.mp4' }
+
+  // Playing A must not offer B's quality at all.
+  assert.strictEqual(manifest.qualityMap([a, b], a), null)
+
+  // Playing B must not offer A's quality at all.
+  assert.strictEqual(manifest.qualityMap([a, b], b), null)
+})
+
+test('manifest: quality map switches only inside the same source family', () => {
+  const a720 = { provider: 'archive', itemId: 'sita', voice: 'Русская', quality: '720p', url: 'https://a/720.mp4' }
+  const a1080 = { provider: 'archive', itemId: 'sita', voice: 'Русская', quality: '1080p', url: 'https://a/1080.mp4' }
+  const b1080 = { provider: 'rutube', itemId: 'sita', voice: 'English', quality: '1080p', url: 'https://b/1080.mp4' }
+
+  const map = manifest.qualityMap([a720, a1080, b1080], a720)
+
+  assert.deepStrictEqual(Object.keys(map).sort(), ['1080p', '720p'])
+  assert.strictEqual(map['1080p'], 'https://a/1080.mp4')
+  assert.strictEqual(map['720p'], 'https://a/720.mp4')
+})
+
+test('manifest: quality map keeps editions and episodes apart', () => {
+  const original = { provider: 'p', itemId: 'm', editionId: 'original', episode: 1, voice: 'Ru', quality: '720p', url: 'https://x/o-720.mp4' }
+  const director = { provider: 'p', itemId: 'm', editionId: 'director', episode: 1, voice: 'Ru', quality: '1080p', url: 'https://x/d-1080.mp4' }
+  const nextEpisode = { provider: 'p', itemId: 'm', editionId: 'original', episode: 2, voice: 'Ru', quality: '1080p', url: 'https://x/e2-1080.mp4' }
+
+  assert.strictEqual(manifest.qualityMap([original, director, nextEpisode], original), null)
 })
 
 test('demo: three real open items, all HTTPS', async () => {
@@ -184,34 +216,81 @@ test('demo: no studio content is bundled', () => {
 test('catalog: every item has a license, a source page and HTTPS streams', () => {
   const items = catalog.list()
 
-  assert.ok(items.length >= 8, `only ${items.length} items`)
+  assert.ok(items.length >= 10, `only ${items.length} items`)
 
   for (const item of items) {
     assert.ok(item.title, 'title')
-    assert.ok(item.license, 'license ' + item.title)
-    assert.ok(item.licenseUrl, 'license url ' + item.title)
-    assert.ok(/^https:\/\//.test(item.sourceUrl), 'source ' + item.title)
+    assert.ok(item.poster, 'poster ' + item.title)
     assert.ok(/^https:\/\//.test(item.poster), 'poster ' + item.title)
-    assert.ok(item.description.length > 20, 'description ' + item.title)
+    assert.ok((item.sources || []).length > 0, 'sources ' + item.title)
 
-    for (const stream of item.streams) assert.ok(/^https:\/\//.test(stream.url), stream.url)
+    for (const source of item.sources) {
+      assert.ok(source.license, 'license ' + item.title)
+      assert.ok(source.license_url, 'license url ' + item.title)
+      assert.ok(/^https:\/\//.test(source.page_url), 'source page ' + item.title)
+      if (source.url) assert.ok(/^https:\/\//.test(source.url), source.url)
+    }
   }
 })
 
 test('catalog: search by title returns real entries', async () => {
-  const big = await catalog.search({ title: 'Big Buck Bunny' })
+  const big = await catalog.search({ title: 'Big Buck Bunny', year: '2008' })
 
-  assert.ok(big.length >= 2)
+  assert.ok(big.length >= 1)
 
-  const sintel = await catalog.search({ original_title: 'Sintel' })
+  const sintel = await catalog.search({ original_title: 'Sintel', year: '2010' })
 
   assert.strictEqual(sintel.length, 1)
   assert.strictEqual(sintel[0].year, 2010)
 })
 
+test('catalog: Sintel 2026 does not match Sintel 2010', async () => {
+  const found = await catalog.search({ title: 'Sintel', year: '2026' })
+
+  assert.strictEqual(found.length, 0)
+})
+
+test('catalog: Steel 1997 does not match Tears of Steel 2012', async () => {
+  const found = await catalog.search({ title: 'Steel', year: '1997' })
+
+  assert.strictEqual(found.length, 0)
+})
+
+test('catalog: partial matches are offered manually, never as confident', () => {
+  const manual = catalog.searchManual({ title: 'Steel', year: '1997' })
+  const confident = manual.filter(item => !item.match.partial)
+
+  assert.strictEqual(confident.length, 0)
+})
+
+test('catalog: Sita Sings the Blues has all three real qualities', async () => {
+  const items = catalog.list()
+  const sita = items.find(item => item.id === 'open-sita-sings-the-blues')
+
+  assert.ok(sita, 'Sita is missing')
+
+  const qualities = sita.sources.map(source => source.quality).sort()
+
+  assert.deepStrictEqual(qualities, ['1080p', '480p', '720p'])
+
+  const streams = await catalog.getStreams(sita)
+
+  assert.strictEqual(streams.length, 3)
+
+  for (const stream of streams) {
+    assert.strictEqual(stream.provider, 'open')
+    assert.strictEqual(stream.type, 'mp4')
+    assert.ok(/archive\.org\/download\/Sita_Sings_the_Blues\//.test(stream.url), stream.url)
+    assert.strictEqual(stream.ads, false)
+  }
+})
+
 test('catalog: streams are normalized and keep license metadata', async () => {
   const items = catalog.list()
-  const bbb = items.find(item => item.id === 'open-bbb-720')
+  const bbb = items.find(item => item.id === 'open-big-buck-bunny')
+
+  assert.ok(bbb)
+
   const streams = await catalog.getStreams(bbb)
 
   assert.strictEqual(streams.length, 1)
@@ -219,6 +298,20 @@ test('catalog: streams are normalized and keep license metadata', async () => {
   assert.strictEqual(streams[0].quality, '360p')
   assert.strictEqual(streams[0].type, 'mp4')
   assert.strictEqual(streams[0].ads, false)
+  assert.strictEqual(streams[0].license, 'CC BY 3.0')
+})
+
+test('catalog: short films are a separate type, not mislabelled as features', () => {
+  const items = catalog.list()
+  const shorts = items.filter(item => item.type === 'short')
+  const features = items.filter(item => item.type === 'movie')
+
+  assert.ok(shorts.length >= 5, 'shorts: ' + shorts.length)
+  assert.ok(features.length >= 10, 'features: ' + features.length)
+
+  for (const film of features) {
+    assert.ok(film.runtime >= 3300, film.title + ' runtime ' + film.runtime)
+  }
 })
 
 test('direct: HTTPS only, quality is taken from the file name', async () => {

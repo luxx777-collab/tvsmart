@@ -41,7 +41,13 @@ for (const item of demo._items()) {
 }
 
 for (const item of catalog.items) {
-  for (const stream of item.streams) add('catalog: ' + item.title, stream.url, stream.type)
+  // Catalog v2 separates a film from its sources. A source without a native
+  // URL (an embed) cannot be measured in a <video> element.
+  for (const source of (item.sources || [])) {
+    if (!source.url) continue
+
+    add('catalog: ' + item.title, source.url, /m3u8/.test(source.url) ? 'hls' : 'mp4')
+  }
 }
 
 for (const item of clipsData.items) {

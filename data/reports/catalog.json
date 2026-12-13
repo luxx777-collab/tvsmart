@@ -1,0 +1,223 @@
+{
+  "at": "2026-12-13T15:05:18.637Z",
+  "schema": 2,
+  "items": 29,
+  "features": 20,
+  "shorts": 9,
+  "serials": 0,
+  "sources": 38,
+  "verifiedSources": 38,
+  "byProvider": {
+    "archive": 38
+  },
+  "byMode": {
+    "native_mp4": 37,
+    "native_hls": 1
+  },
+  "schemaErrors": [],
+  "warnings": [],
+  "updated": "2026-12-13",
+  "archive": {
+    "curated": 20,
+    "verified": 20,
+    "rejected": 0,
+    "rejectedEntries": []
+  },
+  "vk": {
+    "mode": "blocked",
+    "groups": 4,
+    "enabled": 0,
+    "note": "Токен не задан. Официальные методы VK недоступны: это документированный блокер, а не ошибка TVSMART."
+  },
+  "features_list": [
+    {
+      "id": "open-sita-sings-the-blues",
+      "title": "Сита поёт блюз",
+      "year": 2008,
+      "minutes": 82,
+      "qualities": [
+        "1080p",
+        "720p",
+        "480p"
+      ]
+    },
+    {
+      "id": "open-night-of-the-living-dead",
+      "title": "Ночь живых мертвецов",
+      "year": 1968,
+      "minutes": 95,
+      "qualities": [
+        "480p",
+        "240p"
+      ]
+    },
+    {
+      "id": "open-battleship-potemkin",
+      "title": "Броненосец Потёмкин",
+      "year": 1925,
+      "minutes": 72,
+      "qualities": [
+        "1080p"
+      ]
+    },
+    {
+      "id": "open-storm-over-asia",
+      "title": "Потомок Чингисхана",
+      "year": 1928,
+      "minutes": 131,
+      "qualities": [
+        "1080p"
+      ]
+    },
+    {
+      "id": "open-ivan-the-terrible-2",
+      "title": "Иван Грозный. Часть II",
+      "year": 1958,
+      "minutes": 82,
+      "qualities": [
+        "1080p"
+      ]
+    },
+    {
+      "id": "open-club-of-the-big-deed",
+      "title": "С.В.Д. (Союз великого дела)",
+      "year": 1927,
+      "minutes": 69,
+      "qualities": [
+        "480p"
+      ]
+    },
+    {
+      "id": "open-safety-last",
+      "title": "Безопасность прежде всего",
+      "year": 1923,
+      "minutes": 74,
+      "qualities": [
+        "1080p"
+      ]
+    },
+    {
+      "id": "open-white-zombie",
+      "title": "Белый зомби",
+      "year": 1932,
+      "minutes": 65,
+      "qualities": [
+        "480p",
+        "240p"
+      ]
+    },
+    {
+      "id": "open-the-general-1926",
+      "title": "Генерал",
+      "year": 1926,
+      "minutes": 79,
+      "qualities": [
+        "720p",
+        "240p"
+      ]
+    },
+    {
+      "id": "open-his-girl-friday",
+      "title": "Его девушка пятница",
+      "year": 1940,
+      "minutes": 93,
+      "qualities": [
+        "240p"
+      ]
+    },
+    {
+      "id": "open-the-stranger-1946",
+      "title": "Чужестранец",
+      "year": 1946,
+      "minutes": 94,
+      "qualities": [
+        "480p"
+      ]
+    },
+    {
+      "id": "open-detour",
+      "title": "Объезд",
+      "year": 1945,
+      "minutes": 68,
+      "qualities": [
+        "480p",
+        "240p"
+      ]
+    },
+    {
+      "id": "open-dragon-painter",
+      "title": "Художник драконов",
+      "year": 1919,
+      "minutes": 60,
+      "qualities": [
+        "480p"
+      ]
+    },
+    {
+      "id": "open-snow-white-1916",
+      "title": "Белоснежка",
+      "year": 1916,
+      "minutes": 63,
+      "qualities": [
+        "480p"
+      ]
+    },
+    {
+      "id": "open-joyless-street",
+      "title": "Безрадостный переулок",
+      "year": 1925,
+      "minutes": 61,
+      "qualities": [
+        "480p",
+        "240p"
+      ]
+    },
+    {
+      "id": "open-man-from-beyond",
+      "title": "Человек из ниоткуда",
+      "year": 1922,
+      "minutes": 61,
+      "qualities": [
+        "1080p"
+      ]
+    },
+    {
+      "id": "open-blood-on-the-sun",
+      "title": "Кровь на солнце",
+      "year": 1945,
+      "minutes": 94,
+      "qualities": [
+        "1080p"
+      ]
+    },
+    {
+      "id": "open-der-hund-von-baskerville",
+      "title": "Собака Баскервилей",
+      "year": 1929,
+      "minutes": 66,
+      "qualities": [
+        "1080p"
+      ]
+    },
+    {
+      "id": "open-cave-of-the-silken-web",
+      "title": "Пещера шёлковой паутины",
+      "year": 1927,
+      "minutes": 61,
+      "qualities": [
+        "1080p",
+        "480p"
+      ]
+    },
+    {
+      "id": "open-a-shriek-in-the-night",
+      "title": "Крик в ночи",
+      "year": 1933,
+      "minutes": 67,
+      "qualities": [
+        "480p",
+        "240p"
+      ]
+    }
+  ]
+}

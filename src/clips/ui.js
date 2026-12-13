@@ -8,6 +8,7 @@
 'use strict'
 
 var util = require('./core/util')
+var lampaInput = require('./core/lampa-input')
 var store = require('./core/store')
 var providers = require('./core/providers')
 var player = require('./player')
@@ -202,26 +203,20 @@ function openCategories() {
 }
 
 function openSearch() {
-  if (!window.Lampa || !util.isFunction(window.Lampa.Input)) {
-    notify('Клавиатура Lampa недоступна', 'error')
-    return
-  }
+  var opened = lampaInput.open({
+    value: current.query || '',
+    title: 'Поиск',
+    onSearch: function (value) {
+      current.query = String(value || '').replace(/^\s+|\s+$/g, '')
+      current.page = 0
 
-  try {
-    window.Lampa.Input({
-      input: current.query || '',
-      onSearch: function (value) {
-        current.query = String(value || '').replace(/^\s+|\s+$/g, '')
-        current.page = 0
+      openCatalog({ page: 0, query: current.query })
+    },
+    onBack: function () { openCatalog() }
+  })
 
-        openCatalog({ page: 0, query: current.query })
-      },
-      onBack: function () { openCatalog() }
-    })
-  }
-  catch (e) {
-    store.diagPush('error', 'ввод поиска: ' + (e && e.message ? e.message : e))
-    notify('Клавиатура недоступна', 'error')
+  if (!opened) {
+    notify('Клавиатура Lampa недоступна: ни Lampa.Input, ни Lampa.Input.edit', 'error')
   }
 }
 
@@ -302,39 +297,31 @@ function closeModal() {
 }
 
 function openDirect() {
-  if (!window.Lampa || !util.isFunction(window.Lampa.Input)) {
-    notify('Клавиатура Lampa недоступна', 'error')
-    return
-  }
+  var opened = lampaInput.open({
+    value: '',
+    title: 'Своя HTTPS-ссылка',
+    onSearch: function (value) {
+      var url = String(value || '').replace(/^\s+|\s+$/g, '')
 
-  try {
-    window.Lampa.Input({
-      input: '',
-      onSearch: function (value) {
-        var url = String(value || '').replace(/^\s+|\s+$/g, '')
+      if (!util.isHttps(url)) {
+        notify('Разрешены только HTTPS-адреса', 'error')
+        return
+      }
 
-        if (!util.isHttps(url)) {
-          notify('Разрешены только HTTPS-адреса', 'error')
-          return
-        }
+      var entry = providers.directEntry(url)
+      var decision = require('./core/policy').decide(entry)
 
-        var entry = providers.directEntry(url)
-        var decision = require('./core/policy').decide(entry)
+      if (!decision.ok) {
+        notify('Этот адрес нельзя открыть: ' + decision.reason, 'error')
+        return
+      }
 
-        if (!decision.ok) {
-          notify('Запись отклонена: ' + decision.reason, 'error')
-          return
-        }
+      openItem(entry)
+    },
+    onBack: function () { openCatalog() }
+  })
 
-        openItem(entry)
-      },
-      onBack: function () { openCatalog() }
-    })
-  }
-  catch (e) {
-    store.diagPush('error', 'ввод адреса: ' + (e && e.message ? e.message : e))
-    notify('Клавиатура недоступна', 'error')
-  }
+  if (!opened) notify('Клавиатура Lampa недоступна', 'error')
 }
 
 function openDiagnostics() {

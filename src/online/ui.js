@@ -11,17 +11,24 @@ var util = require('./core/util')
 var store = require('./core/store')
 var http = require('./core/http')
 var rank = require('./core/rank')
+var quality = require('./core/quality')
+var matcher = require('./core/matcher')
+var cache = require('./core/cache')
+var clarification = require('./core/clarification')
+var lampaInput = require('./core/lampa-input')
 var player = require('./player')
 var providers = require('./providers/index')
 
-var VERSION = '1.1.0'
+var VERSION = '1.2.0'
 
 var entry = {
   menu: null,
   button: null
 }
 
-var resolved = {}
+// Every card interaction takes a generation token. A response that arrives
+// after the user has left the card is ignored instead of opening a player.
+var activeToken = 0
 
 /* ------------------------------------------------------------------ */
 /* Lampa primitives                                                    */
@@ -145,20 +152,25 @@ function rankContext(item, card) {
   var history = card ? historyForCard(card) : historyForItem(item)
   var quality = store.preferredQuality()
 
-  if (store.dataSaverEnabled() && (quality === 'best' || quality === 'auto')) quality = '480p'
+  if (store.dataSaverEnabled() && (quality === 'best' || quality === 'auto')) quality = 'saver'
 
   return {
-    quality: quality,
+    quality: quality === 'saver' ? '480p' : quality,
     voice: store.preferredVoice(),
     lastStreamId: store.lastSuccessEnabled() && history ? history.streamId : '',
-    lastUrl: store.lastSuccessEnabled() && history ? history.url : '',
     lastVoice: history && history.voice,
     stats: store.statsAll()
   }
 }
 
 function rankedStreams(streams, item, card) {
-  return rank.rank(streams || [], rankContext(item, card))
+  // A "not above 720p" preference is a hard ceiling, applied before ranking so
+  // a too-high rendition can never win on speed or history.
+  var preference = store.preferredQuality()
+
+  if (store.dataSaverEnabled() && (preference === 'best' || preference === 'auto')) preference = 'saver'
+
+  return rank.rank(quality.allowed(streams || [], preference), rankContext(item, card))
 }
 
 function itemForStream(result, stream) {
@@ -184,31 +196,49 @@ function itemForStream(result, stream) {
 }
 
 function resolveCard(card, force) {
-  var key = cardKey(card)
+  activeToken = player.nextGeneration()
 
-  if (!force && resolved[key]) return Promise.resolve(resolved[key])
+  var token = activeToken
 
-  notify('TVSMART: ищу источники…')
+  notify(force ? 'TVSMART: обновляю поиск…' : 'TVSMART: ищу источники…')
 
-  return providers.resolveCard(card).then(function (result) {
-    resolved[key] = result
-
-    return result
+  return providers.resolveCard(card, { force: force === true }).then(function (result) {
+    return util.assign({}, result, { token: token, stale: !player.isCurrent(token) })
   })
+}
+
+/**
+ * Only start playback if the user is still inside the same card interaction.
+ */
+function canPlay(result) {
+  if (!result) return false
+  if (result.stale === true) return false
+  if (result.token && !player.isCurrent(result.token)) return false
+
+  return true
 }
 
 function playStream(result, stream, card, options) {
   options = options || {}
 
+  if (!canPlay(result)) {
+    store.diagPush('playback', 'карточка закрыта, запуск отменён')
+    return false
+  }
+
   var item = itemForStream(result, stream)
 
   if (card) item.card = card
 
-  return player.play(item, stream, {
+  player.open(item, stream, {
     streams: result.streams,
     card: card,
-    resume: options.resume !== false
+    resume: options.resume !== false,
+    token: result.token,
+    force: options.force === true
   })
+
+  return true
 }
 
 function playBest(result, card, options) {
@@ -226,6 +256,101 @@ function playBest(result, card, options) {
   }
 
   return playStream(result, streams[0], card, options)
+}
+
+/**
+ * Route "Смотреть"/"Продолжить" to the series browser when the confirmed
+ * source is a series with real episodes, otherwise to normal playback.
+ *
+ * A series is only entered through a *confirmed* match (resolveCard already
+ * filters those), and the user still picks the episode, so a film is never
+ * silently replaced by an episode.
+ */
+function playOrBrowseSeries(result, card, options) {
+  if (!canPlay(result)) return false
+
+  var sources = result.sources || []
+  var series = null
+
+  for (var i = 0; i < sources.length; i++) {
+    if (isSeriesItem(sources[i])) {
+      series = sources[i]
+      break
+    }
+  }
+
+  if (!series) return playBest(result, card, options)
+
+  // Resume the remembered episode when the user pressed "Продолжить".
+  var remembered = options && options.resume ? seriesRemembered(card) : {}
+
+  if (remembered && remembered.season && remembered.episode) {
+    var episode = {
+      episode: remembered.episode,
+      externalVideoId: remembered.episodeId || '',
+      duration: 0
+    }
+
+    var provider = providers.byId(series.provider)
+
+    if (provider && util.isFunction(provider.getStreams)) {
+      seriesRemember(card, {})
+
+      return playEpisode(series, card, result, remembered.season, episode)
+    }
+  }
+
+  return browseSeries(series, card, result)
+}
+
+/**
+ * "Сезоны и серии" entry: take the first confirmed source that has real
+ * seasons. A provider without seasons is reported honestly.
+ */
+function showSeasonsEntry(result, card) {
+  if (!canPlay(result)) return false
+
+  var sources = result.sources || []
+  var meaning = []
+
+  for (var i = 0; i < sources.length; i++) {
+    if (isSeriesItem(sources[i])) meaning.push(sources[i])
+  }
+
+  if (!meaning.length) {
+    var names = []
+
+    for (var s = 0; s < sources.length; s++) names.push(sources[s].providerName || providerName(sources[s].provider))
+
+    notify(names.length
+      ? 'У найденных источников нет списка серий (' + names.join(', ') + ')'
+      : 'Сначала нужен подтверждённый источник', 'error')
+
+    return false
+  }
+
+  if (meaning.length === 1) return browseSeries(meaning[0], card, result)
+
+  var items = []
+
+  for (var m = 0; m < meaning.length; m++) {
+    items.push({
+      title: meaning[m].title,
+      subtitle: (meaning[m].providerName || providerName(meaning[m].provider)) + ' · ' +
+        (meaning[m].seasonsTotal ? meaning[m].seasonsTotal + ' сезонов' : 'сезоны провайдера'),
+      source: meaning[m]
+    })
+  }
+
+  items.push({ title: 'Назад', source: null })
+
+  showSelect('TVSMART · сериалы', items, function (choice) {
+    if (!choice.source) return true
+
+    return browseSeries(choice.source, card, result)
+  })
+
+  return true
 }
 
 /* ------------------------------------------------------------------ */
@@ -249,7 +374,7 @@ function openCardMenu(card) {
 
   if (history) {
     items.push({
-      title: 'Продолжить просмотр',
+      title: 'Продолжить',
       subtitle: player.resumeLabel(history),
       action: 'continue'
     })
@@ -262,8 +387,14 @@ function openCardMenu(card) {
   })
 
   items.push({
-    title: 'Выбрать источник',
-    subtitle: 'Провайдеры и найденные потоки',
+    title: 'Сезоны и серии',
+    subtitle: 'Реальные сезоны сериала, если провайдер их отдаёт',
+    action: 'seasons'
+  })
+
+  items.push({
+    title: 'Источники',
+    subtitle: 'Провайдеры, тип воспроизведения и доступность',
     action: 'sources'
   })
 
@@ -280,14 +411,50 @@ function openCardMenu(card) {
   })
 
   items.push({
+    title: 'Субтитры',
+    subtitle: 'Доступны только если источник их отдаёт',
+    action: 'subtitles'
+  })
+
+  items.push({
     title: 'Другие варианты',
     subtitle: 'Все потоки с оценкой TVSMART',
     action: 'variants'
   })
 
   items.push({
+    title: 'Информация о фильме',
+    subtitle: 'Название, год, совпадение, лицензия',
+    action: 'info'
+  })
+
+  var clarification = clarificationOf(card)
+
+  items.push({
+    title: clarification ? 'Уточнить поиск' : 'Уточнить поиск',
+    subtitle: clarification
+      ? 'Выбрано: ' + clarification.title + (clarification.year ? ' (' + clarification.year + ')' : '') + ' · ' + clarification.provider
+      : 'Выбрать другой фильм вручную, если совпадение неверное',
+    action: 'clarify'
+  })
+
+  if (clarification) {
+    items.push({
+      title: 'Сбросить уточнение',
+      subtitle: 'Забыть ручной выбор для этой карточки',
+      action: 'clarify-reset'
+    })
+  }
+
+  items.push({
+    title: 'Обновить поиск',
+    subtitle: 'Игнорировать кеш и запросить заново',
+    action: 'refresh'
+  })
+
+  items.push({
     title: 'Открытый каталог',
-    subtitle: 'Фильмы Creative Commons',
+    subtitle: 'Полнометражные фильмы и короткометражки',
     action: 'catalog'
   })
 
@@ -297,18 +464,31 @@ function openCardMenu(card) {
   items.push({ title: 'Закрыть', action: 'close' })
 
   showSelect(title, items, function (item) {
-    if (item.action === 'continue') return resolveCard(card).then(function (result) { playBest(result, card, { resume: true }) })
-    if (item.action === 'watch') return resolveCard(card).then(function (result) { playBest(result, card, { resume: false }) })
+    if (item.action === 'continue') return resolveCard(card).then(function (result) { playOrBrowseSeries(result, card, { resume: true }) })
+    if (item.action === 'watch') return resolveCard(card).then(function (result) { playOrBrowseSeries(result, card, { resume: false }) })
+    if (item.action === 'seasons') return resolveCard(card).then(function (result) { showSeasonsEntry(result, card) })
     if (item.action === 'sources') return resolveCard(card).then(function (result) { showSources(result, card) })
     if (item.action === 'quality') return resolveCard(card).then(function (result) { showQuality(result, card) })
     if (item.action === 'voice') return resolveCard(card).then(function (result) { showVoice(result, card) })
+    if (item.action === 'subtitles') return resolveCard(card).then(function (result) { showSubtitles(result, card) })
     if (item.action === 'variants') return resolveCard(card).then(function (result) { showVariants(result.streams, card, 'TVSMART · варианты') })
+    if (item.action === 'info') return resolveCard(card).then(function (result) { showMatchInfo(card, result) })
+    if (item.action === 'clarify') return chooseClarification(card)
+    if (item.action === 'clarify-reset') return resetClarification(card)
+    if (item.action === 'refresh') return resolveCard(card, true).then(function (result) {
+      notify('TVSMART: кеш поиска сброшен, найдено ' + (result.streams ? result.streams.length : 0) + ' потоков', result.streams && result.streams.length ? 'success' : 'error')
+      return showVariants(result.streams, card, 'TVSMART · после обновления')
+    })
     if (item.action === 'catalog') return openCatalog()
     if (item.action === 'direct') return openDirect()
     if (item.action === 'settings') return openQuickSettings()
     if (item.action === 'diag') return openDiagnostics()
     if (item.action === 'close') return true
     return true
+  }, function () {
+    // Back: cancel pending work so a late answer cannot open the player.
+    player.cancelAll()
+    store.diagPush('ui', 'карточка закрыта, запросы отменены')
   })
 }
 
@@ -320,6 +500,21 @@ function providerName(id) {
   var provider = providers.byId(id)
 
   return provider ? provider.name : id
+}
+
+function modeLabel(stream) {
+  var router = require('./playback/router')
+  var info = router.classify(stream)
+
+  if (info.mode === router.MODES.NATIVE_MP4) return 'MP4'
+  if (info.mode === router.MODES.NATIVE_HLS) return 'HLS'
+  if (info.mode === router.MODES.NATIVE_DASH) return 'DASH'
+  if (info.mode === router.MODES.VK_EMBED) return 'VK embed'
+  if (info.mode === router.MODES.RUTUBE_EMBED) return 'RUTUBE'
+  if (info.mode === router.MODES.PARTNER_EMBED) return 'embed'
+  if (info.mode === router.MODES.EXTERNAL) return 'внешний'
+
+  return 'неизвестно'
 }
 
 function showSources(result, card) {
@@ -348,12 +543,27 @@ function showSources(result, card) {
     })
   }
 
+  // Always expose the manual VK path, even with an empty catalog.
+  items.push({
+    title: 'VK Видео по ссылке',
+    subtitle: 'Публичная ссылка vk.com/video или vkvideo.ru — официальный плеер',
+    providerId: 'vk-url'
+  })
+
+  items.push({
+    title: 'RUTUBE по ссылке',
+    subtitle: 'Публичная ссылка rutube.ru/video/… — официальный плеер RUTUBE',
+    providerId: 'rutube-url'
+  })
+
   items.push({ title: 'Все варианты', subtitle: 'Единый список по оценке', providerId: 'all' })
   items.push({ title: 'Назад', providerId: 'back' })
 
   showSelect('TVSMART · источники', items, function (item) {
     if (item.providerId === 'back') return true
     if (item.providerId === 'all') return showVariants(result.streams, card, 'TVSMART · все варианты')
+    if (item.providerId === 'vk-url') return openVkUrl()
+    if (item.providerId === 'rutube-url') return openRutubeUrl()
 
     var filtered = []
 
@@ -403,7 +613,7 @@ function showQuality(result, card) {
   for (var i = 0; i < groups.length; i++) {
     items.push({
       title: util.qualityText(groups[i].label),
-      subtitle: groups[i].stream.providerName + ' · ' + groups[i].stream.voice +
+      subtitle: groups[i].stream.providerName + ' · ' + groups[i].stream.voice + ' · ' + modeLabel(groups[i].stream) +
         (history && history.quality === groups[i].label ? ' · прошлый выбор' : ''),
       label: groups[i].label,
       stream: groups[i].stream
@@ -421,6 +631,281 @@ function showQuality(result, card) {
     if (item.label === 'back') return true
 
     return playStream(result, item.stream, card, { resume: true })
+  })
+}
+
+function showSubtitles(result, card) {
+  var items = []
+  var seen = {}
+
+  for (var i = 0; i < result.streams.length; i++) {
+    var subtitles = result.streams[i].subtitles || []
+
+    for (var j = 0; j < subtitles.length; j++) {
+      var subtitle = subtitles[j]
+      var name = subtitle.name || subtitle.language || subtitle.lang || ('Дорожка ' + (j + 1))
+
+      if (seen[name]) continue
+
+      seen[name] = true
+
+      items.push({
+        title: name,
+        subtitle: result.streams[i].providerName + ' · ' + (subtitle.url ? util.hostOf(subtitle.url) : 'адрес не указан'),
+        stream: result.streams[i]
+      })
+    }
+  }
+
+  if (!items.length) {
+    showInfo('TVSMART · субтитры', [
+      ['Результат', 'Ни один источник не отдал файл субтитров'],
+      ['Почему', 'TVSMART не создаёт субтитры сам и не подключает сторонние базы без подтверждённого права'],
+      ['Что можно сделать', 'Выбрать источник, который уже содержит встроенные субтитры']
+    ])
+
+    return
+  }
+
+  items.push({ title: 'Назад', stream: null })
+
+  showSelect('TVSMART · субтитры', items, function (item) {
+    if (!item.stream) return true
+
+    return playStream(result, item.stream, card, { resume: true })
+  })
+}
+
+function showMatchInfo(card, result) {
+  var rows = []
+  var source = result.sources && result.sources[0]
+
+  rows.push([null, 'Карточка Lampa'])
+  rows.push(['Название', cardTitle(card)])
+  rows.push(['Оригинальное название', card.original_title || card.original_name || 'Нет данных'])
+  rows.push(['Год', card.year || String(card.release_date || card.first_air_date || '').slice(0, 4) || 'Нет данных'])
+
+  if (source) {
+    rows.push([null, 'Совпадение TVSMART'])
+    rows.push(['Найдено', source.title + (source.year ? ' (' + source.year + ')' : '')])
+    rows.push(['Метод', (source.match && source.match.method) || 'не указан'])
+    rows.push(['Уверенность', source.match ? source.match.score + ' / 100' : 'Нет данных'])
+
+    var reasons = (source.match && source.match.reasons) || []
+
+    for (var i = 0; i < reasons.length; i++) rows.push(['  Причина ' + (i + 1), reasons[i]])
+
+    rows.push([null, 'Лицензия источника'])
+    rows.push(['Автор', source.author || 'Нет данных'])
+    rows.push(['Лицензия', source.license || 'Нет данных'])
+    rows.push(['Ссылка на лицензию', source.licenseUrl || 'Нет данных'])
+    rows.push(['Страница источника', source.sourceUrl || 'Нет данных'])
+    rows.push(['Монетизация', source.monetization ? 'разрешена' : 'запрещена (по умолчанию для внешних источников)'])
+  }
+  else {
+    rows.push([null, 'Совпадение TVSMART'])
+    rows.push(['Результат', result.error || 'Источник не найден'])
+  }
+
+  rows.push([null, 'Проверка'])
+  rows.push(['Потоков найдено', String((result.streams || []).length)])
+  rows.push(['Точных совпадений', String((result.items || []).length)])
+
+  var partial = result.partial || []
+
+  rows.push(['Частичных совпадений', String(partial.length)])
+
+  for (var p = 0; p < partial.length && p < 4; p++) {
+    rows.push(['  Вариант ' + (p + 1), partial[p].title + (partial[p].year ? ' (' + partial[p].year + ')' : '') + ' · ' + partial[p].match.score + ' / 100'])
+  }
+
+  showInfo('TVSMART · информация', rows, partial.length ? [{
+    name: 'Частичные совпадения',
+    onSelect: function () {
+      closeModal()
+      showPartial(partial, card)
+    }
+  }] : null)
+}
+
+function showPartial(list, card) {
+  var items = []
+
+  for (var i = 0; i < list.length; i++) {
+    items.push({
+      title: list[i].title + (list[i].year ? ' (' + list[i].year + ')' : ''),
+      subtitle: 'совпадение ' + (list[i].match ? list[i].match.score : 0) + ' / 100 · это может быть другой фильм',
+      item: list[i]
+    })
+  }
+
+  items.push({ title: 'Все найденные варианты', subtitle: 'Полный список без ограничений', item: null, all: true })
+  items.push({ title: 'Назад', item: null })
+
+  showSelect('TVSMART · частичные совпадения', items, function (selected) {
+    if (selected.all) return showAllFound(card)
+
+    if (!selected.item) return true
+
+    // Remember the user's own decision: the next time this card is opened the
+    // exact same record is used, not a fresh fuzzy guess (Этап 8).
+    var remembered = clarification.remember(card, selected.item)
+
+    notify('TVSMART: выбрано «' + remembered.title + '». Выбор запомнен.')
+
+    return playRemembered(card, remembered)
+  })
+}
+
+/**
+ * Show every candidate (confident and partial) so the user can pick a film the
+ * matcher refused to auto-select. Ordering is the matcher's score, highest
+ * first; nothing is cut to an arbitrary first six (Ошибка 5.8).
+ */
+function showAllFound(card) {
+  resolveCandidates(card, function (result) {
+    var items = []
+    var list = (result.candidates || []).slice()
+
+    for (var i = 0; i < list.length; i++) {
+      items.push({
+        title: (list[i].title || 'без названия') + (list[i].year ? ' (' + list[i].year + ')' : ''),
+        subtitle: (list[i].providerName || list[i].provider || '') + ' · ' +
+          (list[i].match ? 'совпадение ' + list[i].match.score + ' / 100' : 'без оценки'),
+        item: list[i]
+      })
+    }
+
+    if (!items.length) {
+      showInfo('TVSMART · уточнение', [
+        ['Результат', 'Ни один провайдер не вернул кандидатов'],
+        ['Совет', 'Проверьте название и год в карточке или добавьте прямую ссылку']
+      ])
+
+      return
+    }
+
+    items.push({ title: 'Назад', item: null })
+
+    showSelect('TVSMART · все кандидаты', items, function (selected) {
+      if (!selected.item) return true
+
+      var remembered = clarification.remember(card, selected.item)
+
+      return playRemembered(card, remembered)
+    })
+  })
+}
+
+function clarificationOf(card) {
+  return clarification.get(card, 'any') || clarification.get(card, 'catalog') || null
+}
+
+/**
+ * Offer the remembered record again, warning if it disappeared from the
+ * provider instead of silently playing something else.
+ */
+function playRemembered(card, entry) {
+  var provider = providers.byId(entry.provider)
+
+  if (!provider) {
+    notify('Провайдер «' + entry.provider + '» больше не доступен', 'error')
+    clarification.forget(card, entry.provider)
+
+    return true
+  }
+
+  notify('TVSMART: открываю «' + entry.title + '»…')
+
+  return Promise.resolve(provider.search({ title: entry.title, year: entry.year, original_title: entry.originalTitle }, {}))
+    .then(function (items) {
+      var verdict = clarification.check(entry, items)
+
+      if (!verdict.valid) {
+        clarification.forget(card, entry.provider)
+        notify('TVSMART: ' + verdict.reason + '. Выберите фильм заново.', 'error')
+
+        return chooseClarification(card)
+      }
+
+      var chosen = null
+
+      for (var i = 0; i < items.length; i++) {
+        if (String(items[i].id || '') === String(entry.itemId)) {
+          chosen = items[i]
+          break
+        }
+      }
+
+      if (!chosen) chosen = items[0]
+
+      chosen.provider = entry.provider
+      chosen.providerName = entry.providerName
+
+      return providers.resolveItem(chosen).then(function (result) {
+        if (!result.streams.length) {
+          notify('У выбранного фильма нет потоков', 'error')
+          return true
+        }
+
+        return showVariants(result.streams, card, 'TVSMART · ' + entry.title)
+      })
+    })
+    .catch(function (error) {
+      notify('TVSMART: ' + (error && error.message ? error.message : error), 'error')
+      return true
+    })
+}
+
+function chooseClarification(card) {
+  showAllFound(card)
+
+  return true
+}
+
+function resetClarification(card) {
+  clarification.forget(card, 'catalog')
+  clarification.forget(card, 'any')
+
+  notify('TVSMART: уточнение сброшено. Поиск снова автоматический.')
+
+  return true
+}
+
+/**
+ * Candidates for a card without auto-selection: both confident matches and
+ * partial ones, so the manual picker always has something to show.
+ */
+function resolveCandidates(card, callback) {
+  var query = {
+    title: cardTitle(card),
+    original_title: card.original_title || card.original_name || '',
+    year: String(card.release_date || card.first_air_date || card.year || '').slice(0, 4),
+    imdb_id: card.imdb_id || '',
+    tmdb_id: card.tmdb_id || '',
+    kinopoisk_id: card.kinopoisk_id || ''
+  }
+
+  providers.searchAll(query, { force: true }).then(function (found) {
+    var candidates = []
+
+    for (var i = 0; i < found.items.length; i++) {
+      var item = found.items[i]
+      var verdict = matcher.match(query, item)
+
+      item.match = { score: verdict.score, method: verdict.method, reasons: verdict.reasons }
+      candidates.push(item)
+    }
+
+    for (var j = 0; j < (found.partial || []).length; j++) candidates.push(found.partial[j])
+
+    candidates.sort(function (a, b) {
+      return (b.match ? b.match.score : 0) - (a.match ? a.match.score : 0)
+    })
+
+    callback({ candidates: candidates, attempts: found.attempts || [] })
+  }).catch(function (error) {
+    notify('TVSMART: ' + (error && error.message ? error.message : error), 'error')
   })
 }
 
@@ -477,7 +962,7 @@ function showVariants(streams, card, title) {
 
     items.push({
       title: (stream.quality || 'auto') + ' · ' + (stream.providerName || providerName(stream.provider)),
-      subtitle: (stream.voice || 'Оригинал') + ' · оценка ' + stream.rank.percent + '% · ' +
+      subtitle: (stream.voice || 'Оригинал') + ' · ' + modeLabel(stream) + ' · оценка ' + stream.rank.percent + '% · ' +
         (stream.probeMs ? util.humanMs(stream.probeMs) : 'скорость неизвестна') +
         (stream.ads ? ' · реклама' : ''),
       stream: stream
@@ -494,12 +979,271 @@ function showVariants(streams, card, title) {
   showSelect(title || 'TVSMART · варианты', items, function (item) {
     if (!item.stream) return true
 
-    return player.play(itemForStream({ sources: [] }, item.stream), item.stream, {
+    activeToken = player.nextGeneration()
+
+    var current = activeToken
+    var stream = item.stream
+
+    notify('TVSMART: готовлю поток…')
+
+    return player.open(itemForStream({ sources: [] }, stream), stream, {
       streams: streams,
       card: card,
-      resume: true
+      resume: true,
+      token: current
     })
   })
+}
+
+/* ------------------------------------------------------------------ */
+/* Series: seasons, episodes, next/previous                            */
+/* ------------------------------------------------------------------ */
+
+/**
+ * Does this resolved item describe a series with real episodes?
+ * A provider that returns no seasons must not be treated as "season 1".
+ */
+function isSeriesItem(item) {
+  return !!(item && (item.type === 'serial' || item.type === 'series') && util.isFunction(providers.byId(item.provider) && providers.byId(item.provider).getSeasons))
+}
+
+/**
+ * Remember the last chosen season/episode/voice per card in our own storage.
+ * This is what makes "Продолжить" reopen the right episode after a restart.
+ */
+function seriesRemember(card, patch) {
+  if (!card) return
+
+  var key = 'series:' + cardKey(card)
+  var current = {}
+
+  try { current = JSON.parse(store.rawGet(key, '{}') || '{}') }
+  catch (e) { current = {} }
+
+  for (var field in patch) {
+    if (Object.prototype.hasOwnProperty.call(patch, field)) current[field] = patch[field]
+  }
+
+  store.rawSet(key, JSON.stringify(current))
+}
+
+function seriesRemembered(card) {
+  if (!card) return {}
+
+  var key = 'series:' + cardKey(card)
+
+  try { return JSON.parse(store.rawGet(key, '{}') || '{}') }
+  catch (e) { return {} }
+}
+
+/**
+ * Open the season list of a series item, then the episode list of the chosen
+ * season. All numbers come from the provider, never from array position.
+ */
+function browseSeries(item, card, result) {
+  return providers.structureOf(item, {}).then(function (structure) {
+    if (structure.errors.length) store.diagPush('series', structure.errors.join('; '))
+
+    var seasons = structure.seasons || []
+
+    if (!seasons.length) {
+      // The provider has the item but no real seasons: play the item itself
+      // (a film) instead of inventing a season.
+      return openSeriesStreams(item, card, result, null)
+    }
+
+    var remembered = seriesRemembered(card)
+    var list = []
+
+    for (var i = 0; i < seasons.length; i++) {
+      list.push({
+        title: 'Сезон ' + seasons[i].season,
+        subtitle: seasons[i].episodes + ' серий' +
+          (remembered.season === seasons[i].season && remembered.episode ? ' · вы смотрели серию ' + remembered.episode : ''),
+        season: seasons[i].season
+      })
+    }
+
+    list.push({ title: 'Назад', season: null })
+
+    showSelect('TVSMART · ' + (item.title || 'Сериал'), list, function (choice) {
+      if (!choice.season) return true
+
+      return showEpisodes(item, card, result, choice.season)
+    })
+
+    return true
+  })
+}
+
+function showEpisodes(item, card, result, season) {
+  return providers.structureOf(item, { season: season }).then(function (structure) {
+    var episodes = structure.episodes || []
+    var remembered = seriesRemembered(card)
+    var list = []
+
+    // The provider already sorted numerically; keep that order so 1,2,10 is
+    // never 1,10,2.
+    for (var i = 0; i < episodes.length; i++) {
+      var episode = episodes[i]
+
+      list.push({
+        title: 'Серия ' + episode.episode + (episode.title && episode.title !== item.title ? ' · ' + episode.title : ''),
+        subtitle: util.humanDuration(episode.duration || 0) +
+          (remembered.season === season && remembered.episode === episode.episode ? ' · последняя выбранная' : ''),
+        episode: episode
+      })
+    }
+
+    if (!list.length) {
+      notify('В этом сезоне нет доступных серий', 'error')
+      return true
+    }
+
+    list.push({ title: 'Назад', episode: null })
+
+    showSelect('TVSMART · Сезон ' + season, list, function (choice) {
+      if (!choice.episode) return browseSeries(item, card, result)
+
+      return playEpisode(item, card, result, season, choice.episode)
+    })
+
+    return true
+  })
+}
+
+/**
+ * Turn one provider episode into a stream and launch it, remembering the
+ * season/episode so "Продолжить" and auto-next work.
+ */
+function playEpisode(item, card, result, season, episode) {
+  var provider = providers.byId(item.provider)
+
+  if (!provider || !util.isFunction(provider.getStreams)) {
+    notify('Провайдер не умеет отдавать серии', 'error')
+    return Promise.resolve(false)
+  }
+
+  seriesRemember(card, { season: season, episode: episode.episode, episodeId: episode.externalVideoId })
+
+  return provider.getStreams(item, {
+    season: season,
+    episode: episode.episode,
+    episodeId: episode.externalVideoId
+  }).then(function (streams) {
+    if (!streams || !streams.length) {
+      notify('Серия не отдала поток', 'error')
+      return false
+    }
+
+    var list = streams.slice()
+    var chosen = list[0]
+
+    for (var i = 0; i < list.length; i++) {
+      if (String(list[i].externalVideoId) === String(episode.externalVideoId)) {
+        chosen = list[i]
+        break
+      }
+    }
+
+    // Episode coordinates travel with the stream so history is per-episode.
+    chosen.season = season
+    chosen.episode = episode.episode
+
+    if (!result) result = { streams: list, sources: [item], attempts: [], token: activeToken }
+
+    result.streams = list
+
+    return player.open(util.assign({}, item, { season: season, episode: episode.episode }), chosen, {
+      streams: list,
+      card: card,
+      resume: true,
+      token: activeToken,
+      onClose: function (reason, position) {
+        if (reason === 'ended' && store.autoContinueEnabled()) nextEpisode(item, card, result, season, episode.episode)
+      }
+    })
+  })
+}
+
+/**
+ * Next / previous episode inside the current season. When the season ends,
+ * a next season is offered instead of silently jumping.
+ */
+function nextEpisode(item, card, result, season, episode, direction) {
+  direction = direction || 1
+
+  return providers.structureOf(item, { season: season }).then(function (structure) {
+    var episodes = structure.episodes || []
+    var index = -1
+
+    for (var i = 0; i < episodes.length; i++) {
+      if (Number(episodes[i].episode) === Number(episode)) index = i
+    }
+
+    var target = index > -1 ? episodes[index + direction] : null
+
+    if (target) return playEpisode(item, card, result, season, target)
+
+    if (direction > 0) {
+      return providers.structureOf(item, {}).then(function (all) {
+        var seasons = all.seasons || []
+        var next = null
+
+        for (var s = 0; s < seasons.length; s++) {
+          if (seasons[s].season === season) next = seasons[s + 1]
+        }
+
+        if (!next) {
+          notify('Это последняя серия')
+          return false
+        }
+
+        return showEpisodes(item, card, result, next.season)
+      })
+    }
+
+    notify('Это первая серия')
+
+    return false
+  })
+}
+
+/**
+ * Open the streams of a series item without an episode selection (used for a
+ * film-like record and as a fallback).
+ */
+function openSeriesStreams(item, card, result, episode) {
+  var provider = providers.byId(item.provider)
+
+  if (!provider || !util.isFunction(provider.getStreams)) {
+    notify('Провайдер не отдал поток', 'error')
+    return Promise.resolve(false)
+  }
+
+  return provider.getStreams(item, {}).then(function (streams) {
+    if (!streams || !streams.length) {
+      notify('Нет доступных потоков', 'error')
+      return false
+    }
+
+    var list = streams.slice()
+
+    return player.open(item, list[0], {
+      streams: list,
+      card: card,
+      resume: true,
+      token: activeToken
+    })
+  })
+}
+
+/**
+ * After a series card is resolved, decide whether to show seasons or play.
+ * Called from the card menu actions so the flow stays one action per press.
+ */
+function startSeries(item, card, result) {
+  return browseSeries(item, card, result)
 }
 
 function showNoSources(card, result) {
@@ -524,14 +1268,25 @@ function showNoSources(card, result) {
     ])
   }
 
+  var partial = (result && result.partial) || []
+
+  if (partial.length) {
+    rows.push([null, 'Похожие названия (не автосовпадения)'])
+
+    for (var p = 0; p < partial.length && p < 5; p++) {
+      rows.push([partial[p].title, (partial[p].year || 'год не указан') + ' · ' + partial[p].match.score + ' / 100'])
+    }
+  }
+
   rows.push([null, 'Что можно сделать'])
-  rows.push(['Открытый каталог', 'Открытые фильмы Creative Commons доступны в каталоге TVSMART'])
+  rows.push(['Открытый каталог', 'Полнометражные фильмы в общественном достоянии доступны в каталоге TVSMART'])
+  rows.push(['VK Видео', 'Вставить публичную ссылку vk.com/video — откроется официальный плеер'])
   rows.push(['Прямая ссылка', 'Если у вас есть собственный HTTPS-адрес MP4 или HLS'])
-  rows.push(['Честно', 'TVSMART v1 не подключает пиратские источники и не подставляет фиктивные ссылки'])
+  rows.push(['Честно', 'TVSMART не подставляет фиктивные ссылки и не считает похожее название совпадением'])
 
   showInfo('TVSMART · источники не найдены', rows, [
     {
-      name: 'Повторить',
+      name: 'Обновить поиск',
       onSelect: function () {
         closeModal()
         resolveCard(card, true).then(function (fresh) { playBest(fresh, card, { resume: true }) })
@@ -542,6 +1297,13 @@ function showNoSources(card, result) {
       onSelect: function () {
         closeModal()
         openCatalog()
+      }
+    },
+    {
+      name: 'VK Видео',
+      onSelect: function () {
+        closeModal()
+        openVkUrl()
       }
     },
     {
@@ -579,10 +1341,12 @@ function catalogMenu() {
   for (var i = 0; i < list.length; i++) {
     var item = list[i]
     var subtitle = []
+    var qualities = catalogQualities(item)
 
     if (item.year) subtitle.push(item.year)
     if (item.runtime) subtitle.push(util.humanDuration(item.runtime))
-    if (item.license) subtitle.push(item.license + ' / ' + item.author)
+    if (item.type === 'short') subtitle.push('короткометражка')
+    if (qualities.length) subtitle.push(qualities.join('/'))
 
     var history = historyForItem(item)
 
@@ -598,10 +1362,12 @@ function catalogMenu() {
   items.push({
     title: 'Обновить каталог',
     subtitle: state.source === 'network'
-      ? 'Источник: GitHub Pages · ' + state.count + ' фильмов'
+      ? 'Источник: GitHub Pages · schema ' + state.schema + ' · ' + state.count + ' фильмов'
       : 'Встроенная копия · ' + state.count + ' фильмов' + (state.error ? ' · ' + state.error : ''),
     action: 'refresh'
   })
+  items.push({ title: 'VK Видео по ссылке', action: 'vk' })
+  items.push({ title: 'RUTUBE по ссылке', action: 'rutube' })
   items.push({ title: 'Прямая ссылка', action: 'direct' })
   items.push({ title: 'Настройки', action: 'settings' })
   items.push({ title: 'Диагностика', action: 'diag' })
@@ -609,24 +1375,50 @@ function catalogMenu() {
 
   showSelect('TVSMART · Открытый каталог', items, function (selected) {
     if (selected.item) return catalogItemMenu(selected.item)
-    if (selected.action === 'refresh') return providers.refreshCatalog({ cache: false }).then(function () { catalogMenu() })
+    if (selected.action === 'refresh') return providers.refreshCatalog({ cache: false, force: true }).then(function (result) {
+      notify(result.ok ? 'Каталог обновлён: ' + result.count + ' фильмов' : 'Каталог: ' + (result.error || 'встроенная копия'), result.ok ? 'success' : 'error')
+
+      return catalogMenu()
+    })
+    if (selected.action === 'vk') return openVkUrl()
+    if (selected.action === 'rutube') return openRutubeUrl()
     if (selected.action === 'direct') return openDirect()
     if (selected.action === 'settings') return openQuickSettings()
     if (selected.action === 'diag') return openDiagnostics()
     return true
+  }, function () {
+    player.cancelAll()
   })
+}
+
+function catalogQualities(item) {
+  var sources = item.sources || []
+  var seen = {}
+  var list = []
+
+  for (var i = 0; i < sources.length; i++) {
+    var label = sources[i].quality || ''
+
+    if (!label || seen[label]) continue
+
+    seen[label] = true
+    list.push(label)
+  }
+
+  return list
 }
 
 function catalogItemMenu(item) {
   var history = historyForItem(item)
   var items = []
+  var qualities = catalogQualities(item)
 
   if (history) {
     items.push({ title: 'Продолжить просмотр', subtitle: player.resumeLabel(history), action: 'continue' })
   }
 
   items.push({ title: history ? 'Смотреть с начала' : 'Смотреть', subtitle: 'Лучший источник', action: 'watch' })
-  items.push({ title: 'Качество', action: 'quality' })
+  items.push({ title: 'Качество', subtitle: qualities.length ? qualities.join(' / ') : 'одно качество', action: 'quality' })
   items.push({ title: 'Информация', subtitle: item.license || 'лицензия не указана', action: 'info' })
   items.push({ title: 'Другие варианты', action: 'variants' })
   items.push({ title: 'Назад', action: 'back' })
@@ -637,7 +1429,13 @@ function catalogItemMenu(item) {
 
     notify('TVSMART: готовлю поток…')
 
+    activeToken = player.nextGeneration()
+
+    var token = activeToken
+
     providers.resolveItem(item).then(function (result) {
+      if (!player.isCurrent(token)) return
+
       if (!result.streams.length) {
         showInfo('TVSMART · источник недоступен', [
           ['Фильм', item.title],
@@ -654,7 +1452,7 @@ function catalogItemMenu(item) {
         for (var i = 0; i < groups.length; i++) {
           list.push({
             title: util.qualityText(groups[i].label),
-            subtitle: groups[i].stream.providerName + ' · ' + groups[i].stream.voice,
+            subtitle: groups[i].stream.providerName + ' · ' + groups[i].stream.voice + ' · ' + modeLabel(groups[i].stream),
             stream: groups[i].stream
           })
         }
@@ -664,7 +1462,7 @@ function catalogItemMenu(item) {
         showSelect('TVSMART · качество', list, function (choice) {
           if (!choice.stream) return true
 
-          return player.play(item, choice.stream, { streams: result.streams, card: null, resume: true })
+          return player.open(item, choice.stream, { streams: result.streams, card: null, resume: true, token: token })
         })
 
         return
@@ -677,7 +1475,7 @@ function catalogItemMenu(item) {
         for (var j = 0; j < sorted.length; j++) {
           variants.push({
             title: (sorted[j].quality || 'auto') + ' · ' + sorted[j].providerName,
-            subtitle: sorted[j].voice + ' · оценка ' + sorted[j].rank.percent + '%',
+            subtitle: sorted[j].voice + ' · ' + modeLabel(sorted[j]) + ' · оценка ' + sorted[j].rank.percent + '%',
             stream: sorted[j]
           })
         }
@@ -687,7 +1485,7 @@ function catalogItemMenu(item) {
         showSelect('TVSMART · варианты', variants, function (choice) {
           if (!choice.stream) return true
 
-          return player.play(item, choice.stream, { streams: result.streams, card: null, resume: true })
+          return player.open(item, choice.stream, { streams: result.streams, card: null, resume: true, token: token })
         })
 
         return
@@ -695,30 +1493,288 @@ function catalogItemMenu(item) {
 
       var best = rankedStreams(result.streams, item, null)[0]
 
-      player.play(item, best, {
+      player.open(item, best, {
         streams: result.streams,
         card: null,
-        resume: selected.action === 'continue'
+        resume: selected.action === 'continue',
+        token: token
       })
     })
+  }, function () {
+    player.cancelAll()
   })
 }
 
 function showCatalogInfo(item) {
+  var source = (item.sources && item.sources[0]) || {}
+  var qualities = catalogQualities(item)
+
   var rows = [
     ['Название', item.title],
     ['Оригинальное название', item.original_title || item.title],
     ['Год', item.year || 'Нет данных'],
     ['Длительность', item.runtime ? util.humanDuration(item.runtime) : 'Нет данных'],
-    ['Автор', item.author || 'Нет данных'],
-    ['Лицензия', item.license ? item.license + ' · ' + item.licenseUrl : 'Нет данных'],
-    ['Страница источника', item.sourceUrl || 'Нет данных'],
+    ['Тип', item.type === 'short' ? 'Короткометражка' : 'Полнометражный фильм'],
+    ['Качества', qualities.length ? qualities.join(', ') : 'Нет данных'],
+    ['Автор', source.author || 'Нет данных'],
+    ['Лицензия', source.license ? source.license + ' · ' + source.license_url : 'Нет данных'],
+    ['Страница источника', source.page_url || 'Нет данных'],
+    ['Провайдер', source.provider || 'Нет данных'],
+    ['Режим', source.playback_mode || 'Нет данных'],
+    ['Монетизация', source.monetization ? 'разрешена' : 'запрещена'],
     ['Жанры', item.genres && item.genres.length ? item.genres.join(', ') : 'Нет данных'],
     ['Описание', item.description || 'Нет данных'],
-    ['Потоки', String((item.streams || []).length)]
+    ['Источников', String((item.sources || []).length)]
   ]
 
   showInfo('TVSMART · ' + item.title, rows)
+}
+
+/* ------------------------------------------------------------------ */
+/* VK manual URL                                                      */
+/* ------------------------------------------------------------------ */
+
+function openVkUrl() {
+  if (!lampaInput.supported()) {
+    notify('Клавиатура Lampa недоступна: ни Lampa.Input, ни Lampa.Input.edit', 'error')
+    return
+  }
+
+  var opened = lampaInput.open({
+    value: store.vkUrl(),
+    title: 'Ссылка VK Видео',
+    onSearch: function (value) {
+      var url = String(value || '').replace(/^\s+|\s+$/g, '')
+
+      store.setField(store.SETTINGS.vkUrl, url)
+
+      if (!url) {
+        notify('Ссылка не сохранена: пустая строка')
+        return
+      }
+
+      var vkUrl = require('./core/vk-url')
+      var parsed = vkUrl.parse(url)
+
+      if (!parsed) {
+        showInfo('TVSMART · VK Видео', [
+          ['Ссылка', url],
+          ['Результат', 'Не удалось разобрать публичный адрес VK'],
+          ['Поддерживается', 'https://vk.com/video-1_2 · https://vkvideo.ru/video-1_2 · video_ext.php?oid=…&id=…'],
+          ['Почему', 'TVSMART использует только официальные публичные адреса и официальный embed-плеер']
+        ])
+
+        return
+      }
+
+      vkMenu(parsed, url)
+    },
+    onBack: function () {
+      openCardMenuSafe()
+    }
+  })
+
+  if (!opened) notify('Не удалось открыть клавиатуру Lampa', 'error')
+}
+
+function vkMenu(parsed, original) {
+  var items = [
+    {
+      title: 'Смотреть в плеере VK',
+      subtitle: 'Официальный embed-плеер · ' + parsed.owner_id + '_' + parsed.video_id,
+      action: 'embed'
+    },
+    {
+      title: 'Открыть страницу VK',
+      subtitle: 'Официальная страница видеозаписи',
+      action: 'external'
+    },
+    {
+      title: 'Сведения',
+      subtitle: 'Режим, домен, что именно откроется',
+      action: 'info'
+    },
+    { title: 'Изменить ссылку', action: 'edit' },
+    { title: 'Назад', action: 'back' }
+  ]
+
+  showSelect('TVSMART · VK Видео', items, function (selected) {
+    var item = providers.vk.itemFromUrl(original)
+
+    if (selected.action === 'edit') return openVkUrl()
+    if (selected.action === 'back') return openCardMenuSafe()
+    if (!item) return notify('VK: ссылка не разобрана', 'error')
+
+    if (selected.action === 'info') {
+      return showInfo('TVSMART · VK Видео', [
+        ['Владелец', String(parsed.owner_id)],
+        ['Видео', String(parsed.video_id)],
+        ['Режим', 'vk_embed (официальный плеер)'],
+        ['Embed', parsed.embed_url],
+        ['Страница', parsed.page_url],
+        ['Честно', 'TVSMART не конструирует прямые MP4-ссылки VK и не обходит авторизацию']
+      ])
+    }
+
+    activeToken = player.nextGeneration()
+
+    var token = activeToken
+
+    if (selected.action === 'external') {
+      return player.open(item, {
+        id: 'vk-external-' + parsed.owner_id + '-' + parsed.video_id,
+        provider: 'vk',
+        providerName: 'VK Видео',
+        embedUrl: '',
+        pageUrl: parsed.page_url,
+        type: 'embed',
+        quality: 'auto',
+        voice: 'Оригинал',
+        playbackMode: 'external',
+        external: true,
+        ads: false
+      }, { resume: false, token: token })
+    }
+
+    providers.vk.getStreams(item).then(function (streams) {
+      if (!streams.length) {
+        notify('VK: поток не получен', 'error')
+        return
+      }
+
+      player.open(item, streams[0], { streams: streams, resume: false, token: token })
+    })
+
+    return true
+  }, function () {
+    player.cancelAll()
+  })
+}
+
+function openCardMenuSafe() {
+  notify('Откройте TVSMART из карточки фильма или через каталог')
+}
+
+/* ------------------------------------------------------------------ */
+/* RUTUBE manual URL                                                  */
+/* ------------------------------------------------------------------ */
+
+function openRutubeUrl() {
+  if (!lampaInput.supported()) {
+    notify('Клавиатура Lampa недоступна: ни Lampa.Input, ни Lampa.Input.edit', 'error')
+    return
+  }
+
+  var opened = lampaInput.open({
+    value: '',
+    title: 'Ссылка RUTUBE',
+    onSearch: function (value) {
+      var url = String(value || '').replace(/^\s+|\s+$/g, '')
+
+      if (!url) {
+        notify('Ссылка не сохранена: пустая строка')
+        return
+      }
+
+      var rutubeUrl = require('./core/rutube-url')
+      var parsed = rutubeUrl.parse(url)
+
+      if (!parsed) {
+        showInfo('TVSMART · RUTUBE', [
+          ['Ссылка', url],
+          ['Результат', 'Не удалось разобрать публичный адрес RUTUBE'],
+          ['Поддерживается', 'https://rutube.ru/video/<32 hex>/ · https://rutube.ru/play/embed/<32 hex>'],
+          ['Почему', 'TVSMART открывает только официальный плеер RUTUBE и не извлекает закрытые видеопотоки']
+        ])
+
+        return
+      }
+
+      rutubeMenu(parsed, url)
+    },
+    onBack: function () {
+      openCardMenuSafe()
+    }
+  })
+
+  if (!opened) notify('Не удалось открыть клавиатуру Lampa', 'error')
+}
+
+function rutubeMenu(parsed, original) {
+  var items = [
+    {
+      title: 'Смотреть в плеере RUTUBE',
+      subtitle: 'Официальный iframe · ' + parsed.video_id,
+      action: 'embed'
+    },
+    {
+      title: 'Открыть страницу RUTUBE',
+      subtitle: 'Официальная страница видеозаписи',
+      action: 'external'
+    },
+    {
+      title: 'Сведения',
+      subtitle: 'Режим, домен, что именно откроется',
+      action: 'info'
+    },
+    { title: 'Изменить ссылку', action: 'edit' },
+    { title: 'Назад', action: 'back' }
+  ]
+
+  showSelect('TVSMART · RUTUBE', items, function (selected) {
+    var item = providers.rutube.itemFromUrl(original)
+
+    if (selected.action === 'edit') return openRutubeUrl()
+    if (selected.action === 'back') return openCardMenuSafe()
+    if (!item) return notify('RUTUBE: ссылка не разобрана', 'error')
+
+    if (selected.action === 'info') {
+      return showInfo('TVSMART · RUTUBE', [
+        ['Видео', parsed.video_id],
+        ['Режим', 'rutube_embed (официальный плеер)'],
+        ['Embed', parsed.embed_url],
+        ['Страница', parsed.page_url],
+        ['Реклама', 'Реклама RUTUBE показывается как есть и не является доходом TVSMART'],
+        ['Честно', 'TVSMART не извлекает закрытые видеопотоки и не обходит авторизацию']
+      ])
+    }
+
+    activeToken = player.nextGeneration()
+
+    var token = activeToken
+
+    if (selected.action === 'external') {
+      return player.open(item, {
+        id: 'rutube-external-' + parsed.video_id,
+        provider: 'rutube',
+        providerName: 'RUTUBE',
+        embedUrl: '',
+        pageUrl: parsed.page_url,
+        type: 'embed',
+        quality: 'auto',
+        voice: 'Оригинал',
+        playbackMode: 'external',
+        external: true,
+        ads: true
+      }, { resume: false, token: token })
+    }
+
+    providers.rutube.getStreams(item).then(function (streams) {
+      if (!streams.length) {
+        notify('RUTUBE: поток не получен', 'error')
+        return
+      }
+
+      var history = store.historyGet('rutube', item.id)
+      var startTime = history ? history.position : 0
+
+      player.open(item, streams[0], { streams: streams, resume: startTime > 5, token: token })
+    })
+
+    return true
+  }, function () {
+    player.cancelAll()
+  })
 }
 
 /* ------------------------------------------------------------------ */
@@ -733,31 +1789,28 @@ function openDirect() {
 }
 
 function editDirect(current) {
-  if (!window.Lampa || !util.isFunction(window.Lampa.Input)) {
-    notify('Введите адрес в Настройки → TVSMART → Прямая ссылка', 'error')
+  if (!lampaInput.supported()) {
+    notify('Клавиатура Lampa недоступна. Введите адрес в Настройки → TVSMART → Прямая ссылка', 'error')
     return
   }
 
-  try {
-    window.Lampa.Input({
-      input: current || '',
-      onSearch: function (value) {
-        var url = String(value || '').replace(/^\s+|\s+$/g, '')
+  var opened = lampaInput.open({
+    value: current || '',
+    title: 'Прямая ссылка',
+    onSearch: function (value) {
+      var url = String(value || '').replace(/^\s+|\s+$/g, '')
 
-        store.setField(store.SETTINGS.direct, url)
+      store.setField(store.SETTINGS.direct, url)
 
-        if (!url) notify('Адрес не сохранён: пустая строка')
-        else directMenu(url)
-      },
-      onBack: function () {
-        openDirect()
-      }
-    })
-  }
-  catch (e) {
-    store.diagPush('error', 'ввод адреса: ' + (e && e.message ? e.message : e))
-    notify('Клавиатура недоступна. Откройте Настройки → TVSMART → Прямая ссылка', 'error')
-  }
+      if (!url) notify('Адрес не сохранён: пустая строка')
+      else directMenu(url)
+    },
+    onBack: function () {
+      openDirect()
+    }
+  })
+
+  if (!opened) notify('Не удалось открыть клавиатуру. Откройте Настройки → TVSMART → Прямая ссылка', 'error')
 }
 
 function directItem(url) {
@@ -799,7 +1852,9 @@ function directMenu(url) {
       var item = directItem(url)
       var sorted = rankedStreams(streams, item, null)
 
-      player.play(item, sorted[0], { streams: streams, resume: false })
+      activeToken = player.nextGeneration()
+
+      player.open(item, sorted[0], { streams: streams, resume: false, token: activeToken })
     }).catch(function (error) {
       showInfo('TVSMART · адрес недоступен', [
         ['Адрес', url],
@@ -920,6 +1975,11 @@ function openQuickSettings() {
       action: 'lampac'
     },
     {
+      title: 'Показывать тестовые источники',
+      subtitle: store.showTestSources() ? 'Включено: демо и архивные тесты участвуют в поиске' : 'Выключено: только реальные фильмы',
+      action: 'tests'
+    },
+    {
       title: 'Очистить историю просмотра',
       subtitle: store.historyCount() + ' записей',
       action: 'clear_history'
@@ -933,7 +1993,6 @@ function openQuickSettings() {
     if (item.action === 'auto') {
       store.setField(store.SETTINGS.autoSelect, !store.autoSelectEnabled())
       providers.clearCache()
-      resolved = {}
     }
     if (item.action === 'progress') {
       store.setField(store.SETTINGS.saveProgress, !store.saveProgressEnabled())
@@ -943,7 +2002,6 @@ function openQuickSettings() {
     if (item.action === 'saver') {
       store.setField(store.SETTINGS.dataSaver, !store.dataSaverEnabled())
       providers.clearCache()
-      resolved = {}
     }
     if (item.action === 'card') store.setField(store.SETTINGS.cardButton, !store.cardButtonEnabled())
     if (item.action === 'menu') store.setField(store.SETTINGS.menuItem, !store.menuItemEnabled())
@@ -956,11 +2014,14 @@ function openQuickSettings() {
       store.setField(store.SETTINGS.voice, store.preferredVoice() === 'original' ? 'any' : 'original')
     }
     if (item.action === 'provider') {
-      var p = ['auto', 'demo', 'open']
+      var p = ['auto', 'rutube', 'open', 'archive', 'demo']
       var pi = p.indexOf(store.preferredProvider())
       store.setField(store.SETTINGS.provider, p[(pi + 1) % p.length])
       providers.clearCache()
-      resolved = {}
+    }
+    if (item.action === 'tests') {
+      store.setField(store.SETTINGS.showTests, !store.showTestSources())
+      providers.clearCache()
     }
     if (item.action === 'direct') return editDirect(store.directUrl())
     if (item.action === 'lampac') {
@@ -1000,22 +2061,49 @@ function diagnosticRows() {
   var error = store.lastError()
   var state = player.state()
   var rows = []
+  var archive = providers.archiveState()
+  var cacheStats = providers.cacheStats()
+  var extensions = subtitleExtensions()
 
   rows.push([null, 'Плагин и платформа'])
   rows.push(['Версия TVSMART Online', VERSION])
   rows.push(['Версия Lampa', (window.Lampa && window.Lampa.Manifest && window.Lampa.Manifest.app_version) || 'Нет данных'])
   rows.push(['Цифровая версия Lampa', (window.Lampa && window.Lampa.Manifest && window.Lampa.Manifest.app_digital) || 'Нет данных'])
   rows.push(['Платформа', platformName()])
+  rows.push(['Клавиатура Lampa', lampaInput.variant() === 'none' ? 'НЕДОСТУПНА' : lampaInput.variant()])
+  rows.push(['DASH', require('./playback/router').dashSupported() ? 'поддерживается' : 'не поддерживается'])
   rows.push(['Плеер Lampa', state.ready ? 'доступен' : 'НЕДОСТУПЕН'])
+  rows.push(['Embed-плеер', (state.embed || state.rutube) ? 'открыт' : 'закрыт'])
   rows.push(['Сессия воспроизведения', state.active
     ? state.session.title + ' · ' + state.session.provider + '/' + state.session.quality + ' · ' + util.hms(state.session.current)
     : 'нет'])
 
   rows.push([null, 'Каталог'])
   rows.push(['Источник', catalog.source === 'network' ? 'GitHub Pages' : 'встроенная копия'])
+  rows.push(['Схема', 'v' + catalog.schema])
   rows.push(['Фильмов', String(catalog.count || 0)])
+  rows.push(['Ошибок схемы', String((catalog.errors || []).length)])
   rows.push(['Последнее обновление', catalog.at || 'Нет данных'])
   rows.push(['Ошибка обновления', catalog.error || 'нет'])
+
+  rows.push([null, 'Internet Archive'])
+  rows.push(['Проверено фильмов', String(archive.films || 0) + ' из ' + archive.curated])
+  rows.push(['Проверено в', archive.at || 'Нет данных'])
+  rows.push(['Ошибка', archive.error || 'нет'])
+
+  rows.push([null, 'VK Видео'])
+  rows.push(['Каталог VK', 'отключён: официальная API требует пользовательский токен'])
+  rows.push(['Ручная ссылка', store.vkUrl() ? util.hostOf(store.vkUrl()) : 'не задана'])
+  rows.push(['Режим', 'vk_embed (официальный плеер)'])
+  rows.push(['Прямой MP4', 'не запрашивается без официального API'])
+
+  var rutube = providers.rutubeState()
+
+  rows.push([null, 'RUTUBE'])
+  rows.push(['Записей в каталоге', String(rutube.count)])
+  rows.push(['Обновлён', rutube.updated || 'Нет данных'])
+  rows.push(['Режим', 'rutube_embed (официальный плеер)'])
+  rows.push(['Реклама', 'показывается поставщиком; не доход TVSMART'])
 
   rows.push([null, 'Провайдеры'])
   var list = providers.all()
@@ -1028,6 +2116,14 @@ function diagnosticRows() {
 
     rows.push([provider.name, status + ' · ' + provider.description])
   }
+
+  rows.push([null, 'Кеши'])
+  rows.push(['Метаданные', String(cacheStats.metadata) + ' записей'])
+  rows.push(['Источники', String(cacheStats.sources) + ' записей'])
+  rows.push(['Поиск', String(cacheStats.search) + ' записей · поколение ' + cacheStats.generations.search])
+  rows.push(['Потоки', String(cacheStats.streams) + ' записей'])
+  rows.push(['Проверка источников', String(cacheStats.health) + ' записей'])
+  rows.push(['HTTP', String(http.cacheSize()) + ' записей'])
 
   rows.push([null, 'Попытки разрешения источников'])
 
@@ -1048,13 +2144,26 @@ function diagnosticRows() {
   rows.push(['Последний запуск', timing ? timing.title + ' (' + timing.at + ')' : 'Нет данных'])
   rows.push(['История просмотра', store.historyCount() + ' записей'])
   rows.push(['Статистика источников', String(Object.keys(store.statsAll()).length) + ' записей'])
-  rows.push(['HTTP-кеш', String(http.cacheSize()) + ' записей'])
   rows.push(['Последняя ошибка', error ? error.m + ' (' + error.t + ')' : 'Нет данных'])
+  rows.push(['Расширения субтитров', extensions.length ? extensions.join(', ') : 'не обнаружены'])
 
   rows.push([null, 'Рейтинг источников'])
   rows.push(['Веса', '30% успех · 20% скорость · 20% озвучка · 15% качество · 10% без рекламы · 5% прошлый выбор'])
 
   return rows
+}
+
+function subtitleExtensions() {
+  var found = []
+  var names = ['ASS', 'SRT', 'VTT', 'SSA']
+
+  for (var i = 0; i < names.length; i++) {
+    var name = names[i]
+
+    if (window.Lampa && window.Lampa.Subtitles && window.Lampa.Subtitles[name]) found.push(name)
+  }
+
+  return found
 }
 
 function platformName() {
@@ -1171,7 +2280,6 @@ function addSettings() {
       field: { name: 'Приоритет качества', description: 'Влияет на оценку источников (вес 15%)' },
       onChange: function () {
         providers.clearCache()
-        resolved = {}
       }
     })
 
@@ -1186,7 +2294,6 @@ function addSettings() {
       field: { name: 'Приоритет озвучки', description: 'Влияет на оценку источников (вес 20%)' },
       onChange: function () {
         providers.clearCache()
-        resolved = {}
       }
     })
 
@@ -1195,13 +2302,12 @@ function addSettings() {
       param: {
         name: store.SETTINGS.provider,
         type: 'select',
-        values: { auto: 'Авто', demo: 'Демо', open: 'Открытый каталог' },
+        values: { auto: 'Авто', archive: 'Internet Archive', open: 'Открытый каталог', demo: 'Демо' },
         default: 'auto'
       },
-      field: { name: 'Провайдер по умолчанию', description: 'Прямая ссылка и Lampac подключаются отдельно' },
+      field: { name: 'Провайдер по умолчанию', description: 'VK, прямая ссылка и Lampac подключаются отдельно' },
       onChange: function () {
         providers.clearCache()
-        resolved = {}
       }
     })
 
@@ -1209,6 +2315,12 @@ function addSettings() {
       component: 'tvsmart',
       param: { name: store.SETTINGS.direct, type: 'input', values: '', default: '', placeholder: 'https://example.com/video.mp4' },
       field: { name: 'Прямая ссылка', description: 'Только HTTPS: MP4, M3U8 или MPD' }
+    })
+
+    window.Lampa.SettingsApi.addParam({
+      component: 'tvsmart',
+      param: { name: store.SETTINGS.vkUrl, type: 'input', values: '', default: '', placeholder: 'https://vk.com/video-1_2' },
+      field: { name: 'VK Видео: публичная ссылка', description: 'Официальный плеер VK; прямой MP4 не конструируется' }
     })
 
     window.Lampa.SettingsApi.addParam({
@@ -1223,7 +2335,6 @@ function addSettings() {
       field: { name: 'Автоматический выбор источника', description: 'Рейтинг TVSMART выбирает лучший поток' },
       onChange: function () {
         providers.clearCache()
-        resolved = {}
       }
     })
 
@@ -1233,7 +2344,6 @@ function addSettings() {
       field: { name: 'Запускать последнюю успешную версию', description: 'Учитывать прошлый выбор в рейтинге (вес 5%)' },
       onChange: function () {
         providers.clearCache()
-        resolved = {}
       }
     })
 
@@ -1258,7 +2368,6 @@ function addSettings() {
       field: { name: 'Экономия трафика', description: 'Предпочитать 480p и ниже при равном рейтинге' },
       onChange: function () {
         providers.clearCache()
-        resolved = {}
       }
     })
 
@@ -1268,7 +2377,6 @@ function addSettings() {
       field: { name: 'Таймаут запроса, секунды', description: 'От 4 до 60 секунд; по умолчанию 12' },
       onChange: function () {
         providers.clearCache()
-        resolved = {}
       }
     })
 
@@ -1285,7 +2393,6 @@ function addSettings() {
       onChange: function () {
         store.resetAll(true)
         providers.clearCache()
-        resolved = {}
 
         notify('Настройки TVSMART сброшены')
         updateEntryPoints()
@@ -1299,7 +2406,6 @@ function addSettings() {
       onChange: function () {
         providers.clearCache()
         http.clearCache()
-        resolved = {}
 
         notify('Кэш TVSMART очищен')
       }

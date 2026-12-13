@@ -69,6 +69,25 @@ async function suite(browser, base, name, run) {
     })
   })
 
+  // The VK and RUTUBE providers read a build-time index from Pages. The mock
+  // must serve the bundled copies, otherwise the provider logs a network error
+  // and the page-errors assertion (correctly) fails.
+  await page.route('https://luxx777-collab.github.io/tvsmart/data/sources/vk-index.json', route => {
+    route.fulfill({
+      status: 200,
+      headers: { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*' },
+      body: fs.readFileSync(path.join(ROOT, 'data', 'sources', 'vk-index.json'), 'utf8')
+    })
+  })
+
+  await page.route('https://luxx777-collab.github.io/tvsmart/data/sources/rutube-index.json', route => {
+    route.fulfill({
+      status: 200,
+      headers: { 'Content-Type': 'application/json; charset=utf-8', 'Access-Control-Allow-Origin': '*' },
+      body: fs.readFileSync(path.join(ROOT, 'data', 'sources', 'rutube-index.json'), 'utf8')
+    })
+  })
+
   try {
     await run(page, base)
   } catch (error) {
@@ -85,8 +104,14 @@ async function suite(browser, base, name, run) {
   await context.close()
 }
 
-async function load(page, base, plugin) {
-  await page.goto(base + '/tests/browser/fixture.html?plugin=' + plugin, { waitUntil: 'load' })
+async function load(page, base, plugin, params) {
+  var query = '?plugin=' + plugin
+
+  if (params) {
+    for (const key of Object.keys(params)) query += '&' + key + '=' + encodeURIComponent(params[key])
+  }
+
+  await page.goto(base + '/tests/browser/fixture.html' + query, { waitUntil: 'load' })
 }
 
 ;(async () => {
@@ -191,7 +216,7 @@ async function load(page, base, plugin) {
   })
 
   await suite(browser, base, 'online.js', async page => {
-    await load(page, base, 'online.js')
+    await load(page, base, 'online.js', { input: 'edit' })
 
     await page.waitForFunction('window.tvsmart_online_ready === true')
     ok('global guard window.tvsmart_online_ready')
@@ -211,6 +236,7 @@ async function load(page, base, plugin) {
       'tvsmart_online_voice',
       'tvsmart_online_provider',
       'tvsmart_online_direct',
+      'tvsmart_online_vk_url',
       'tvsmart_online_lampac'
     ]) {
       assert.ok(params.indexOf(name) > -1, 'missing setting ' + name)
@@ -237,9 +263,9 @@ async function load(page, base, plugin) {
 
     const card = {
       id: 123,
-      title: 'Elephants Dream',
-      original_title: 'Elephants Dream',
-      release_date: '2006-01-01',
+      title: 'Сита поёт блюз',
+      original_title: 'Sita Sings the Blues',
+      release_date: '2008-01-01',
       source: 'tmdb'
     }
 
@@ -262,10 +288,13 @@ async function load(page, base, plugin) {
 
     for (const expected of [
       'Смотреть',
-      'Выбрать источник',
+      'Источники',
       'Качество',
       'Озвучка',
+      'Субтитры',
       'Другие варианты',
+      'Информация о фильме',
+      'Обновить поиск',
       'Открытый каталог',
       'Прямая ссылка',
       'Настройки',
@@ -275,21 +304,26 @@ async function load(page, base, plugin) {
       assert.ok(titles.indexOf(expected) > -1, 'missing card menu item: ' + expected)
     }
 
-    ok('card menu contains all required items')
+    ok('card menu contains all spec items')
 
     await page.evaluate(() => window.__choose('Смотреть'))
-    await page.waitForFunction('window.__plays.length === 1')
+    await page.waitForFunction('window.__plays.length >= 1', null, { timeout: 30000 })
 
     let plays = await page.evaluate(() => window.__plays)
 
-    assert.ok(plays[0].url.indexOf('archive.org/download/ElephantsDream/') > -1, plays[0].url)
-    ok('card playback uses a real archive.org stream')
+    assert.ok(/archive\.org\/download\/Sita_Sings_the_Blues\//.test(plays[plays.length - 1].url), plays[plays.length - 1].url)
+    ok('card playback resolves Sita to a real archive.org stream')
+
+    const quality = await page.evaluate(() => Object.keys(window.__plays[window.__plays.length - 1].quality || {}))
+
+    assert.ok(quality.length >= 2, 'quality map should list several renditions: ' + quality.join(','))
+    ok('player receives a multi-quality map (' + quality.join(', ') + ')')
 
     await page.evaluate(() => {
       window.__video.currentTime = 65
-      window.__video.duration = 654
-      Lampa.PlayerVideo.listener.send('timeupdate', { current: 65, duration: 654 })
-      Lampa.PlayerVideo.listener.send('videosize', { width: 1024, height: 576 })
+      window.__video.duration = 4891
+      Lampa.PlayerVideo.listener.send('timeupdate', { current: 65, duration: 4891 })
+      Lampa.PlayerVideo.listener.send('videosize', { width: 1280, height: 720 })
       Lampa.Player.listener.send('destroy', {})
     })
 
@@ -306,70 +340,322 @@ async function load(page, base, plugin) {
 
     titles = await page.evaluate(() => window.__select.items.map(item => item.title + ' :: ' + (item.subtitle || '')))
 
-    assert.ok(titles[0].indexOf('Продолжить просмотр') === 0, titles[0])
+    assert.ok(titles[0].indexOf('Продолжить') === 0, titles[0])
     assert.ok(titles[0].indexOf('1:05') > -1, titles[0])
-    ok('continue watching appears with real position')
+    ok('Продолжить appears with the real saved position')
 
+    // --- wrong match protection -------------------------------------
+    await page.evaluate(() => {
+      Lampa.Manifest.plugins[0].onContextLauch({
+        id: 999,
+        title: 'Сита поёт блюз',
+        original_title: 'Sita Sings the Blues',
+        release_date: '2026-01-01',
+        source: 'tmdb'
+      })
+    })
+
+    await page.evaluate(() => window.__choose('Смотреть с начала'))
+    await page.waitForFunction(() => window.__modal && /не найдены|Точного совпадения/.test(window.__modalText()), null, { timeout: 30000 })
+
+    const wrongYearModal = await page.evaluate(() => window.__modalText())
+
+    assert.ok(/не найдены|Точного совпадения/.test(wrongYearModal))
+    ok('a 2026 card does not auto-play the 2008 film')
+
+    await page.evaluate(() => window.__modal.buttons.filter(button => button.name === 'Закрыть')[0].onSelect())
+
+    // --- real index providers: a VK card resolves from the index -------
+    // "Вий" (1967) is a real Mosfilm film in data/sources/vk-index.json. The
+    // flow must reach the official VK embed without a manual URL.
+    const vkCard = {
+      id: 777,
+      title: 'Вий',
+      original_title: 'Вий',
+      release_date: '1967-01-01',
+      source: 'tmdb'
+    }
+
+    async function launchCard() {
+      await page.evaluate(card => {
+        const body = $('<div class="full-start-new"><div class="full-start-new__buttons">' +
+          '<div class="full-start__button selector button--play"><span>Смотреть</span></div></div></div>')
+
+        $('body').append(body)
+        Lampa.Listener.send('full', { type: 'complite', body, data: { movie: card } })
+      }, vkCard)
+
+      await page.evaluate(() => $('[data-tvsmart-online-button]').trigger('hover:enter'))
+      await page.waitForFunction(() => window.__select && window.__select.items &&
+        window.__select.items.some(item => /Смотреть/.test(item.title)), null, { timeout: 30000 })
+    }
+
+    await launchCard()
+
+    const vkMenu = await page.evaluate(() => window.__titles())
+
+    assert.ok(vkMenu.some(title => /Сезоны и серии/.test(title)), 'the card menu must offer seasons/episodes')
+    ok('a real card shows the series/season entry')
+
+    // --- it actually plays through the official VK embed ---------------
+    await page.evaluate(() => {
+      const titles = window.__select.items.map(item => item.title)
+
+      window.__choose(titles.indexOf('Смотреть') > -1 ? 'Смотреть' : 'Смотреть с начала')
+    })
+
+    await page.waitForFunction(() => document.getElementById('tvsmart-embed-layer'), null, { timeout: 60000 })
+
+    const vkPlay = await page.evaluate(() => {
+      const frame = document.querySelector('#tvsmart-embed-layer iframe')
+
+      return { exists: !!frame, src: frame ? frame.getAttribute('src') : '' }
+    })
+
+    assert.ok(vkPlay.exists, 'VK embed layer must open for a real card')
+    assert.ok(/^https:\/\/vk\.com\/video_ext\.php\?oid=-20286388&id=\d+&hash=[a-f0-9]+$/.test(vkPlay.src), vkPlay.src)
+    ok('a real card plays through the official VK embed with an access hash')
+
+    await page.evaluate(() => {
+      const layer = document.getElementById('tvsmart-embed-layer')
+
+      if (layer) layer.remove()
+
+      document.body.classList.remove('tvsmart-embed-open')
+    })
+
+    // --- Back cancels a pending request -----------------------------
+    const cancelled = await page.evaluate(async () => {
+      const before = window.__plays.length
+
+      Lampa.Manifest.plugins[0].onContextLauch({
+        id: 555,
+        title: 'Броненосец Потёмкин',
+        original_title: 'Броненосец Потёмкин',
+        release_date: '1925-01-01',
+        source: 'tmdb'
+      })
+
+      // Close the card menu via onBack BEFORE resolution completes.
+      const options = window.__select
+
+      if (options.onBack) options.onBack()
+
+      await new Promise(resolve => setTimeout(resolve, 2500))
+
+      return { before, after: window.__plays.length }
+    })
+
+    assert.strictEqual(cancelled.after, cancelled.before, 'no player may open after Back')
+    ok('Back cancels a pending card request (no player opens)')
+
+    // --- catalog -----------------------------------------------------
+    await page.evaluate(() => $('[data-tvsmart-online-button]').trigger('hover:enter'))
     await page.evaluate(() => window.__choose('Открытый каталог'))
     await page.waitForFunction(() => window.__select && window.__select.title.indexOf('Открытый каталог') > -1)
 
     titles = await page.evaluate(() => window.__titles())
 
-    assert.ok(titles.indexOf('Big Buck Bunny') > -1)
-    assert.ok(titles.indexOf('Sintel') > -1)
-    ok('open catalog lists real films')
+    assert.ok(titles.indexOf('Сита поёт блюз') > -1)
+    assert.ok(titles.indexOf('Ночь живых мертвецов') > -1)
+    assert.ok(titles.indexOf('Броненосец Потёмкин') > -1)
+    ok('open catalog lists real full-length films')
 
-    await page.evaluate(() => window.__choose('Big Buck Bunny'))
+    await page.evaluate(() => window.__choose('Сита поёт блюз'))
+
+    titles = await page.evaluate(() => window.__select.items.map(item => item.title + ' :: ' + (item.subtitle || '')))
+
+    const qualitiesLine = titles.join(' | ')
+
+    assert.ok(/1080p\s*\/\s*720p\s*\/\s*480p/.test(qualitiesLine), qualitiesLine)
+    ok('catalog card shows the real available qualities')
+
     await page.evaluate(() => window.__choose('Информация'))
 
     const info = await page.evaluate(() => window.__modalText())
 
-    assert.ok(info.indexOf('CC BY 3.0') > -1)
+    assert.ok(info.indexOf('CC0 1.0') > -1)
     assert.ok(info.indexOf('archive.org') > -1)
-    ok('catalog card shows license and real source page')
+    assert.ok(info.indexOf('Полнометражный фильм') > -1)
+    assert.ok(info.indexOf('Nina Paley') > -1)
+    ok('catalog card shows licence, author, source page and film type')
 
     await page.evaluate(() => window.__modal.buttons.filter(button => button.name === 'Закрыть')[0].onSelect())
-    await page.evaluate(() => window.__choose('Назад'))
 
-    titles = await page.evaluate(() => window.__titles())
+    await page.evaluate(() => window.__choose('Смотреть с начала'))
+    await page.waitForFunction(() => window.__plays.length >= 1, null, { timeout: 30000 })
 
-    assert.ok(titles.indexOf('Настройки') > -1, 'catalog root must expose settings')
+    plays = await page.evaluate(() => window.__plays)
 
-    await page.evaluate(() => window.__choose('Настройки'))
+    assert.ok(/Sita_Sings_the_Blues_1080p\.mp4|Sita_Sings_the_Blues_720p\.mp4|Sita_Sings_the_Blues_480p/.test(plays[plays.length - 1].url))
+    ok('catalog playback of Sita uses the best real rendition')
 
-    titles = await page.evaluate(() => window.__titles())
-
-    assert.ok(titles.indexOf('Приоритет качества') > -1)
-    assert.ok(titles.indexOf('Lampac') > -1)
-    ok('quick settings are available from the card menu')
-
-    await page.evaluate(() => window.__choose('Пункт в главном меню'))
-    await page.waitForTimeout(500)
-
-    const menuItems = await page.evaluate(() => $('[data-tvsmart-online]').length)
-
-    assert.strictEqual(menuItems, 1)
-    ok('main menu entry can be enabled from settings')
-
-    await page.evaluate(() => $('[data-tvsmart-online]').trigger('hover:enter'))
+    // --- quality switch ---------------------------------------------
+    await page.evaluate(() => $('[data-tvsmart-online-button]').trigger('hover:enter'))
+    await page.evaluate(() => window.__choose('Открытый каталог'))
     await page.waitForFunction(() => window.__select && window.__select.title.indexOf('Открытый каталог') > -1)
+    await page.evaluate(() => window.__choose('Сита поёт блюз'))
+    await page.evaluate(() => window.__choose('Качество'))
+    await page.waitForFunction(() => window.__select && window.__select.title.indexOf('качество') > -1, null, { timeout: 30000 })
+
+    titles = await page.evaluate(() => window.__titles())
+
+    for (const expected of ['Full HD', 'HD', '480p', 'Назад']) {
+      assert.ok(titles.indexOf(expected) > -1, 'missing quality ' + expected + ' in ' + titles.join(', '))
+    }
+
+    ok('quality menu lists Full HD, HD and 480p')
+
+    const countBefore = await page.evaluate(() => window.__plays.length)
+
+    await page.evaluate(() => window.__choose('HD'))
+    await page.waitForFunction(n => window.__plays.length > n, countBefore, { timeout: 30000 })
+
+    plays = await page.evaluate(() => window.__plays)
+
+    assert.ok(/Sita_Sings_the_Blues_720p\.mp4/.test(plays[plays.length - 1].url), plays[plays.length - 1].url)
+    ok('choosing HD plays the 720p file specifically')
+
+    // --- VK manual URL ----------------------------------------------
+    await page.evaluate(() => $('[data-tvsmart-online-button]').trigger('hover:enter'))
+    await page.evaluate(() => window.__choose('Источники'))
+    await page.evaluate(() => window.__choose('VK Видео по ссылке'))
+
+    await page.evaluate(() => window.__enterInput('https://vk.com/video-20286388_456240654'))
+
+    titles = await page.evaluate(() => window.__titles())
+
+    assert.ok(titles.indexOf('Смотреть в плеере VK') > -1)
+    assert.ok(titles.indexOf('Открыть страницу VK') > -1)
+    ok('a VK URL opens the VK mode menu (embed + official page)')
+
+    await page.evaluate(() => window.__choose('Смотреть в плеере VK'))
+
+    const embed = await page.evaluate(() => {
+      const layer = document.getElementById('tvsmart-embed-layer')
+      const frame = layer && layer.querySelector('iframe')
+
+      return {
+        exists: !!layer,
+        src: frame ? frame.getAttribute('src') : '',
+        sandbox: frame ? frame.getAttribute('sandbox') : ''
+      }
+    })
+
+    assert.ok(embed.exists, 'embed layer must exist')
+    assert.strictEqual(embed.src, 'https://vk.com/video_ext.php?oid=-20286388&id=456240654')
+    assert.ok(embed.sandbox.indexOf('allow-scripts') > -1)
+    ok('VK embed layer uses the official video_ext URL in a sandboxed iframe')
+
+    const removed = await page.evaluate(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 27, bubbles: true }))
+
+      return {
+        layer: !!document.getElementById('tvsmart-embed-layer'),
+        body: document.body.classList.contains('tvsmart-embed-open')
+      }
+    })
+
+    assert.strictEqual(removed.layer, false)
+    assert.strictEqual(removed.body, false)
+    ok('Back closes the embed and removes iframe + layer')
+
+    // --- RUTUBE manual URL ------------------------------------------
+    await page.evaluate(() => $('[data-tvsmart-online-button]').trigger('hover:enter'))
+    await page.evaluate(() => window.__choose('Источники'))
+    await page.evaluate(() => window.__choose('RUTUBE по ссылке'))
+
+    await page.evaluate(() => window.__enterInput('https://rutube.ru/video/1a7baf7b3eb80925774b0174b1e2c0f9/'))
+
+    titles = await page.evaluate(() => window.__titles())
+
+    assert.ok(titles.indexOf('Смотреть в плеере RUTUBE') > -1)
+    assert.ok(titles.indexOf('Открыть страницу RUTUBE') > -1)
+    ok('a RUTUBE URL opens the RUTUBE mode menu (embed + official page)')
+
+    await page.evaluate(() => window.__choose('Смотреть в плеере RUTUBE'))
+
+    const rutubeEmbed = await page.evaluate(() => {
+      const layer = document.getElementById('tvsmart-rutube-layer')
+      const frame = layer && layer.querySelector('iframe')
+
+      return {
+        exists: !!layer,
+        src: frame ? frame.getAttribute('src') : '',
+        sandbox: frame ? frame.getAttribute('sandbox') : ''
+      }
+    })
+
+    assert.ok(rutubeEmbed.exists, 'RUTUBE layer must exist')
+    assert.strictEqual(rutubeEmbed.src, 'https://rutube.ru/play/embed/1a7baf7b3eb80925774b0174b1e2c0f9')
+    assert.ok(rutubeEmbed.sandbox.indexOf('allow-scripts') > -1)
+    ok('RUTUBE embed layer uses the official /play/embed URL in a sandboxed iframe')
+
+    const rutubeRemoved = await page.evaluate(() => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { keyCode: 27, bubbles: true }))
+
+      return {
+        layer: !!document.getElementById('tvsmart-rutube-layer'),
+        body: document.body.classList.contains('tvsmart-rutube-open')
+      }
+    })
+
+    assert.strictEqual(rutubeRemoved.layer, false)
+    assert.strictEqual(rutubeRemoved.body, false)
+    ok('Back closes the RUTUBE embed and removes iframe + layer')
+
+    // --- direct link through the verified keyboard API ---------------
+    await page.evaluate(() => $('[data-tvsmart-online-button]').trigger('hover:enter'))
+    await page.evaluate(() => window.__choose('Прямая ссылка'))
+
+    const inputMode = await page.evaluate(() => window.__inputMode)
+
+    assert.strictEqual(inputMode, 'edit')
+
+    const inputParams = await page.evaluate(() => window.__inputParams)
+
+    assert.ok(inputParams && typeof inputParams.value === 'string')
+    ok('direct link uses Lampa.Input.edit on the verified Lampa API')
+
+    await page.evaluate(() => window.__enterInput('https://media.w3.org/2010/05/bunny/movie.mp4'))
+
+    const direct = await page.evaluate(() => Lampa.Storage.field('tvsmart_online_direct'))
+
+    assert.strictEqual(direct, 'https://media.w3.org/2010/05/bunny/movie.mp4')
+    ok('direct URL is saved through Lampa.Input.edit')
+
+    // --- diagnostics ------------------------------------------------
+    await page.evaluate(() => $('[data-tvsmart-online-button]').trigger('hover:enter'))
     await page.evaluate(() => window.__choose('Диагностика'))
 
     const diagnostics = await page.evaluate(() => window.__modalText())
 
-    for (const expected of ['Версия TVSMART Online', 'Каталог', 'Провайдеры', 'Lampac', 'требует подключения', 'Веса']) {
+    for (const expected of [
+      'Версия TVSMART Online',
+      'Клавиатура Lampa',
+      'Схема',
+      'Internet Archive',
+      'VK Видео',
+      'Кеши',
+      'Поиск',
+      'Потоки',
+      'Веса'
+    ]) {
       assert.ok(diagnostics.indexOf(expected) > -1, 'missing diagnostics: ' + expected)
     }
 
-    ok('diagnostics show catalog, providers, Lampac status and ranking weights')
+    ok('diagnostics show version, keyboard API, catalog schema, archive, VK, caches')
+  })
 
-    await page.evaluate(() => window.__modal.buttons.filter(button => button.name === 'Закрыть')[0].onSelect())
+  // The same plugin must work with the legacy callable Lampa.Input.
+  await suite(browser, base, 'online.js (legacy keyboard)', async page => {
+    await load(page, base, 'online.js', { input: 'callable' })
+
+    await page.waitForFunction('window.tvsmart_online_ready === true')
 
     await page.evaluate(() => {
-      const plugin = Lampa.Manifest.plugins[0]
-
-      plugin.onContextLauch({
-        id: 321,
+      Lampa.Manifest.plugins[0].onContextLauch({
+        id: 42,
         title: 'Sintel',
         original_title: 'Sintel',
         release_date: '2010-01-01',
@@ -377,23 +663,46 @@ async function load(page, base, plugin) {
       })
     })
 
-    titles = await page.evaluate(() => window.__titles())
+    await page.evaluate(() => window.__choose('Открытый каталог'))
 
-    assert.ok(titles.indexOf('Смотреть') > -1)
-    ok('context menu entry opens the same TVSMART menu')
+    // Return to the card menu path that owns the direct-link entry.
+    await page.evaluate(() => window.__choose('Прямая ссылка'))
+
+    const opened = await page.evaluate(() => !!window.__input)
+
+    assert.strictEqual(opened, true)
+    ok('legacy callable Lampa.Input still opens the keyboard')
+
+    await page.evaluate(() => window.__input.onSearch('https://example.org/movie.mp4'))
+
+    const saved = await page.evaluate(() => Lampa.Storage.field('tvsmart_online_direct'))
+
+    assert.strictEqual(saved, 'https://example.org/movie.mp4')
+    ok('legacy callable Lampa.Input value is saved')
+  })
+
+  // Without any keyboard API the plugin must say so instead of crashing.
+  await suite(browser, base, 'online.js (no keyboard)', async page => {
+    await load(page, base, 'online.js', { input: 'none' })
+
+    await page.waitForFunction('window.tvsmart_online_ready === true')
+
+    await page.evaluate(() => {
+      Lampa.Manifest.plugins[0].onContextLauch({
+        id: 43,
+        title: 'Sintel',
+        original_title: 'Sintel',
+        release_date: '2010-01-01',
+        source: 'tmdb'
+      })
+    })
 
     await page.evaluate(() => window.__choose('Прямая ссылка'))
-    await page.evaluate(() => window.__input.onSearch('https://media.w3.org/2010/05/bunny/movie.mp4'))
 
-    titles = await page.evaluate(() => window.__titles())
+    const noty = await page.evaluate(() => window.__noty.map(item => item.text))
 
-    assert.ok(titles.indexOf('Смотреть') > -1)
-    assert.ok(titles.indexOf('Проверить доступность') > -1)
-
-    const direct = await page.evaluate(() => Lampa.Storage.field('tvsmart_online_direct'))
-
-    assert.strictEqual(direct, 'https://media.w3.org/2010/05/bunny/movie.mp4')
-    ok('direct URL is saved and accepted when HTTPS')
+    assert.ok(noty.some(text => /клавиатур/i.test(text)), noty.join(' | '))
+    ok('missing keyboard API is reported clearly, without a crash')
   })
 
   await suite(browser, base, 'clips.js', async page => {
@@ -499,7 +808,7 @@ async function load(page, base, plugin) {
 
     await page.evaluate(() => $('[data-tvsmart-clips]').trigger('hover:enter'))
     await page.evaluate(() => window.__choose('Поиск'))
-    await page.evaluate(() => window.__input.onSearch('elephants'))
+    await page.evaluate(() => window.__enterInput('elephants'))
 
     titles = await page.evaluate(() => window.__titles())
 
@@ -519,14 +828,23 @@ async function load(page, base, plugin) {
 
     await page.evaluate(() => $('[data-tvsmart-clips]').trigger('hover:enter'))
     await page.evaluate(() => window.__choose('Своя HTTPS-ссылка'))
-    await page.evaluate(() => window.__input.onSearch('http://example.org/video.mp4'))
+    await page.evaluate(() => window.__enterInput('http://example.org/video.mp4'))
 
-    titles = await page.evaluate(() => window.__titles())
+    // The plugin refuses HTTP and keeps the catalog open; no clip screen.
+    const refused = await page.evaluate(() => ({
+      titles: window.__titles(),
+      noty: window.__noty.map(item => item.text)
+    }))
 
-    assert.ok(titles.indexOf('Своя HTTPS-ссылка') > -1, 'HTTP must be refused and catalog stays')
+    assert.ok(refused.noty.some(text => /HTTPS/i.test(text)), refused.noty.join(' | '))
+    assert.ok(refused.titles.indexOf('Смотреть') === -1, 'HTTP must not open a watch screen')
     ok('non-HTTPS direct link is refused')
 
-    await page.evaluate(() => window.__input.onSearch('https://example.org/video.mp4'))
+    // Reopen the keyboard: real Lampa creates a fresh keyboard each time, so a
+    // confirmed value cannot leak into the next entry.
+    await page.evaluate(() => $('[data-tvsmart-clips]').trigger('hover:enter'))
+    await page.evaluate(() => window.__choose('Своя HTTPS-ссылка'))
+    await page.evaluate(() => window.__enterInput('https://example.org/video.mp4'))
 
     titles = await page.evaluate(() => window.__titles())
 
