@@ -357,6 +357,43 @@ function showSeasonsEntry(result, card) {
 /* Card menu                                                          */
 /* ------------------------------------------------------------------ */
 
+/**
+ * Installed Online MOD registers itself in Lampa.Manifest.plugins with
+ * component "online_mod" and onContextLauch(card). No static endpoints here:
+ * the extension owns its own search and playback.
+ */
+function onlineModPlugin() {
+  var list = window.Lampa && window.Lampa.Manifest ? window.Lampa.Manifest.plugins : null
+
+  if (!list) return null
+  if (!list.length) return list.component === 'online_mod' ? list : null
+
+  for (var i = 0; i < list.length; i++) {
+    if (list[i] && list[i].component === 'online_mod') return list[i]
+  }
+
+  return null
+}
+
+function launchOnlineMod(card) {
+  var plugin = onlineModPlugin()
+
+  if (!plugin || !util.isFunction(plugin.onContextLauch)) {
+    notify('Online MOD не установлен: подключите online_mod.js', 'error')
+    return true
+  }
+
+  try {
+    plugin.onContextLauch(card)
+  }
+  catch (e) {
+    store.diagPush('error', 'Online MOD: ' + (e && e.message ? e.message : e))
+    notify('Online MOD не удалось запустить: ' + (e && e.message ? e.message : e), 'error')
+  }
+
+  return true
+}
+
 function openCardMenu(card) {
   if (!store.isEnabled()) {
     notify('TVSMART отключён: Настройки → TVSMART', 'error')
@@ -423,6 +460,12 @@ function openCardMenu(card) {
   })
 
   items.push({
+    title: 'Online MOD',
+    subtitle: 'Открыть установленное расширение на этой карточке',
+    action: 'online-mod'
+  })
+
+  items.push({
     title: 'Информация о фильме',
     subtitle: 'Название, год, совпадение, лицензия',
     action: 'info'
@@ -473,6 +516,7 @@ function openCardMenu(card) {
     if (item.action === 'subtitles') return resolveCard(card).then(function (result) { showSubtitles(result, card) })
     if (item.action === 'variants') return resolveCard(card).then(function (result) { showVariants(result.streams, card, 'TVSMART · варианты') })
     if (item.action === 'info') return resolveCard(card).then(function (result) { showMatchInfo(card, result) })
+    if (item.action === 'online-mod') return launchOnlineMod(card)
     if (item.action === 'clarify') return chooseClarification(card)
     if (item.action === 'clarify-reset') return resetClarification(card)
     if (item.action === 'refresh') return resolveCard(card, true).then(function (result) {

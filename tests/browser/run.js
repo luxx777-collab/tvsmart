@@ -306,6 +306,40 @@ async function load(page, base, plugin, params) {
 
     ok('card menu contains all spec items')
 
+    // --- installed Online MOD is launched from the card menu -----------
+    assert.ok(titles.indexOf('Online MOD') > -1, 'missing card menu item: Online MOD')
+
+    await page.evaluate(() => window.__choose('Online MOD'))
+
+    let notyTexts = await page.evaluate(() => window.__noty.map(item => item.text))
+
+    assert.ok(notyTexts.some(text => /Online MOD не установлен/.test(text)), 'missing-extension notice')
+    ok('Online MOD without the extension shows a notice')
+
+    const launched = await page.evaluate(() => {
+      window.__onlineModCard = null
+
+      Lampa.Manifest.plugins.push({
+        type: 'video',
+        version: 'test',
+        name: 'Online MOD',
+        component: 'online_mod',
+        onContextMenu: function () { return { name: 'Online MOD', description: '' } },
+        onContextLauch: function (item) { window.__onlineModCard = item }
+      })
+
+      window.__choose('Online MOD')
+
+      const card = window.__onlineModCard
+
+      return card ? { id: card.id, title: card.title } : null
+    })
+
+    assert.ok(launched, 'onContextLauch was not called')
+    assert.strictEqual(launched.id, card.id)
+    assert.strictEqual(launched.title, card.title)
+    ok('Online MOD receives the original card')
+
     await page.evaluate(() => window.__choose('Смотреть'))
     await page.waitForFunction('window.__plays.length >= 1', null, { timeout: 30000 })
 
