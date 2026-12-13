@@ -1,5 +1,5 @@
 /*!
- * TVSMART Online v1.0.0
+ * TVSMART Online v1.1.0
  * TVSMART - smart extensions for Lampa
  *
  * Install page: https://luxx777-collab.github.io/tvsmart/
@@ -40,7 +40,7 @@
  */
 'use strict'
 
-var VERSION = '1.0.0'
+var VERSION = '1.1.0'
 var LOG = '[TVSMART Online]'
 
 var ui = require("src/online/ui")
@@ -131,7 +131,7 @@ var rank = require("src/online/core/rank")
 var player = require("src/online/player")
 var providers = require("src/online/providers/index")
 
-var VERSION = '1.0.0'
+var VERSION = '1.1.0'
 
 var entry = {
   menu: null,

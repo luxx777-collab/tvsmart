@@ -14,7 +14,7 @@ var rank = require('./core/rank')
 var player = require('./player')
 var providers = require('./providers/index')
 
-var VERSION = '1.0.0'
+var VERSION = '1.1.0'
 
 var entry = {
   menu: null,

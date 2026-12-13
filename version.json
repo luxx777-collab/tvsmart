@@ -2,7 +2,7 @@
   "name": "TVSMART",
   "version": "1.1.0",
   "test": "1.0.0",
-  "online": "1.0.0",
+  "online": "1.1.0",
   "clips": "1.0.0",
   "updated": "2026-12-13",
   "repository": "https://github.com/luxx777-collab/tvsmart",
@@ -19,7 +19,7 @@
     },
     "online.js": {
       "bytes": 152804,
-      "sha256": "ff7a51cc6bef42d588bde478d1aa8f851121aef86d00afcd1842a1047f0d08d8"
+      "sha256": "aa156f10ab1cf15a096de88061292b2bbfae102fb887a8fe283aad20305540f3"
     },
     "clips.js": {
       "bytes": 50954,
