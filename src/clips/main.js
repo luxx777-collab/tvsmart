@@ -101,10 +101,7 @@ function addSettings() {
     window.Lampa.SettingsApi.addParam({
       component: 'tvsmart_clips',
       param: { name: store.SETTINGS.pageSize, type: 'select', values: { 6: '6', 12: '12', 18: '18', 24: '24' }, default: 12 },
-      field: { name: 'Записей на странице', description: 'Для слабых телевизоров лучше 6–12' },
-      onChange: function () {
-        ui.openCatalog({ page: 0 })
-      }
+      field: { name: 'Записей на странице', description: 'Для слабых телевизоров лучше 6–12; применится при следующем открытии каталога' }
     })
 
     window.Lampa.SettingsApi.addParam({
