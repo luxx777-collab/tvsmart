@@ -1,0 +1,7 @@
+node_modules/
+tests/vendor/
+tests/artifacts/
+tests/browser/artifacts/
+.DS_Store
+Thumbs.db
+*.log

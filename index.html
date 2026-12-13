@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>TVSMART — плагины для Lampa</title>
+<meta name="description" content="TVSMART Test и TVSMART Online — открытые плагины для Lampa: диагностика, реальное воспроизведение MP4/HLS, открытый каталог фильмов Creative Commons.">
+<meta name="theme-color" content="#101114">
+<style>
+  :root{
+    --bg:#101114;--bg2:#191B20;--card:#23262D;--text:#FFFFFF;--muted:#A7ABB4;
+    --accent:#7C5CFC;--accent2:#37D6C0;--success:#31C48D;--error:#F05252;
+    --radius:16px;--max:1080px;
+  }
+  *{box-sizing:border-box}
+  html,body{margin:0;padding:0}
+  body{background:var(--bg);color:var(--text);font:16px/1.6 "Segoe UI",Roboto,Arial,sans-serif;-webkit-font-smoothing:antialiased}
+  a{color:var(--accent2);text-decoration:none}
+  a:hover{text-decoration:underline}
+  .wrap{max-width:var(--max);margin:0 auto;padding:28px 20px 60px}
+  header{display:flex;flex-wrap:wrap;gap:18px;align-items:center;justify-content:space-between;margin-bottom:34px}
+  .brand{display:flex;align-items:center;gap:12px;font-weight:700;font-size:22px;letter-spacing:.02em}
+  .brand svg{width:40px;height:40px;color:var(--accent2)}
+  .brand small{display:block;font-size:12px;font-weight:400;color:var(--muted);letter-spacing:.08em;text-transform:uppercase}
+  nav{display:flex;flex-wrap:wrap;gap:8px 18px;font-size:14px}
+  h1{font-size:clamp(28px,4vw,44px);line-height:1.15;margin:0 0 14px}
+  h2{font-size:clamp(21px,2.6vw,28px);margin:44px 0 14px}
+  h3{font-size:17px;margin:22px 0 8px}
+  p{margin:0 0 14px}
+  .lead{font-size:clamp(17px,2vw,20px);color:var(--muted);max-width:780px}
+  .badge{display:inline-flex;align-items:center;gap:8px;padding:6px 12px;border:1px solid rgba(124,92,252,.5);
+    border-radius:999px;font-size:13px;color:var(--accent2);background:rgba(124,92,252,.08);margin-bottom:18px}
+  .grid{display:grid;gap:18px;grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
+  .card{background:var(--bg2);border:1px solid rgba(255,255,255,.07);border-radius:var(--radius);padding:22px}
+  .card h2{margin-top:0;font-size:22px}
+  .card p{color:var(--muted);font-size:15px}
+  .url{display:flex;gap:8px;align-items:stretch;margin:12px 0 4px}
+  .url code{flex:1;background:#0B0C0F;border:1px solid rgba(255,255,255,.1);border-radius:10px;padding:11px 12px;
+    font:13px/1.4 Consolas,Menlo,monospace;word-break:break-all;color:#DDE1EA}
+  .url button{background:var(--accent);border:0;color:#fff;border-radius:10px;padding:0 16px;font-weight:600;cursor:pointer;min-height:44px}
+  .url button:hover{background:#6b4aef}
+  .url button.done{background:var(--success)}
+  ol.steps{padding-left:22px;color:var(--muted)}
+  ol.steps li{margin-bottom:8px}
+  ol.steps strong{color:var(--text)}
+  .ok{color:var(--success)} .warn{color:#F2C94C} .bad{color:var(--error)} .muted{color:var(--muted)}
+  table{width:100%;border-collapse:collapse;font-size:14.5px}
+  th,td{text-align:left;padding:10px 12px;border-bottom:1px solid rgba(255,255,255,.08);vertical-align:top}
+  th{color:var(--accent2);font-weight:600;white-space:nowrap}
+  .tag{display:inline-block;padding:2px 9px;border-radius:999px;font-size:12.5px;white-space:nowrap}
+  .tag-ok{background:rgba(49,196,141,.14);color:var(--success)}
+  .tag-part{background:rgba(242,201,76,.14);color:#F2C94C}
+  .tag-no{background:rgba(167,171,180,.14);color:var(--muted)}
+  .tag-req{background:rgba(124,92,252,.16);color:#B7A6FF}
+  .tag-err{background:rgba(240,82,82,.14);color:var(--error)}
+  ul.checks{list-style:none;padding:0;margin:0}
+  ul.checks li{padding:7px 0 7px 28px;position:relative;color:var(--muted);font-size:15px}
+  ul.checks li:before{content:"";position:absolute;left:0;top:14px;width:14px;height:8px;border-left:2px solid var(--accent2);
+    border-bottom:2px solid var(--accent2);transform:rotate(-45deg)}
+  .note{background:rgba(124,92,252,.08);border-left:3px solid var(--accent);border-radius:0 12px 12px 0;padding:14px 16px;color:var(--muted);font-size:14.5px}
+  .note strong{color:var(--text)}
+  footer{margin-top:56px;padding-top:22px;border-top:1px solid rgba(255,255,255,.08);color:var(--muted);font-size:14px;
+    display:flex;flex-wrap:wrap;gap:10px 24px;justify-content:space-between}
+  @media (max-width:640px){.url{flex-direction:column}.url button{min-height:46px}}
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <header>
+    <div class="brand">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M2 5h20a1 1 0 0 1 1 1v12a1 1 0 0 1-1 1h-8v1.5h3a1 1 0 1 1 0 2H7a1 1 0 1 1 0-2h3V19H2a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1zm1 2v10h18V7H3zm6.5 1.8l4.6 2.7-4.6 2.7V8.8z"/></svg>
+      <div>TVSMART<small>плагины для Lampa</small></div>
+    </div>
+    <nav>
+      <a href="#install">Установка</a>
+      <a href="#features">Возможности</a>
+      <a href="#status">Статус</a>
+      <a href="#sources">Источники</a>
+      <a href="#docs">Документация</a>
+    </nav>
+  </header>
+
+  <div class="badge">Версия 1.0.0 · только открытые и проверенные источники</div>
+
+  <h1>Два плагина: проверка Lampa и открытый каталог</h1>
+  <p class="lead">
+    <strong>TVSMART Test</strong> проверяет, что Lampa на вашем телевизоре умеет подключать внешние плагины,
+    запускает реальное видео MP4 и HLS и показывает честную диагностику.
+    <strong>TVSMART Online</strong> добавляет кнопку на карточку фильма, выбор источника, открытый каталог
+    фильмов Creative Commons и продолжение просмотра.
+  </p>
+
+  <h2 id="install">Установка</h2>
+  <div class="grid">
+    <section class="card">
+      <h2>TVSMART Test</h2>
+      <p>Диагностика, MP4, HLS, проверка источников и информация об устройстве.</p>
+      <div class="url">
+        <code id="url-test">https://luxx777-collab.github.io/tvsmart/test.js</code>
+        <button type="button" data-copy="url-test">Копировать</button>
+      </div>
+      <ol class="steps">
+        <li>Откройте Lampa → <strong>Настройки</strong> → <strong>Расширения</strong> (или «Плагины»).</li>
+        <li>Вставьте адрес выше в поле «Ссылка на плагин» и нажмите «Добавить».</li>
+        <li>Перезапустите Lampa. В главном меню появится пункт <strong>TVSMART Test</strong>.</li>
+        <li>При первом подключении появится уведомление «TVSMART Test успешно подключён».</li>
+      </ol>
+    </section>
+
+    <section class="card">
+      <h2>TVSMART Online</h2>
+      <p>Кнопка на карточке фильма, выбор источника, открытый каталог, настройки и диагностика.</p>
+      <div class="url">
+        <code id="url-online">https://luxx777-collab.github.io/tvsmart/online.js</code>
+        <button type="button" data-copy="url-online">Копировать</button>
+      </div>
+      <ol class="steps">
+        <li>Добавьте адрес так же, как для Test.</li>
+        <li>Откройте любую полную карточку фильма — в блоке кнопок появится <strong>TVSMART</strong>.</li>
+        <li>Пункт также доступен в контекстном меню карточки и в <strong>Настройки → TVSMART</strong>.</li>
+        <li>Открытый каталог работает без регистрации и без ключей API.</li>
+      </ol>
+    </section>
+  </div>
+
+  <div class="note" style="margin-top:18px">
+    <strong>Пульт — главный способ управления.</strong> Все экраны рассчитаны на стрелки, OK и Back.
+    Размер шрифта и отступы подобраны для просмотра с 1–2 метров. На компьютере плагины тоже работают.
+  </div>
+
+  <h2 id="features">Что уже работает</h2>
+  <div class="grid">
+    <section class="card">
+      <h3>TVSMART Test</h3>
+      <ul class="checks">
+        <li>Запуск MP4 (1080p, archive.org) через штатный плеер Lampa</li>
+        <li>Запуск HLS (Mux, 5 качеств) через штатный плеер Lampa</li>
+        <li>Проверка доступности источников по HTTP-статусу и сигнатуре файла</li>
+        <li>Информация о фильме из реальной карточки или «Нет данных»</li>
+        <li>Информация об устройстве и платформе</li>
+        <li>Диагностика: версия, Lampa, платформа, API, плеер, источники, ошибка, время старта</li>
+        <li>Кнопка очистки диагностики и однократное уведомление о подключении</li>
+      </ul>
+    </section>
+
+    <section class="card">
+      <h3>TVSMART Online</h3>
+      <ul class="checks">
+        <li>Кнопка TVSMART на полной карточке, в контекстном меню и в настройках</li>
+        <li>Смотреть, продолжить просмотр, выбрать источник, качество, озвучку</li>
+        <li>Рейтинг источников: 30% успех · 20% скорость · 20% озвучка · 15% качество · 10% без рекламы · 5% прошлый выбор</li>
+        <li>Открытый каталог: 9 фильмов Creative Commons с archive.org и Mux HLS</li>
+        <li>Прямая HTTPS-ссылка на MP4, M3U8 или MPD</li>
+        <li>Своя история просмотра и продолжение с реальной позиции</li>
+        <li>Диагностика провайдеров, кеша и времени до первого кадра</li>
+      </ul>
+    </section>
+  </div>
+
+  <h2 id="status">Честный статус проверки</h2>
+  <table>
+    <thead><tr><th>Что проверялось</th><th>Результат</th><th>Где и как</th></tr></thead>
+    <tbody>
+      <tr>
+        <td>Установка обоих плагинов как отдельных JS</td>
+        <td><span class="tag tag-ok">Подтверждено</span></td>
+        <td>Локальный сервер с MIME <code>application/javascript</code>, браузер Chrome</td>
+      </tr>
+      <tr>
+        <td>ES5-совместимость бандлов</td>
+        <td><span class="tag tag-ok">Подтверждено</span></td>
+        <td>Парсер Acorn, <code>ecmaVersion: 5</code>, оба файла</td>
+      </tr>
+      <tr>
+        <td>Меню, кнопка на карточке, контекстное меню, настройки</td>
+        <td><span class="tag tag-ok">Подтверждено</span></td>
+        <td>Интеграционные тесты Playwright с моделью API Lampa 3.5.3</td>
+      </tr>
+      <tr>
+        <td>Реальное воспроизведение MP4 в Chrome</td>
+        <td><span class="tag tag-ok">Подтверждено</span></td>
+        <td>8 файлов, от 6 до 10 секунд каждый; см. «Источники»</td>
+      </tr>
+      <tr>
+        <td>Реальное воспроизведение HLS в Chrome</td>
+        <td><span class="tag tag-ok">Подтверждено</span></td>
+        <td>hls.js (та же библиотека, что в Lampa), 5.3 секунды, 320×184 по умолчанию</td>
+      </tr>
+      <tr>
+        <td>Работа на реальном телевизоре (Tizen / WebOS / Android TV)</td>
+        <td><span class="tag tag-no">Не проверено</span></td>
+        <td>Нет доступа к устройствам; логика проверена в Chrome с моделью Lampa</td>
+      </tr>
+      <tr>
+        <td>Работа в настоящей установке Lampa на сервере пользователя</td>
+        <td><span class="tag tag-part">Частично проверено</span></td>
+        <td>API сверено с исходниками Lampa 3.5.3, но живой сервер Lampa не разворачивался</td>
+      </tr>
+      <tr>
+        <td>Lampac (свой сервер)</td>
+        <td><span class="tag tag-req">Требует подключения</span></td>
+        <td>Провайдер отключён до подтверждения контракта API; проверяется только доступность сервера</td>
+      </tr>
+      <tr>
+        <td>Партнёрский балансер</td>
+        <td><span class="tag tag-no">Не подключён</span></td>
+        <td>Есть только шаблон адаптера без секретов и без фиктивных данных</td>
+      </tr>
+    </tbody>
+  </table>
+
+  <h2 id="sources">Проверенные источники</h2>
+  <p class="muted">Все ссылки отдают HTTPS, HTTP 200/206 и корректную сигнатуру. Воспроизведение измерено в Chrome.</p>
+  <table>
+    <thead><tr><th>Фильм</th><th>Тип</th><th>Разрешение (измерено)</th><th>Лицензия</th></tr></thead>
+    <tbody>
+      <tr><td>Caminandes: Llama Drama</td><td>MP4</td><td>1920×1080</td><td>CC BY 3.0</td></tr>
+      <tr><td>Big Buck Bunny (Mux)</td><td>HLS</td><td>5 качеств, 184p–1080p</td><td>CC BY 3.0</td></tr>
+      <tr><td>Elephants Dream</td><td>MP4</td><td>426×240</td><td>CC BY 3.0 US</td></tr>
+      <tr><td>Big Buck Bunny</td><td>MP4</td><td>640×360</td><td>CC BY 3.0</td></tr>
+      <tr><td>Sintel</td><td>MP4</td><td>564×240</td><td>CC BY 3.0</td></tr>
+      <tr><td>Tears of Steel</td><td>MP4</td><td>862×360</td><td>CC BY 3.0</td></tr>
+      <tr><td>Caminandes 2: Gran Dillama</td><td>MP4</td><td>1920×1080</td><td>CC BY 3.0</td></tr>
+      <tr><td>Caminandes 3: Llamigos</td><td>MP4</td><td>1920×1080</td><td>CC BY 3.0</td></tr>
+      <tr><td>Cosmos Laundromat: First Cycle</td><td>MP4</td><td>1920×804</td><td>CC BY 4.0</td></tr>
+    </tbody>
+  </table>
+  <p class="muted" style="margin-top:12px">
+    TVSMART не размещает видео у себя и не использует GitHub Pages как видеохостинг. Фильмы лежат на archive.org
+    и у Mux; права принадлежат авторам, лицензии указаны в карточках.
+  </p>
+
+  <h2 id="docs">Документация</h2>
+  <div class="grid">
+    <section class="card">
+      <h3>Для пользователя</h3>
+      <p><a href="https://github.com/luxx777-collab/tvsmart/blob/main/docs/INSTALL.md">Установка</a><br>
+      <a href="https://github.com/luxx777-collab/tvsmart/blob/main/docs/TROUBLESHOOTING.md">Если что-то не работает</a><br>
+      <a href="https://github.com/luxx777-collab/tvsmart/blob/main/docs/TESTING.md">Как проверялось</a></p>
+    </section>
+    <section class="card">
+      <h3>Для разработчика</h3>
+      <p><a href="https://github.com/luxx777-collab/tvsmart/blob/main/DEVELOPMENT.md">Сборка и архитектура</a><br>
+      <a href="https://github.com/luxx777-collab/tvsmart/blob/main/docs/PROVIDERS.md">Провайдеры и контракт</a><br>
+      <a href="https://github.com/luxx777-collab/tvsmart/blob/main/docs/MONETIZATION.md">Монетизация</a><br>
+      <a href="https://github.com/luxx777-collab/tvsmart/blob/main/docs/RESEARCH.md">Исследование API Lampa</a></p>
+    </section>
+  </div>
+
+  <div class="note" style="margin-top:22px">
+    <strong>Без обмана.</strong> В v1 нет пиратских источников, фиктивных рейтингов, отзывов, счётчиков
+    пользователей и навязанных подписок. Если источник неизвестен, плагин пишет «Нет данных» или «Требует подключения».
+  </div>
+
+  <footer>
+    <span>TVSMART · MIT для кода плагинов · видео сохраняет лицензии авторов</span>
+    <span>
+      <a href="https://github.com/luxx777-collab/tvsmart">GitHub</a> ·
+      <a href="https://github.com/luxx777-collab/tvsmart/blob/main/CHANGELOG.md">Changelog</a> ·
+      <a href="https://github.com/luxx777-collab/tvsmart/blob/main/version.json">version.json</a>
+    </span>
+  </footer>
+</div>
+
+<script>
+  (function () {
+    function copy(text, button) {
+      var done = function () {
+        var label = button.textContent
+        button.textContent = 'Скопировано'
+        button.className = 'done'
+        window.setTimeout(function () {
+          button.textContent = label
+          button.className = ''
+        }, 1800)
+      }
+
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done, function () { fallback(text, done) })
+      }
+      else fallback(text, done)
+    }
+
+    function fallback(text, done) {
+      var area = document.createElement('textarea')
+      area.value = text
+      area.setAttribute('readonly', '')
+      area.style.position = 'fixed'
+      area.style.opacity = '0'
+      document.body.appendChild(area)
+      area.select()
+      try { document.execCommand('copy'); done() } catch (e) {}
+      document.body.removeChild(area)
+    }
+
+    document.querySelectorAll('button[data-copy]').forEach(function (button) {
+      button.addEventListener('click', function () {
+        var source = document.getElementById(button.getAttribute('data-copy'))
+        copy(source.textContent, button)
+      })
+    })
+
+    fetch('version.json').then(function (response) {
+      return response.json()
+    }).then(function (data) {
+      if (data && data.online) {
+        var badge = document.querySelector('.badge')
+        if (badge) badge.textContent = 'Версия ' + data.online + ' · только открытые и проверенные источники'
+      }
+    }).catch(function () {})
+  })()
+</script>
+</body>
+</html>

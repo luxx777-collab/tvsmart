@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <title>TVSMART browser fixture</title>
+</head>
+<body>
+  <div class="menu">
+    <ul class="menu__list"></ul>
+  </div>
+
+  <script src="/tests/vendor/jquery.min.js"></script>
+  <script src="/tests/browser/lampa-mock.js"></script>
+  <script>
+    (function () {
+      var params = new URLSearchParams(location.search)
+      var plugin = params.get('plugin') || 'test.js'
+      var script = document.createElement('script')
+
+      script.src = '/' + plugin + '?reset=&origin=&logged='
+      document.body.appendChild(script)
+    })()
+  </script>
+</body>
+</html>

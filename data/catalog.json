@@ -1,0 +1,243 @@
+{
+  "schema": 1,
+  "updated": "2026-12-13",
+  "title": "TVSMART Открытый каталог",
+  "license_note": "Все фильмы распространяются по свободным лицензиям Creative Commons. Права принадлежат авторам, указанным в карточке. TVSMART не является правообладателем и не размещает видео у себя.",
+  "items": [
+    {
+      "id": "open-bbb-720",
+      "title": "Big Buck Bunny",
+      "original_title": "Big Buck Bunny",
+      "year": 2008,
+      "type": "movie",
+      "runtime": 597,
+      "author": "Blender Foundation",
+      "license": "CC BY 3.0",
+      "license_url": "https://creativecommons.org/licenses/by/3.0/",
+      "source_url": "https://archive.org/details/BigBuckBunny_124",
+      "poster": "https://archive.org/services/img/BigBuckBunny_124",
+      "genres": ["Анимация", "Комедия"],
+      "description": "Открытый короткометражный фильм Blender Foundation. Файл с суффиксом 720p на archive.org фактически отдаёт 640×360 (измерено в Chrome), поэтому качество указано честно.",
+      "streams": [
+        {
+          "id": "open-bbb-720-mp4",
+          "url": "https://archive.org/download/BigBuckBunny_124/Content/big_buck_bunny_720p_surround.mp4",
+          "type": "mp4",
+          "quality": "360p",
+          "voice": "Оригинал",
+          "voice_lang": "en",
+          "ads": false
+        }
+      ]
+    },
+    {
+      "id": "open-sintel-2k",
+      "title": "Sintel",
+      "original_title": "Sintel",
+      "year": 2010,
+      "type": "movie",
+      "runtime": 888,
+      "author": "Blender Foundation",
+      "license": "CC BY 3.0",
+      "license_url": "https://creativecommons.org/licenses/by/3.0/",
+      "source_url": "https://archive.org/details/Sintel",
+      "poster": "https://archive.org/services/img/Sintel",
+      "genres": ["Анимация", "Фэнтези"],
+      "description": "Открытый фильм Blender Foundation о девушке и драконе. Файл 512 кбит/с; разрешение 564×240 измерено в Chrome.",
+      "streams": [
+        {
+          "id": "open-sintel-2k-mp4",
+          "url": "https://archive.org/download/Sintel/sintel-2048-stereo_512kb.mp4",
+          "type": "mp4",
+          "quality": "240p",
+          "voice": "Оригинал",
+          "voice_lang": "en",
+          "ads": false
+        }
+      ]
+    },
+    {
+      "id": "open-ed-512",
+      "title": "Elephants Dream",
+      "original_title": "Elephants Dream",
+      "year": 2006,
+      "type": "movie",
+      "runtime": 654,
+      "author": "Orange Open Movie Project",
+      "license": "CC BY 3.0 US",
+      "license_url": "https://creativecommons.org/licenses/by/3.0/us/",
+      "source_url": "https://archive.org/details/ElephantsDream",
+      "poster": "https://archive.org/services/img/ElephantsDream",
+      "genres": ["Анимация", "Фантастика"],
+      "description": "Первый открытый фильм Blender Foundation. Версия 512 кбит/с; разрешение 426×240 измерено в Chrome.",
+      "streams": [
+        {
+          "id": "open-ed-512-mp4",
+          "url": "https://archive.org/download/ElephantsDream/ed_1024_512kb.mp4",
+          "type": "mp4",
+          "quality": "240p",
+          "voice": "Оригинал",
+          "voice_lang": "en",
+          "ads": false
+        }
+      ]
+    },
+    {
+      "id": "open-tos-720",
+      "title": "Tears of Steel",
+      "original_title": "Tears of Steel",
+      "year": 2012,
+      "type": "movie",
+      "runtime": 734,
+      "author": "Blender Foundation",
+      "license": "CC BY 3.0",
+      "license_url": "https://creativecommons.org/licenses/by/3.0/",
+      "source_url": "https://archive.org/details/Tears-of-Steel",
+      "poster": "https://archive.org/services/img/Tears-of-Steel",
+      "genres": ["Фантастика", "Боевик"],
+      "description": "Открытый научно-фантастический фильм Blender Foundation с живыми актёрами и компьютерной графикой. Файл 720p; фактическое разрешение 862×360 измерено в Chrome.",
+      "streams": [
+        {
+          "id": "open-tos-720-mp4",
+          "url": "https://archive.org/download/Tears-of-Steel/tears_of_steel_720p.mp4",
+          "type": "mp4",
+          "quality": "360p",
+          "voice": "Оригинал",
+          "voice_lang": "en",
+          "ads": false
+        }
+      ]
+    },
+    {
+      "id": "open-caminandes-1",
+      "title": "Caminandes 1: Llama Drama",
+      "original_title": "Caminandes 1: Llama Drama",
+      "year": 2013,
+      "type": "movie",
+      "runtime": 90,
+      "author": "Pablo Vázquez / Blender Foundation",
+      "license": "CC BY 3.0",
+      "license_url": "https://creativecommons.org/licenses/by/3.0/",
+      "source_url": "https://archive.org/details/Caminandes1LlamaDrama",
+      "poster": "https://archive.org/services/img/Caminandes1LlamaDrama",
+      "genres": ["Анимация", "Комедия"],
+      "description": "Первая короткометражка о ламе Коро. Файл 1080p с archive.org.",
+      "streams": [
+        {
+          "id": "open-caminandes-1-mp4",
+          "url": "https://archive.org/download/Caminandes1LlamaDrama/01_llama_drama_1080p.mp4",
+          "type": "mp4",
+          "quality": "1080p",
+          "voice": "Оригинал",
+          "voice_lang": "en",
+          "ads": false
+        }
+      ]
+    },
+    {
+      "id": "open-caminandes-2",
+      "title": "Caminandes 2: Gran Dillama",
+      "original_title": "Caminandes 2: Gran Dillama",
+      "year": 2013,
+      "type": "movie",
+      "runtime": 146,
+      "author": "Pablo Vázquez / Blender Foundation",
+      "license": "CC BY 3.0",
+      "license_url": "https://creativecommons.org/licenses/by/3.0/",
+      "source_url": "https://archive.org/details/Caminandes2GranDillama",
+      "poster": "https://archive.org/services/img/Caminandes2GranDillama",
+      "genres": ["Анимация", "Комедия"],
+      "description": "Вторая короткометражка о ламе Коро. Файл 1080p с archive.org.",
+      "streams": [
+        {
+          "id": "open-caminandes-2-mp4",
+          "url": "https://archive.org/download/Caminandes2GranDillama/02_gran_dillama_1080p.mp4",
+          "type": "mp4",
+          "quality": "1080p",
+          "voice": "Оригинал",
+          "voice_lang": "en",
+          "ads": false
+        }
+      ]
+    },
+    {
+      "id": "open-caminandes-3",
+      "title": "Caminandes 3: Llamigos",
+      "original_title": "Caminandes 3: Llamigos",
+      "year": 2016,
+      "type": "movie",
+      "runtime": 150,
+      "author": "Blender Foundation",
+      "license": "CC BY 3.0",
+      "license_url": "https://creativecommons.org/licenses/by/3.0/",
+      "source_url": "https://archive.org/details/CaminandesLlamigos",
+      "poster": "https://archive.org/services/img/CaminandesLlamigos",
+      "genres": ["Анимация", "Комедия"],
+      "description": "Третья короткометражка о ламе Коро. Файл 1080p с archive.org.",
+      "streams": [
+        {
+          "id": "open-caminandes-3-mp4",
+          "url": "https://archive.org/download/CaminandesLlamigos/Caminandes_%20Llamigos-1080p.mp4",
+          "type": "mp4",
+          "quality": "1080p",
+          "voice": "Оригинал",
+          "voice_lang": "en",
+          "ads": false
+        }
+      ]
+    },
+    {
+      "id": "open-cosmos-laundromat",
+      "title": "Cosmos Laundromat: First Cycle",
+      "original_title": "Cosmos Laundromat: First Cycle",
+      "year": 2015,
+      "type": "movie",
+      "runtime": 731,
+      "author": "Blender Foundation",
+      "license": "CC BY 4.0",
+      "license_url": "https://creativecommons.org/licenses/by/4.0/",
+      "source_url": "https://archive.org/details/CosmosLaundromatFirstCycle",
+      "poster": "https://archive.org/services/img/CosmosLaundromatFirstCycle",
+      "genres": ["Анимация", "Фантастика"],
+      "description": "Пилотный эпизод открытого проекта Blender Foundation. Файл 1080p; кадр 1920×804 (широкоэкранный) измерен в Chrome.",
+      "streams": [
+        {
+          "id": "open-cosmos-laundromat-mp4",
+          "url": "https://archive.org/download/CosmosLaundromatFirstCycle/Cosmos%20Laundromat%20-%20First%20Cycle%20(1080p).mp4",
+          "type": "mp4",
+          "quality": "1080p",
+          "voice": "Оригинал",
+          "voice_lang": "en",
+          "ads": false
+        }
+      ]
+    },
+    {
+      "id": "open-bbb-hls",
+      "title": "Big Buck Bunny (HLS, 5 качеств)",
+      "original_title": "Big Buck Bunny",
+      "year": 2008,
+      "type": "movie",
+      "runtime": 634,
+      "author": "Blender Foundation / Mux",
+      "license": "CC BY 3.0",
+      "license_url": "https://creativecommons.org/licenses/by/3.0/",
+      "source_url": "https://test-streams.mux.dev/",
+      "poster": "https://archive.org/services/img/BigBuckBunny_124",
+      "genres": ["Анимация", "Комедия"],
+      "description": "Публичный HLS-поток Mux. Список качеств читается из master-манифеста при открытии карточки.",
+      "hls": true,
+      "streams": [
+        {
+          "id": "open-bbb-hls-master",
+          "url": "https://test-streams.mux.dev/x36xhzz/x36xhzz.m3u8",
+          "type": "hls",
+          "quality": "auto",
+          "voice": "Оригинал",
+          "voice_lang": "en",
+          "ads": false
+        }
+      ]
+    }
+  ]
+}

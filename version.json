@@ -1,0 +1,23 @@
+{
+  "name": "TVSMART",
+  "version": "1.0.0",
+  "test": "1.0.0",
+  "online": "1.0.0",
+  "updated": "2026-12-13",
+  "repository": "https://github.com/luxx777-collab/tvsmart",
+  "pages": "https://luxx777-collab.github.io/tvsmart/",
+  "install": {
+    "test": "https://luxx777-collab.github.io/tvsmart/test.js",
+    "online": "https://luxx777-collab.github.io/tvsmart/online.js"
+  },
+  "files": {
+    "test.js": {
+      "bytes": 30219,
+      "sha256": "4eb4ddd0e2900c033a09874f42bb378db663b7a0f09f62c9ff158150da7c476d"
+    },
+    "online.js": {
+      "bytes": 145268,
+      "sha256": "00322a81d1988846d42901f407ac7b62721eb566563ad82b0036a02fd9612650"
+    }
+  }
+}
