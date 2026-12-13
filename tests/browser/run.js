@@ -350,7 +350,9 @@ async function load(page, base, plugin, params) {
     assert.ok(notyTexts.some(text => /VK Video Plugin не установлен/.test(text)), 'missing VK plugin notice')
     ok('VK Video search without the plugin shows a notice')
 
-    const vkSearch = await page.evaluate(card => {
+    // No getter for registered search sources in Lampa: without a captured
+    // source the plugin's own screen is used and the limit is recorded.
+    const vkFallback = await page.evaluate(card => {
       window.__activity.length = 0
       window.__components_get.vkvideo_search = function () {}
 
@@ -360,15 +362,57 @@ async function load(page, base, plugin, params) {
 
       delete window.__components_get.vkvideo_search
 
-      return activity || null
+      const diag = JSON.parse(window.localStorage.getItem('lampa_tvsmart_online_diag') || '[]')
+
+      return { activity: activity || null, diag: diag.map(item => item.m || '').join(' | ') }
     }, card)
 
-    assert.ok(vkSearch, 'Lampa.Activity.push was not called')
-    assert.strictEqual(vkSearch.component, 'vkvideo_search')
-    assert.strictEqual(vkSearch.url, '')
-    assert.strictEqual(vkSearch.page, 1)
-    assert.ok(/Сита поёт блюз \(2008\)/.test(vkSearch.query), vkSearch.query)
-    ok('VK Video search receives title and year (' + vkSearch.query + ')')
+    assert.ok(vkFallback.activity, 'Lampa.Activity.push was not called')
+    assert.strictEqual(vkFallback.activity.component, 'vkvideo_search')
+    assert.strictEqual(vkFallback.activity.url, '')
+    assert.strictEqual(vkFallback.activity.page, 1)
+    assert.ok(/Сита поёт блюз \(2008\)/.test(vkFallback.activity.query), vkFallback.activity.query)
+    assert.ok(/Lampa\.Search не отдаёт список источников/.test(vkFallback.diag), vkFallback.diag)
+    ok('VK Video fallback screen keeps the date query and records the Lampa API limit')
+
+    // Registered VK search source is used directly: TVSMART shows its results.
+    const vkResults = await page.evaluate(() => {
+      window.__vkSelected = null
+
+      const source = {
+        title: 'VK Видео',
+        params: {},
+        search: function (params, oncomplite) {
+          window.__vkQuery = params.query
+
+          oncomplite([{
+            title: 'VK Видео',
+            results: [
+              { id: '-1_101', title: 'Сита поёт блюз (2008) полный фильм', channel: 'Кино', duration: 4920, views: 1200 },
+              { id: '-1_102', title: 'Sita Sings the Blues 2008', channel: 'Archive', duration: 4900, views: 42 }
+            ]
+          }])
+        },
+        onSelect: function (params, close) { window.__vkSelected = params.element }
+      }
+
+      Lampa.Search.addSource(source)
+
+      window.__choose('Искать в VK Видео')
+      window.__choose('Сита поёт блюз (2008) полный фильм')
+
+      return {
+        query: window.__vkQuery,
+        titles: window.__titles(),
+        selected: window.__vkSelected ? window.__vkSelected.id : null
+      }
+    })
+
+    assert.strictEqual(decodeURIComponent(vkResults.query), 'Сита поёт блюз (2008)')
+    assert.ok(vkResults.titles.indexOf('Сита поёт блюз (2008) полный фильм') > -1, vkResults.titles.join(' | '))
+    assert.ok(vkResults.titles.indexOf('Sita Sings the Blues 2008') > -1, vkResults.titles.join(' | '))
+    assert.strictEqual(vkResults.selected, '-1_101')
+    ok('registered VK source feeds TVSMART results and opens the chosen video')
 
     const seriesQuery = await page.evaluate(() => {
       const series = {
@@ -388,18 +432,15 @@ async function load(page, base, plugin, params) {
 
       $('.tvsmart-test-series [data-tvsmart-online-button]').trigger('hover:enter')
 
-      window.__activity.length = 0
-      window.__components_get.vkvideo_search = function () {}
+      window.__vkQuery = ''
 
       window.__choose('Искать в VK Видео')
 
-      const activity = window.__activity[0]
-
-      delete window.__components_get.vkvideo_search
+      const query = window.__vkQuery
 
       $('.tvsmart-test-series').remove()
 
-      return activity ? activity.query : ''
+      return query ? decodeURIComponent(query) : ''
     })
 
     assert.ok(/Тестовый сериал \(2019\) сезон 2 серия 7/.test(seriesQuery), seriesQuery)

@@ -113,6 +113,7 @@
   window.__modals = []
   window.__plays = []
   window.__activity = []
+  window.__searchSources = []
   window.__components_get = {}
   window.__components = {}
   window.__params = {}
@@ -194,6 +195,16 @@
     },
     Component: {
       get: function (name) { return window.__components_get ? window.__components_get[name] : null }
+    },
+    Search: {
+      listener: bus(),
+      addSource: function (source) { window.__searchSources.push(source) },
+      removeSource: function (source) {
+        var i = window.__searchSources.indexOf(source)
+        if (i > -1) window.__searchSources.splice(i, 1)
+      },
+      open: function () {},
+      close: function () {}
     },
     Timeline: {
       link: function () { return {} },

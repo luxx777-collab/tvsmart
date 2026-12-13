@@ -143,6 +143,12 @@ var entry = {
   button: null
 }
 
+// VK Video Plugin registers its search as a Lampa search source. Lampa has no
+// getter for registered sources, so the object is captured through the public
+// `Search.addSource` hook and through the `sources` event of `Search.listener`.
+var vkSource = null
+var vkRequest = 0
+
 // Every card interaction takes a generation token. A response that arrives
 // after the user has left the card is ignored instead of opening a player.
 var activeToken = 0
@@ -512,9 +518,15 @@ function launchOnlineMod(card) {
 }
 
 /**
- * VK Video Plugin registers its own component "vkvideo_search" in
- * Lampa.Component. The query is built locally, so the search never depends on
- * vk-index.json or on any TVSMART provider.
+ * VK Video Plugin registers its own search component "vkvideo_search" and a
+ * Lampa search source. The query is built locally, so the search never depends
+ * on vk-index.json or on any TVSMART provider.
+ *
+ * Lampa 3.5.3 exposes only {init, listener, open, render, addSource,
+ * removeSource, close} on Lampa.Search: there is no getter for registered
+ * sources. The source object can therefore only be captured through the public
+ * addSource hook (plugin loaded after TVSMART) or through the "sources"/"create"
+ * events of Search.listener (native search opened once).
  */
 function cardYear(card) {
   return String((card && (card.year || card.release_date || card.first_air_date)) || '').slice(0, 4)
@@ -537,8 +549,154 @@ function vkVideoQuery(card) {
   return parts.join(' ')
 }
 
+function isVkSource(source) {
+  return !!(source && util.isFunction(source.search) && /vkontakte|vk\s*видео|vk video/i.test(String(source.title || '')))
+}
+
+function captureVkSource(source) {
+  if (isVkSource(source)) vkSource = source
+
+  return source
+}
+
+function hookVkSource() {
+  var search = window.Lampa && window.Lampa.Search
+
+  if (!search) return
+
+  if (util.isFunction(search.addSource) && !search.addSource.__tvsmartVk) {
+    var originalAdd = search.addSource
+    var wrapped = function (source) {
+      captureVkSource(source)
+      return originalAdd.apply(this, arguments)
+    }
+
+    wrapped.__tvsmartVk = true
+    search.addSource = wrapped
+  }
+
+  try {
+    if (search.listener && util.isFunction(search.listener.follow) && !search.listener.__tvsmartVk) {
+      search.listener.__tvsmartVk = true
+      search.listener.follow('sources', function (event) {
+        var sources = event && event.sources
+
+        if (!sources || !util.isFunction(sources.listener.follow)) return
+
+        sources.listener.follow('create', function (item) {
+          captureVkSource(item && item.source)
+        })
+      })
+    }
+  }
+  catch (e) { /* older Lampa builds may not expose a listener */ }
+}
+
+function vkMenuTitle(card) {
+  return 'VK Видео · ' + cardTitle(card)
+}
+
+function vkCardsFrom(groups) {
+  var cards = []
+
+  for (var i = 0; i < groups.length; i++) {
+    var list = groups[i] && groups[i].results || []
+
+    for (var j = 0; j < list.length; j++) {
+      if (list[j]) cards.push({ card: list[j], group: groups[i] })
+    }
+  }
+
+  return cards
+}
+
+function openVkVideoCard(entry, query) {
+  try {
+    vkSource.onSelect({
+      data: entry.group,
+      line: null,
+      query: query,
+      element: entry.card,
+      item_data: entry.card
+    }, function () {})
+  }
+  catch (e) {
+    store.diagPush('error', 'VK Видео: ' + (e && e.message ? e.message : e))
+    notify('VK Видео не удалось открыть видео: ' + (e && e.message ? e.message : e), 'error')
+  }
+}
+
+function showVkResults(cards, query, card) {
+  var items = []
+  var shown = Math.min(cards.length, 15)
+
+  for (var i = 0; i < shown; i++) {
+    var video = cards[i].card
+    var subtitle = []
+
+    if (video.channel) subtitle.push(video.channel)
+    if (video.duration) subtitle.push(util.humanDuration(video.duration))
+    if (video.views) subtitle.push(video.views + ' просмотров')
+
+    items.push({
+      title: video.title || 'без названия',
+      subtitle: subtitle.join(' · '),
+      entry: cards[i]
+    })
+  }
+
+  items.push({ title: 'Назад', entry: null })
+
+  showSelect(vkMenuTitle(card) + ' · найдено ' + cards.length, items, function (choice) {
+    if (!choice.entry) return true
+
+    openVkVideoCard(choice.entry, query)
+    return true
+  }, function () {
+    vkRequest++
+
+    try { if (util.isFunction(vkSource.onCancel)) vkSource.onCancel() }
+    catch (e) { /* ignore */ }
+  })
+}
+
+function runVkSearch(card, query) {
+  var token = ++vkRequest
+
+  notify('VK Видео: поиск «' + query + '»…')
+
+  try {
+    vkSource.search({ query: encodeURIComponent(query) }, function (data) {
+      if (token !== vkRequest) return
+
+      var cards = vkCardsFrom(data || [])
+
+      if (!cards.length) {
+        store.diagPush('vk', 'VK Видео: пустой ответ на «' + query + '»')
+        notify('VK Видео: ничего не найдено по запросу «' + query + '»', 'error')
+        return
+      }
+
+      showVkResults(cards, query, card)
+    })
+  }
+  catch (e) {
+    store.diagPush('error', 'VK Видео: ' + (e && e.message ? e.message : e))
+    notify('VK Видео: поиск не удался: ' + (e && e.message ? e.message : e), 'error')
+  }
+}
+
 function launchVkVideoSearch(card) {
   var lampa = window.Lampa
+  var query = vkVideoQuery(card)
+
+  hookVkSource()
+
+  if (vkSource && util.isFunction(vkSource.search)) {
+    runVkSearch(card, query)
+    return true
+  }
+
   var component = lampa && lampa.Component
 
   if (!component || !util.isFunction(component.get) || !component.get('vkvideo_search')) {
@@ -546,7 +704,11 @@ function launchVkVideoSearch(card) {
     return true
   }
 
-  var query = vkVideoQuery(card)
+  // No supported access to the registered source: Lampa keeps sources in a
+  // closure of Search/Sources and exposes no getter. Fall back to the plugin's
+  // own screen, which performs the same search on its side.
+  store.diagPush('vk', 'источник поиска VK недоступен: Lampa.Search не отдаёт список источников, ' +
+    'открыт компонент vkvideo_search')
 
   try {
     lampa.Activity.push({
@@ -2821,6 +2983,7 @@ function init(config) {
   injectCss()
   addSettings()
   registerManifest()
+  hookVkSource()
   updateEntryPoints()
 
   if (store.menuItemEnabled()) {
