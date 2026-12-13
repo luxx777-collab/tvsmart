@@ -12,6 +12,7 @@
     "test:media": "node tests/media-check.js",
     "test:browser": "node tests/browser/run.js",
     "test:playback": "node tests/playback-check.js",
+    "test:page": "node tests/page-check.js",
     "serve": "node tools/serve.js"
   },
   "devDependencies": {
